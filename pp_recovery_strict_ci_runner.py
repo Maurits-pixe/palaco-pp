@@ -509,6 +509,50 @@ def verify_nested_suite_instance_bindings(suite: object) -> bool:
     return True
 
 
+def snapshot_nested_suite_instances(suite: object) -> tuple | None:
+    """Retain each exact nested suite object for a post-execution audit.
+
+    Guard repeated references/cycles without trusting countTestCases. Python
+    unittest may clear suite._tests during execution, so retain references
+    rather than attempting to reconstruct the hierarchy afterwards.
+    """
+    if not verify_suite_instance_method_bindings(suite):
+        return None
+    seen = set()
+    result = []
+    pending = [suite]
+    try:
+        while pending:
+            current = pending.pop()
+            if not verify_suite_instance_method_bindings(current):
+                return None
+            identity = id(current)
+            if identity in seen:
+                return None
+            seen.add(identity)
+            result.append(current)
+            for item in current:
+                if type(item) is unittest.TestSuite:
+                    pending.append(item)
+                elif not isinstance(item, unittest.TestCase):
+                    return None
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return None
+    return tuple(result) if result else None
+
+
+def verify_nested_suite_instance_snapshot(snapshot: object) -> bool:
+    """Check each retained suite object even if unittest consumed its tests."""
+    if type(snapshot) is not tuple or not snapshot:
+        return False
+    seen = set()
+    for suite in snapshot:
+        if id(suite) in seen or not verify_suite_instance_method_bindings(suite):
+            return False
+        seen.add(id(suite))
+    return True
+
+
 def loaded_test_ids(suite: unittest.TestSuite) -> list[str]:
     """Flatten unittest's actual test cases without running any tests."""
     ids = []
@@ -830,6 +874,10 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_nested_suite_instance_bindings(combined):
         print("PP_CI_TEST_SUITE_INSTANCE_INVALID_BEFORE_RUN / HOLD / DENY")
         return 1
+    suite_instance_snapshot = snapshot_nested_suite_instances(combined)
+    if suite_instance_snapshot is None:
+        print("PP_CI_TEST_SUITE_INSTANCE_SNAPSHOT_INVALID / HOLD / DENY")
+        return 1
     runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
     result = runner.run(combined)
     if not verify_unittest_loader_configuration(loader):
@@ -846,6 +894,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_suite_instance_method_bindings(combined):
         print("PP_CI_TEST_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_nested_suite_instance_snapshot(suite_instance_snapshot):
+        print("PP_CI_NESTED_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
     if not verify_test_source_integrity(hashes):
         print("PP_CI_TEST_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
