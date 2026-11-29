@@ -26,6 +26,8 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_unittest_suite_methods, verify_unittest_suite_method_snapshot,
     verify_suite_instance_method_bindings, verify_nested_suite_instance_bindings,
     snapshot_nested_suite_instances, verify_nested_suite_instance_snapshot,
+    snapshot_unittest_case_dispatch, verify_unittest_case_dispatch_snapshot,
+    verify_loaded_test_case_dispatch,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -1950,6 +1952,67 @@ class IterativeSuiteStructureV69Tests(unittest.TestCase):
         outer = unittest.TestSuite([inner])
         self.assertTrue(verify_nested_suite_instance_bindings(outer))
         self.assertIsNotNone(snapshot_nested_suite_instances(outer))
+
+
+class TestCaseDispatchIntegrityV70Tests(unittest.TestCase):
+    def test_standard_case_dispatch_is_accepted(self):
+        class Sample(unittest.TestCase):
+            def test_example(self):
+                pass
+        case = Sample("test_example")
+        snapshot = snapshot_unittest_case_dispatch()
+        self.assertTrue(verify_loaded_test_case_dispatch([case], snapshot))
+
+    def test_instance_dispatch_shadow_is_denied(self):
+        class Sample(unittest.TestCase):
+            def test_example(self):
+                pass
+        case = Sample("test_example")
+        snapshot = snapshot_unittest_case_dispatch()
+        case.run = lambda result=None: None
+        self.assertFalse(verify_loaded_test_case_dispatch([case], snapshot))
+
+    def test_subclass_dispatch_override_is_denied(self):
+        class Sample(unittest.TestCase):
+            def test_example(self):
+                pass
+            def id(self):
+                return "forged"
+        snapshot = snapshot_unittest_case_dispatch()
+        self.assertFalse(verify_loaded_test_case_dispatch([Sample("test_example")], snapshot))
+
+    def test_core_dispatch_rebinding_and_code_change_are_denied(self):
+        snapshot = snapshot_unittest_case_dispatch()
+        original = unittest.TestCase.run
+        with patch.object(unittest.TestCase, "run", lambda self, result=None: result):
+            self.assertFalse(verify_unittest_case_dispatch_snapshot(snapshot))
+        original_code = original.__code__
+        def replacement(self, result=None):
+            return result
+        try:
+            original.__code__ = replacement.__code__
+            self.assertFalse(verify_unittest_case_dispatch_snapshot(snapshot))
+        finally:
+            original.__code__ = original_code
+        self.assertTrue(verify_unittest_case_dispatch_snapshot(snapshot))
+
+    def test_dispatch_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestCase.run
+        def mutate(_suite):
+            unittest.TestCase.run = lambda self, result=None: result
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_CASE_DISPATCH_CHANGED_DURING_RUN", log.getvalue())
+        finally:
+            unittest.TestCase.run = original
 
 
 if __name__ == "__main__":
