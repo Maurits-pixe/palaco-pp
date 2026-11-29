@@ -110,6 +110,61 @@ def verify_loaded_test_class_bindings(cases: object) -> bool:
     return True
 
 
+TEST_CASE_DISPATCH_METHODS = ("run", "__call__", "id")
+
+
+def snapshot_unittest_case_dispatch() -> dict | None:
+    """Pin core TestCase dispatch and identity functions with code objects."""
+    snapshot = {}
+    for name in TEST_CASE_DISPATCH_METHODS:
+        function = vars(unittest.TestCase).get(name)
+        if type(function) is not type(snapshot_unittest_case_dispatch):
+            return None
+        snapshot[name] = (function, function.__code__)
+    return snapshot
+
+
+def verify_unittest_case_dispatch_snapshot(snapshot: object) -> bool:
+    """Reject dispatch rebinding or in-place code replacement."""
+    return (
+        type(snapshot) is dict
+        and set(snapshot) == set(TEST_CASE_DISPATCH_METHODS)
+        and all(
+            type(pair) is tuple and len(pair) == 2
+            and type(pair[0]) is type(snapshot_unittest_case_dispatch)
+            and type(pair[1]) is type(snapshot_unittest_case_dispatch.__code__)
+            and vars(unittest.TestCase).get(name) is pair[0]
+            and pair[0].__code__ is pair[1]
+            for name, pair in snapshot.items()
+        )
+    )
+
+
+def verify_loaded_test_case_dispatch(cases: object, snapshot: object) -> bool:
+    """Reject TestCase subclass and instance overrides of dispatch methods."""
+    if (type(cases) is not list or not cases
+            or not verify_unittest_case_dispatch_snapshot(snapshot)):
+        return False
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return False
+        cls = type(case)
+        try:
+            attributes = vars(case)
+            for name, (function, _) in snapshot.items():
+                if name in attributes:
+                    return False
+                if inspect.getattr_static(cls, name) is not function:
+                    return False
+                bound = getattr(case, name)
+                if (getattr(bound, "__self__", None) is not case
+                        or getattr(bound, "__func__", None) is not function):
+                    return False
+        except (AttributeError, TypeError):
+            return False
+    return True
+
+
 def snapshot_loaded_test_methods(cases: object) -> dict | None:
     """Pin the exact class-level test functions selected by unittest.
 
@@ -815,6 +870,10 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
         print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
         return 1
+    case_dispatch_snapshot = snapshot_unittest_case_dispatch()
+    if not verify_loaded_test_case_dispatch(expected_test_objects, case_dispatch_snapshot):
+        print("PP_CI_TEST_CASE_DISPATCH_INVALID / HOLD / DENY")
+        return 1
     if not verify_loaded_test_class_bindings(expected_test_objects):
         print("PP_CI_LOADED_TEST_CLASS_BINDING_INVALID / HOLD / DENY")
         return 1
@@ -908,6 +967,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if any(not verify_suite_origin(name, hashes[name]) for name in SUITES):
         print("PP_CI_TEST_IMPORT_ORIGIN_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_case_dispatch(expected_test_objects, case_dispatch_snapshot):
+        print("PP_CI_TEST_CASE_DISPATCH_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
     if not verify_loaded_test_method_snapshot(loaded_method_snapshot):
         print("PP_CI_TEST_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
