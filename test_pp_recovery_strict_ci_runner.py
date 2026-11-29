@@ -25,6 +25,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_loader_instance_method_bindings,
     snapshot_unittest_suite_methods, verify_unittest_suite_method_snapshot,
     verify_suite_instance_method_bindings, verify_nested_suite_instance_bindings,
+    snapshot_nested_suite_instances, verify_nested_suite_instance_snapshot,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -1884,6 +1885,46 @@ class SuiteInstanceMethodIntegrityV67Tests(unittest.TestCase):
                 with redirect_stdout(StringIO()) as log:
                     self.assertEqual(1, run())
                 self.assertIn("TEST_SUITE_INSTANCE_CHANGED_DURING_RUN", log.getvalue())
+
+
+class NestedSuiteRetentionV68Tests(unittest.TestCase):
+    def test_nested_suite_snapshot_is_stable_after_consumption(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner])
+        snapshot = snapshot_nested_suite_instances(outer)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(2, len(snapshot))
+        inner._tests = None  # unittest clears consumed suite contents
+        self.assertTrue(verify_nested_suite_instance_snapshot(snapshot))
+
+    def test_nested_instance_shadowing_after_snapshot_is_denied(self):
+        inner = unittest.TestSuite([])
+        snapshot = snapshot_nested_suite_instances(unittest.TestSuite([inner]))
+        self.assertIsNotNone(snapshot)
+        inner.run = lambda result, debug=False: result
+        self.assertFalse(verify_nested_suite_instance_snapshot(snapshot))
+
+    def test_repeated_or_cyclic_suite_reference_is_denied(self):
+        inner = unittest.TestSuite([])
+        self.assertIsNone(snapshot_nested_suite_instances(unittest.TestSuite([inner, inner])))
+        cyclic = unittest.TestSuite([])
+        cyclic.addTest(cyclic)
+        self.assertIsNone(snapshot_nested_suite_instances(cyclic))
+
+    def test_nested_instance_shadowing_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def shadow_nested(suite):
+            nested = next(iter(suite))
+            nested.run = lambda result, debug=False: result
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       side_effect=shadow_nested):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("NESTED_SUITE_INSTANCE_CHANGED_DURING_RUN", log.getvalue())
 
 
 if __name__ == "__main__":
