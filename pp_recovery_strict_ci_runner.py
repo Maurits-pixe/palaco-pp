@@ -429,6 +429,45 @@ def verify_loader_instance_method_bindings(loader: object) -> bool:
     return True
 
 
+SUITE_METHODS = ("addTest", "addTests", "countTestCases", "__iter__", "run")
+
+
+def snapshot_unittest_suite_methods() -> dict | None:
+    """Pin resolved TestSuite implementation and executable code objects.
+
+    Include inherited BaseTestSuite implementations and reject descriptors
+    that are not ordinary functions. This is an in-process mutation check.
+    """
+    snapshot = {}
+    for name in SUITE_METHODS:
+        try:
+            fn = inspect.getattr_static(unittest.TestSuite, name)
+        except AttributeError:
+            return None
+        if type(fn) is not type(snapshot_unittest_suite_methods):
+            return None
+        snapshot[name] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_unittest_suite_method_snapshot(snapshot: object) -> bool:
+    """Reject suite-method rebinding and in-place __code__ substitution."""
+    if type(snapshot) is not dict or set(snapshot) != set(SUITE_METHODS):
+        return False
+    for name, record in snapshot.items():
+        if (type(record) is not tuple or len(record) != 2
+                or type(record[0]) is not type(snapshot_unittest_suite_methods)
+                or type(record[1]) is not type(snapshot_unittest_suite_methods.__code__)):
+            return False
+        try:
+            current = inspect.getattr_static(unittest.TestSuite, name)
+        except AttributeError:
+            return False
+        if current is not record[0] or current.__code__ is not record[1]:
+            return False
+    return True
+
+
 def loaded_test_ids(suite: unittest.TestSuite) -> list[str]:
     """Flatten unittest's actual test cases without running any tests."""
     ids = []
@@ -635,6 +674,10 @@ def run(argv: list[str] | None = None) -> int:
     if loader_method_snapshot is None:
         print("PP_CI_TEST_LOADER_METHODS_INVALID / HOLD / DENY")
         return 1
+    suite_method_snapshot = snapshot_unittest_suite_methods()
+    if suite_method_snapshot is None:
+        print("PP_CI_TEST_SUITE_METHODS_INVALID / HOLD / DENY")
+        return 1
     combined = unittest.TestSuite()
     expected_started_ids = []
     expected_test_objects = []
@@ -683,6 +726,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_loader_instance_method_bindings(loader):
         print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
+        print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
         return 1
     if not verify_loaded_test_class_bindings(expected_test_objects):
         print("PP_CI_LOADED_TEST_CLASS_BINDING_INVALID / HOLD / DENY")
@@ -747,6 +793,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_loader_instance_method_bindings(loader):
         print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
+        print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
     if not verify_test_source_integrity(hashes):
         print("PP_CI_TEST_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
