@@ -1927,5 +1927,30 @@ class NestedSuiteRetentionV68Tests(unittest.TestCase):
                 self.assertIn("NESTED_SUITE_INSTANCE_CHANGED_DURING_RUN", log.getvalue())
 
 
+class IterativeSuiteStructureV69Tests(unittest.TestCase):
+    def test_cycle_fails_closed_in_early_preflight(self):
+        cyclic = unittest.TestSuite([])
+        cyclic.addTest(cyclic)
+        self.assertFalse(verify_nested_suite_instance_bindings(cyclic))
+
+    def test_repeated_nested_reference_fails_closed_in_early_preflight(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner, inner])
+        self.assertFalse(verify_nested_suite_instance_bindings(outer))
+
+    def test_nonstandard_suite_test_container_is_rejected(self):
+        for replacement in ((), iter(()), None, {"unexpected": "item"}):
+            with self.subTest(container=type(replacement).__name__):
+                suite = unittest.TestSuite([])
+                suite._tests = replacement
+                self.assertFalse(verify_nested_suite_instance_bindings(suite))
+
+    def test_normal_suite_nesting_and_empty_list_are_allowed(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner])
+        self.assertTrue(verify_nested_suite_instance_bindings(outer))
+        self.assertIsNotNone(snapshot_nested_suite_instances(outer))
+
+
 if __name__ == "__main__":
     unittest.main()
