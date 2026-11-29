@@ -75,6 +75,37 @@ class TrackingTextTestResult(unittest.TextTestResult):
         super().stopTest(test)
 
 
+RESULT_CALLBACK_METHODS = (
+    "__init__", "addSuccess", "addFailure", "addError", "addSkip",
+    "addExpectedFailure", "addUnexpectedSuccess", "startTest", "stopTest",
+)
+
+
+def snapshot_tracking_result_callbacks() -> dict | None:
+    """Pin the methods producing the runner's lifecycle/outcome evidence."""
+    snapshot = {}
+    for name in RESULT_CALLBACK_METHODS:
+        fn = vars(TrackingTextTestResult).get(name)
+        if type(fn) is not type(snapshot_tracking_result_callbacks):
+            return None
+        snapshot[name] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_tracking_result_callback_snapshot(snapshot: object) -> bool:
+    """Reject modified callback functions or replaced executable code."""
+    if type(snapshot) is not dict or set(snapshot) != set(RESULT_CALLBACK_METHODS):
+        return False
+    for name, entry in snapshot.items():
+        if (type(entry) is not tuple or len(entry) != 2
+                or type(entry[0]) is not type(snapshot_tracking_result_callbacks)
+                or type(entry[1]) is not type(snapshot_tracking_result_callbacks.__code__)
+                or vars(TrackingTextTestResult).get(name) is not entry[0]
+                or entry[0].__code__ is not entry[1]):
+            return False
+    return True
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -934,8 +965,15 @@ def run(argv: list[str] | None = None) -> int:
     if suite_instance_snapshot is None:
         print("PP_CI_TEST_SUITE_INSTANCE_SNAPSHOT_INVALID / HOLD / DENY")
         return 1
+    result_callback_snapshot = snapshot_tracking_result_callbacks()
+    if result_callback_snapshot is None:
+        print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
     runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
     result = runner.run(combined)
+    if not verify_tracking_result_callback_snapshot(result_callback_snapshot):
+        print("PP_CI_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
     if not verify_unittest_loader_configuration(loader):
         print("PP_CI_TEST_LOADER_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
