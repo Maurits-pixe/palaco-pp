@@ -494,19 +494,12 @@ def verify_suite_instance_method_bindings(suite: object) -> bool:
 
 
 def verify_nested_suite_instance_bindings(suite: object) -> bool:
-    """Audit nested TestSuite instances without executing their test cases."""
-    if not verify_suite_instance_method_bindings(suite):
-        return False
-    try:
-        for item in suite:
-            if type(item) is unittest.TestSuite:
-                if not verify_nested_suite_instance_bindings(item):
-                    return False
-            elif not isinstance(item, unittest.TestCase):
-                return False
-    except (AttributeError, TypeError, ValueError):
-        return False
-    return True
+    """Fail closed on invalid nested suite structure without recursion.
+
+    Reuse the iterative object walk, so cyclic structures cannot exhaust the
+    recursion stack before the later retained-suite preflight runs.
+    """
+    return snapshot_nested_suite_instances(suite) is not None
 
 
 def snapshot_nested_suite_instances(suite: object) -> tuple | None:
@@ -525,6 +518,10 @@ def snapshot_nested_suite_instances(suite: object) -> tuple | None:
         while pending:
             current = pending.pop()
             if not verify_suite_instance_method_bindings(current):
+                return None
+            # Default unittest.TestSuite uses a concrete list. Forbid
+            # substituted or lazy containers and partially consumed suites.
+            if type(vars(current).get("_tests")) is not list:
                 return None
             identity = id(current)
             if identity in seen:
