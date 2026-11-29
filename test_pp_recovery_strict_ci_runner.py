@@ -1192,6 +1192,7 @@ class StrictRunnerPolicyTests(unittest.TestCase):
     @patch("pp_recovery_strict_ci_runner.verify_test_method_execution_parameters", return_value=True)
     @patch("pp_recovery_strict_ci_runner.verify_test_method_global_namespace", return_value=True)
     @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
+    @patch("pp_recovery_strict_ci_runner.verify_loaded_test_case_dispatch", new=lambda _cases, _snapshot: True)
     def test_short_executed_count_cannot_report_pass(self, _namespace, _parameters, _code_verification, _code_snapshot, _method_verification, _method_snapshot, _class_binding, _origin):
         inventory = {
             **BOUNDARY_METADATA, "authorization": "HOLD",
@@ -1970,6 +1971,12 @@ class TestCaseDispatchIntegrityV70Tests(unittest.TestCase):
         case = Sample("test_example")
         snapshot = snapshot_unittest_case_dispatch()
         case.run = lambda result=None: None
+        self.assertFalse(verify_loaded_test_case_dispatch([case], snapshot))
+
+    def test_function_testcase_is_rejected_as_nonstandard_dispatch(self):
+        case = unittest.FunctionTestCase(lambda: None)
+        snapshot = snapshot_unittest_case_dispatch()
+        self.assertIsNotNone(snapshot)
         self.assertFalse(verify_loaded_test_case_dispatch([case], snapshot))
 
     def test_subclass_dispatch_override_is_denied(self):
