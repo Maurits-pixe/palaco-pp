@@ -409,6 +409,26 @@ def verify_unittest_loader_method_snapshot(snapshot: object) -> bool:
     )
 
 
+def verify_loader_instance_method_bindings(loader: object) -> bool:
+    """Refuse loader-instance shadowing of audited TestLoader class methods.
+
+    An instance attribute can bypass an unchanged TestLoader class method.
+    Require every selected method to resolve to that class's exact function.
+    """
+    if type(loader) is not unittest.TestLoader:
+        return False
+    for name in LOADER_METHODS:
+        if name in vars(loader):
+            return False
+        function = vars(unittest.TestLoader).get(name)
+        resolved = getattr(loader, name, None)
+        if (type(function) is not type(verify_loader_instance_method_bindings)
+                or getattr(resolved, "__self__", None) is not loader
+                or getattr(resolved, "__func__", None) is not function):
+            return False
+    return True
+
+
 def loaded_test_ids(suite: unittest.TestSuite) -> list[str]:
     """Flatten unittest's actual test cases without running any tests."""
     ids = []
@@ -608,6 +628,9 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_unittest_loader_configuration(loader):
         print("PP_CI_TEST_LOADER_CONFIGURATION_INVALID / HOLD / DENY")
         return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
     loader_method_snapshot = snapshot_unittest_loader_methods()
     if loader_method_snapshot is None:
         print("PP_CI_TEST_LOADER_METHODS_INVALID / HOLD / DENY")
@@ -657,6 +680,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_unittest_loader_method_snapshot(loader_method_snapshot):
         print("PP_CI_TEST_LOADER_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_LOAD / HOLD / DENY")
         return 1
     if not verify_loaded_test_class_bindings(expected_test_objects):
         print("PP_CI_LOADED_TEST_CLASS_BINDING_INVALID / HOLD / DENY")
@@ -718,6 +744,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_unittest_loader_method_snapshot(loader_method_snapshot):
         print("PP_CI_TEST_LOADER_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
     if not verify_test_source_integrity(hashes):
         print("PP_CI_TEST_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
