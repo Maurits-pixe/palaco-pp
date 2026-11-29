@@ -23,6 +23,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_unittest_loader_configuration,
     snapshot_unittest_loader_methods, verify_unittest_loader_method_snapshot,
     verify_loader_instance_method_bindings,
+    snapshot_unittest_suite_methods, verify_unittest_suite_method_snapshot,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -1804,6 +1805,51 @@ class StrictRunnerPolicyTests(unittest.TestCase):
                     with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run", return_value=result):
                         with redirect_stdout(StringIO()):
                             self.assertEqual(1, run())
+
+
+class SuiteMethodIntegrityV66Tests(unittest.TestCase):
+    def test_original_suite_method_snapshot_is_valid(self):
+        snapshot = snapshot_unittest_suite_methods()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_unittest_suite_method_snapshot(snapshot))
+
+    def test_suite_method_rebinding_is_rejected(self):
+        snapshot = snapshot_unittest_suite_methods()
+        original = unittest.TestSuite.run
+        with patch.object(unittest.TestSuite, "run", lambda self, result, debug=False: result):
+            self.assertFalse(verify_unittest_suite_method_snapshot(snapshot))
+        self.assertIs(unittest.TestSuite.run, original)
+        self.assertTrue(verify_unittest_suite_method_snapshot(snapshot))
+
+    def test_suite_method_code_replacement_is_rejected(self):
+        snapshot = snapshot_unittest_suite_methods()
+        original_code = unittest.TestSuite.run.__code__
+        def substitute(self, result, debug=False):
+            return result
+        try:
+            unittest.TestSuite.run.__code__ = substitute.__code__
+            self.assertFalse(verify_unittest_suite_method_snapshot(snapshot))
+        finally:
+            unittest.TestSuite.run.__code__ = original_code
+        self.assertTrue(verify_unittest_suite_method_snapshot(snapshot))
+
+    def test_suite_method_changed_during_execution_blocks_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestSuite.run
+        def mutate_and_return(_suite):
+            unittest.TestSuite.run = lambda self, result, debug=False: result
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate_and_return):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_SUITE_METHODS_CHANGED_DURING_RUN", log.getvalue())
+        finally:
+            unittest.TestSuite.run = original
 
 
 if __name__ == "__main__":
