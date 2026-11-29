@@ -24,6 +24,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_unittest_loader_methods, verify_unittest_loader_method_snapshot,
     verify_loader_instance_method_bindings,
     snapshot_unittest_suite_methods, verify_unittest_suite_method_snapshot,
+    verify_suite_instance_method_bindings, verify_nested_suite_instance_bindings,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -1850,6 +1851,39 @@ class SuiteMethodIntegrityV66Tests(unittest.TestCase):
                     self.assertIn("TEST_SUITE_METHODS_CHANGED_DURING_RUN", log.getvalue())
         finally:
             unittest.TestSuite.run = original
+
+
+class SuiteInstanceMethodIntegrityV67Tests(unittest.TestCase):
+    def test_unmodified_nested_suites_are_accepted(self):
+        suite = unittest.TestSuite([unittest.TestSuite([])])
+        self.assertTrue(verify_suite_instance_method_bindings(suite))
+        self.assertTrue(verify_nested_suite_instance_bindings(suite))
+
+    def test_suite_instance_method_override_is_denied(self):
+        suite = unittest.TestSuite()
+        suite.run = lambda result, debug=False: result
+        self.assertFalse(verify_suite_instance_method_bindings(suite))
+        self.assertFalse(verify_nested_suite_instance_bindings(suite))
+
+    def test_nested_suite_override_is_denied(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner])
+        inner.countTestCases = lambda: 0
+        self.assertFalse(verify_nested_suite_instance_bindings(outer))
+
+    def test_suite_instance_shadowed_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def shadow_combined(suite):
+            suite.run = lambda result, debug=False: result
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       side_effect=shadow_combined):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_SUITE_INSTANCE_CHANGED_DURING_RUN", log.getvalue())
 
 
 if __name__ == "__main__":
