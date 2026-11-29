@@ -22,6 +22,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_suite_loader_hook_absent, verify_loader_hook_not_declared,
     verify_unittest_loader_configuration,
     snapshot_unittest_loader_methods, verify_unittest_loader_method_snapshot,
+    verify_loader_instance_method_bindings,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -1047,6 +1048,55 @@ class StrictRunnerPolicyTests(unittest.TestCase):
         finally:
             unittest.TestLoader.getTestCaseNames = original
 
+    def test_default_loader_instance_methods_are_canonical(self):
+        self.assertTrue(verify_loader_instance_method_bindings(
+            unittest.defaultTestLoader
+        ))
+
+    def test_instance_loader_override_is_rejected(self):
+        loader = unittest.defaultTestLoader
+        for name in ("loadTestsFromName", "getTestCaseNames"):
+            with self.subTest(method=name):
+                with patch.object(loader, name, lambda *args: None):
+                    self.assertFalse(verify_loader_instance_method_bindings(loader))
+                self.assertTrue(verify_loader_instance_method_bindings(loader))
+
+    def test_loader_instance_override_blocks_before_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        loader = unittest.defaultTestLoader
+        with patch.object(loader, "loadTestsFromModule", lambda module: None):
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_INSTANCE_METHOD_INVALID",
+                                  log.getvalue())
+                    execute.assert_not_called()
+
+    def test_loader_instance_override_after_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        loader = unittest.defaultTestLoader
+        def replace(_suite):
+            loader.getTestCaseNames = lambda cls: []
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=replace) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN",
+                                  log.getvalue())
+                    execute.assert_called_once()
+        finally:
+            vars(loader).pop("getTestCaseNames", None)
+
     def test_reject_arguments(self):
         with redirect_stdout(StringIO()):
             self.assertEqual(2, run(["--unverified"]))
@@ -1059,6 +1109,7 @@ class StrictRunnerPolicyTests(unittest.TestCase):
             self.assertEqual(1, run())
 
     @patch("pp_recovery_strict_ci_runner.verify_suite_origin", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
     def test_reject_skipped_security_tests(self, _origin):
         result = unittest.TestResult()
         result.testsRun = len(SUITES)
@@ -1097,6 +1148,7 @@ class StrictRunnerPolicyTests(unittest.TestCase):
                         with redirect_stdout(StringIO()):
                             self.assertEqual(1, run())
 
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
     def test_loaded_count_mismatch_is_rejected_before_execution(self):
         inventory = {
             **BOUNDARY_METADATA, "authorization": "HOLD",
@@ -1134,6 +1186,7 @@ class StrictRunnerPolicyTests(unittest.TestCase):
     @patch("pp_recovery_strict_ci_runner.verify_test_method_code_snapshot", return_value=True)
     @patch("pp_recovery_strict_ci_runner.verify_test_method_execution_parameters", return_value=True)
     @patch("pp_recovery_strict_ci_runner.verify_test_method_global_namespace", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
     def test_short_executed_count_cannot_report_pass(self, _namespace, _parameters, _code_verification, _code_snapshot, _method_verification, _method_snapshot, _class_binding, _origin):
         inventory = {
             **BOUNDARY_METADATA, "authorization": "HOLD",
@@ -1519,6 +1572,7 @@ class StrictRunnerPolicyTests(unittest.TestCase):
                     self.assertEqual(1, run())
                 self.assertIn("TEST_EVENT_ORDER_MISMATCH", log.getvalue())
 
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
     def test_same_count_with_substituted_method_id_fails_closed(self):
         inventory = {
             **BOUNDARY_METADATA, "authorization": "HOLD",
@@ -1730,6 +1784,7 @@ class StrictRunnerPolicyTests(unittest.TestCase):
                     execute.assert_called_once()
 
     @patch("pp_recovery_strict_ci_runner.verify_suite_origin", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
     def test_no_false_pass_on_zero_executed(self, _origin):
         result = unittest.TestResult()
         inventory = {
