@@ -28,6 +28,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_nested_suite_instances, verify_nested_suite_instance_snapshot,
     snapshot_unittest_case_dispatch, verify_unittest_case_dispatch_snapshot,
     verify_loaded_test_case_dispatch,
+    snapshot_tracking_result_callbacks, verify_tracking_result_callback_snapshot,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2020,6 +2021,50 @@ class TestCaseDispatchIntegrityV70Tests(unittest.TestCase):
                     self.assertIn("TEST_CASE_DISPATCH_CHANGED_DURING_RUN", log.getvalue())
         finally:
             unittest.TestCase.run = original
+
+
+class ResultCallbackIntegrityV71Tests(unittest.TestCase):
+    def test_original_callback_snapshot_is_valid(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(9, len(snapshot))
+        self.assertTrue(verify_tracking_result_callback_snapshot(snapshot))
+
+    def test_callback_rebinding_is_denied(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        with patch.object(TrackingTextTestResult, "addSuccess", lambda self, test: None):
+            self.assertFalse(verify_tracking_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_tracking_result_callback_snapshot(snapshot))
+
+    def test_callback_code_object_replacement_is_denied(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        original = TrackingTextTestResult.startTest.__code__
+        def substitute(self, test):
+            return None
+        try:
+            TrackingTextTestResult.startTest.__code__ = substitute.__code__
+            self.assertFalse(verify_tracking_result_callback_snapshot(snapshot))
+        finally:
+            TrackingTextTestResult.startTest.__code__ = original
+        self.assertTrue(verify_tracking_result_callback_snapshot(snapshot))
+
+    def test_callback_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = TrackingTextTestResult.addSuccess
+        def mutate(_suite):
+            TrackingTextTestResult.addSuccess = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("RESULT_CALLBACKS_CHANGED_DURING_RUN", log.getvalue())
+        finally:
+            TrackingTextTestResult.addSuccess = original
 
 
 if __name__ == "__main__":
