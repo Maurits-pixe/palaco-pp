@@ -1696,3 +1696,32 @@ per-instance method shadowing or interpreter-level monkeypatching.
 It does not prove that temporary mutations later reverted were
 absent. It gives no authority for recovery or issuance.
 **DRAFT / HOLD / DENY / NOT_AUTHORIZED / BLOCKED**.
+
+
+## Loader instance-method shadowing guard (draft v65, 29 November 2026)
+
+The strict synthetic runner now denies a registered
+`unittest.defaultTestLoader` instance whose own dictionary contains
+any of `loadTestsFromName`, `loadTestsFromModule`,
+`loadTestsFromTestCase` or `getTestCaseNames`. All four methods
+must resolve through standard bound methods to the exact
+`unittest.TestLoader` class functions previously protected by
+v64. Instance-level shadowing can bypass class-level method
+integrity while retaining benign-looking loader configuration.
+
+The new guard checks before test discovery, after loading the
+security suites, and after test execution, returning
+`PP_CI_TEST_LOADER_INSTANCE_METHOD_INVALID`,
+`PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_LOAD` or
+`PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN`
+as applicable. Four regressions cover the original binding,
+per-instance shadows, rejection before test execution and a
+post-load override. Five existing synthetic tests that deliberately
+replace the loader's instance method are isolated with an explicit
+test-only patch; the production runner guard is not disabled.
+
+The control observes these designated loader methods at specific
+validation points, not all interpreter internal methods or
+transient changes restored before rechecking. It does not authorize
+issuance or account recovery.
+**DRAFT / HOLD / DENY / NOT_AUTHORIZED / BLOCKED**.
