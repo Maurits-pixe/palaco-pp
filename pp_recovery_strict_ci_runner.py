@@ -468,6 +468,47 @@ def verify_unittest_suite_method_snapshot(snapshot: object) -> bool:
     return True
 
 
+def verify_suite_instance_method_bindings(suite: object) -> bool:
+    """Reject shadowed execution methods on an exact TestSuite instance.
+
+    Covers the outer combined suite and each nested suite before execution.
+    Instance dictionaries must not override any audited method, and bound
+    methods must resolve to the exact inherited or local class function.
+    """
+    if type(suite) is not unittest.TestSuite:
+        return False
+    try:
+        attributes = vars(suite)
+        for name in SUITE_METHODS:
+            if name in attributes:
+                return False
+            expected = inspect.getattr_static(unittest.TestSuite, name)
+            actual = getattr(suite, name)
+            if (type(expected) is not type(verify_suite_instance_method_bindings)
+                    or getattr(actual, "__self__", None) is not suite
+                    or getattr(actual, "__func__", None) is not expected):
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def verify_nested_suite_instance_bindings(suite: object) -> bool:
+    """Audit nested TestSuite instances without executing their test cases."""
+    if not verify_suite_instance_method_bindings(suite):
+        return False
+    try:
+        for item in suite:
+            if type(item) is unittest.TestSuite:
+                if not verify_nested_suite_instance_bindings(item):
+                    return False
+            elif not isinstance(item, unittest.TestCase):
+                return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
 def loaded_test_ids(suite: unittest.TestSuite) -> list[str]:
     """Flatten unittest's actual test cases without running any tests."""
     ids = []
@@ -689,6 +730,9 @@ def run(argv: list[str] | None = None) -> int:
         if module is not None and "load_tests" in vars(module):
             print("PP_CI_LOAD_TESTS_HOOK_PRESENT / HOLD / DENY")
             return 1
+        if not verify_nested_suite_instance_bindings(tests):
+            print("PP_CI_TEST_SUITE_INSTANCE_INVALID_DURING_LOAD / HOLD / DENY")
+            return 1
         actual_count = tests.countTestCases()
         if actual_count == 0:
             print("PP_CI_EMPTY_SUITE / HOLD / DENY")
@@ -783,6 +827,9 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_critical_source_integrity(critical_hashes):
         print("PP_CI_CRITICAL_SOURCE_CHANGED_DURING_LOAD / HOLD / DENY")
         return 1
+    if not verify_nested_suite_instance_bindings(combined):
+        print("PP_CI_TEST_SUITE_INSTANCE_INVALID_BEFORE_RUN / HOLD / DENY")
+        return 1
     runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
     result = runner.run(combined)
     if not verify_unittest_loader_configuration(loader):
@@ -796,6 +843,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
         print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_suite_instance_method_bindings(combined):
+        print("PP_CI_TEST_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
     if not verify_test_source_integrity(hashes):
         print("PP_CI_TEST_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
