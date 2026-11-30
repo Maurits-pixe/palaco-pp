@@ -285,16 +285,22 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             or not verify_runner_instance_method_bindings(runner)):
         return False
     try:
-        result = runner._makeResult()
-        if (not verify_tracking_result_instance_bindings(result, callback_snapshot)
-                or type(result.testsRun) is not int or result.testsRun != 0):
+        # Two separate retained probe objects expose reused collectors and
+        # factories that alternate between clean and contaminated outputs.
+        first = runner._makeResult()
+        second = runner._makeResult()
+        if first is second:
             return False
-        state = vars(result)
-        return (
-            all(type(state.get(name)) is list and not state[name]
-                for name in RESULT_INITIAL_LIST_FIELDS)
-            and verify_result_initial_standard_state(result)
-        )
+        for result in (first, second):
+            if (not verify_tracking_result_instance_bindings(result, callback_snapshot)
+                    or type(result.testsRun) is not int or result.testsRun != 0):
+                return False
+            state = vars(result)
+            if (not all(type(state.get(name)) is list and not state[name]
+                        for name in RESULT_INITIAL_LIST_FIELDS)
+                    or not verify_result_initial_standard_state(result)):
+                return False
+        return True
     except (AttributeError, TypeError, ValueError):
         return False
 
