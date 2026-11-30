@@ -33,6 +33,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_result_verdict_method, verify_result_verdict_method,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
+    snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2219,6 +2220,49 @@ class RunnerInstanceMethodIntegrityV75Tests(unittest.TestCase):
                 with redirect_stdout(StringIO()) as output:
                     self.assertEqual(1, run())
                 self.assertIn("TEST_RUNNER_INSTANCE_METHOD_CHANGED", output.getvalue())
+
+
+class RunnerResultFactoryClassIntegrityV76Tests(unittest.TestCase):
+    def test_standard_class_result_factory_is_accepted(self):
+        snapshot = snapshot_runner_result_factory()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+
+    def test_class_factory_rebinding_is_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        with patch.object(unittest.TextTestRunner, "_makeResult", lambda self: None):
+            self.assertFalse(verify_runner_result_factory_snapshot(snapshot))
+        self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+
+    def test_class_factory_code_replacement_is_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        original = unittest.TextTestRunner._makeResult.__code__
+        def replacement(self):
+            return None
+        try:
+            unittest.TextTestRunner._makeResult.__code__ = replacement.__code__
+            self.assertFalse(verify_runner_result_factory_snapshot(snapshot))
+        finally:
+            unittest.TextTestRunner._makeResult.__code__ = original
+        self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+
+    def test_result_factory_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TextTestRunner._makeResult
+        def mutate(_suite):
+            unittest.TextTestRunner._makeResult = lambda self: unittest.TestResult()
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RUNNER_RESULT_FACTORY_CHANGED_DURING_RUN", output.getvalue())
+        finally:
+            unittest.TextTestRunner._makeResult = original
 
 
 if __name__ == "__main__":
