@@ -32,6 +32,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_tracking_result_instance_bindings,
     snapshot_result_verdict_method, verify_result_verdict_method,
     verify_text_test_runner_configuration,
+    verify_runner_instance_method_bindings,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2185,6 +2186,39 @@ class TestRunnerConfigurationIntegrityV74Tests(unittest.TestCase):
                 with redirect_stdout(StringIO()) as output:
                     self.assertEqual(1, run())
                 self.assertIn("TEST_RUNNER_CONFIGURATION_CHANGED", output.getvalue())
+
+
+class RunnerInstanceMethodIntegrityV75Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_standard_runner_instance_is_accepted(self):
+        self.assertTrue(verify_runner_instance_method_bindings(self.make_runner()))
+
+    def test_instance_run_method_shadow_is_denied(self):
+        runner = self.make_runner()
+        runner.run = lambda suite: unittest.TestResult()
+        self.assertFalse(verify_runner_instance_method_bindings(runner))
+
+    def test_instance_result_factory_shadow_is_denied(self):
+        runner = self.make_runner()
+        runner._makeResult = lambda: unittest.TestResult()
+        self.assertFalse(verify_runner_instance_method_bindings(runner))
+
+    def test_runner_method_shadow_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def alter_runner(runner_self, suite):
+            runner_self._makeResult = lambda: unittest.TestResult()
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       autospec=True, side_effect=alter_runner):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_RUNNER_INSTANCE_METHOD_CHANGED", output.getvalue())
 
 
 if __name__ == "__main__":
