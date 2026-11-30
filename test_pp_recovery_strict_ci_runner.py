@@ -35,6 +35,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
     verify_runner_result_factory_execution_parameters,
+    verify_runner_result_factory_output,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2312,6 +2313,57 @@ class RunnerFactoryParameterIntegrityV77Tests(unittest.TestCase):
                     self.assertIn("RUNNER_RESULT_FACTORY_PARAMETERS_CHANGED", output.getvalue())
         finally:
             fn.__defaults__ = original
+
+
+class ResultFactoryOutputContractV78Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_normal_result_factory_output_is_accepted(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertTrue(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_untracked_result_factory_output_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        with patch.object(unittest.TextTestRunner, "_makeResult",
+                          lambda self: unittest.TestResult()):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_probe_rejects_nonempty_evidence(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        def poisoned(self):
+            result = original(self)
+            result.test_event_trace.append(("success", "forged"))
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", poisoned):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_probe_rejects_nonlist_evidence(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        def poisoned(self):
+            result = original(self)
+            result.started_test_ids = ()
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", poisoned):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_output_poisoning_blocks_ci_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch.object(unittest.TextTestRunner, "_makeResult",
+                              lambda self: unittest.TestResult()):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
 
 
 if __name__ == "__main__":
