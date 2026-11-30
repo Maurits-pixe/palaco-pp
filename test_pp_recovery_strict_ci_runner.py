@@ -2039,10 +2039,17 @@ class ResultCallbackIntegrityV71Tests(unittest.TestCase):
     def test_callback_code_object_replacement_is_denied(self):
         snapshot = snapshot_tracking_result_callbacks()
         original = TrackingTextTestResult.startTest.__code__
-        def substitute(self, test):
-            return None
+        class CompatibleSubstitute(TrackingTextTestResult):
+            def startTest(self, test):
+                return super().startTest(test)
+        # Both methods have the one __class__ closure cell required by
+        # super(); Python therefore permits swapping their code objects.
+        self.assertEqual(
+            len(TrackingTextTestResult.startTest.__code__.co_freevars),
+            len(CompatibleSubstitute.startTest.__code__.co_freevars),
+        )
         try:
-            TrackingTextTestResult.startTest.__code__ = substitute.__code__
+            TrackingTextTestResult.startTest.__code__ = CompatibleSubstitute.startTest.__code__
             self.assertFalse(verify_tracking_result_callback_snapshot(snapshot))
         finally:
             TrackingTextTestResult.startTest.__code__ = original
