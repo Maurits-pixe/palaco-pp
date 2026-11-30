@@ -157,6 +157,28 @@ def verify_result_verdict_method(result: object, snapshot: object) -> bool:
         return False
 
 
+def verify_text_test_runner_configuration(runner: object) -> bool:
+    """Reject unreviewed result collectors and changed runner execution flags.
+
+    Accept only the standard TextTestRunner with the pinned evidence-result
+    class and exact fail-closed execution settings used by this CI runner.
+    """
+    if type(runner) is not unittest.TextTestRunner:
+        return False
+    try:
+        state = vars(runner)
+        return (
+            state.get("resultclass") is TrackingTextTestResult
+            and type(state.get("verbosity")) is int
+            and state["verbosity"] == 2
+            and state.get("failfast") is False
+            and state.get("buffer") is False
+            and state.get("tb_locals") is False
+        )
+    except (TypeError, AttributeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1025,7 +1047,13 @@ def run(argv: list[str] | None = None) -> int:
         print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
         return 1
     runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+    if not verify_text_test_runner_configuration(runner):
+        print("PP_CI_TEST_RUNNER_CONFIGURATION_INVALID / HOLD / DENY")
+        return 1
     result = runner.run(combined)
+    if not verify_text_test_runner_configuration(runner):
+        print("PP_CI_TEST_RUNNER_CONFIGURATION_CHANGED / HOLD / DENY")
+        return 1
     if not verify_tracking_result_callback_snapshot(result_callback_snapshot):
         print("PP_CI_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
