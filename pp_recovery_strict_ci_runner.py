@@ -242,6 +242,34 @@ def verify_runner_result_factory_execution_parameters(snapshot: object) -> bool:
         return False
 
 
+RESULT_INITIAL_LIST_FIELDS = (
+    "started_test_ids", "started_test_object_ids", "stopped_test_object_ids",
+    "stopped_test_ids", "test_lifecycle_events", "test_outcome_events",
+    "test_event_trace",
+)
+
+
+def verify_runner_result_factory_output(runner: object, callback_snapshot: object) -> bool:
+    """Create one inert probe result and verify its evidence contract.
+
+    This is a pre-execution factory probe: no tests are run or identities
+    issued. A poisoned factory returning an untracked collector fails closed.
+    """
+    if (not verify_text_test_runner_configuration(runner)
+            or not verify_runner_instance_method_bindings(runner)):
+        return False
+    try:
+        result = runner._makeResult()
+        if (not verify_tracking_result_instance_bindings(result, callback_snapshot)
+                or type(result.testsRun) is not int or result.testsRun != 0):
+            return False
+        state = vars(result)
+        return all(type(state.get(name)) is list and not state[name]
+                   for name in RESULT_INITIAL_LIST_FIELDS)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1122,6 +1150,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_runner_instance_method_bindings(runner):
         print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_output(runner, result_callback_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_OUTPUT_INVALID / HOLD / DENY")
         return 1
     result = runner.run(combined)
     if not verify_runner_result_factory_snapshot(runner_factory_snapshot):
