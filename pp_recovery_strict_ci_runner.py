@@ -106,6 +106,29 @@ def verify_tracking_result_callback_snapshot(snapshot: object) -> bool:
     return True
 
 
+def verify_tracking_result_instance_bindings(result: object, snapshot: object) -> bool:
+    """Reject per-object overrides of audited result callbacks.
+
+    Require the concrete evidence collector and original bound methods.
+    Class-method code integrity remains covered by the v71 snapshot.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_tracking_result_callback_snapshot(snapshot)):
+        return False
+    try:
+        attributes = vars(result)
+        for name, entry in snapshot.items():
+            if name in attributes:
+                return False
+            resolved = getattr(result, name)
+            if (getattr(resolved, "__self__", None) is not result
+                    or getattr(resolved, "__func__", None) is not entry[0]):
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1104,6 +1127,9 @@ def run(argv: list[str] | None = None) -> int:
             or started_objects != expected_object_ids
             or stopped_objects != expected_object_ids):
         print("PP_CI_EXECUTED_TEST_OBJECT_MISMATCH / HOLD / DENY")
+        return 1
+    if not verify_tracking_result_instance_bindings(result, result_callback_snapshot):
+        print("PP_CI_RESULT_INSTANCE_CALLBACK_INVALID / HOLD / DENY")
         return 1
     print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
     return 0
