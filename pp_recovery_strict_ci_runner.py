@@ -179,6 +179,28 @@ def verify_text_test_runner_configuration(runner: object) -> bool:
         return False
 
 
+RUNNER_INSTANCE_METHODS = ("run", "_makeResult")
+
+
+def verify_runner_instance_method_bindings(runner: object) -> bool:
+    """Deny per-instance method shadows on the concrete TextTestRunner.
+
+    Unittest's runner uses both methods during execution. This check is
+    intentionally instance-scoped so existing synthetic unit mocks of the
+    class method can exercise unrelated negative paths in isolation.
+    """
+    if type(runner) is not unittest.TextTestRunner:
+        return False
+    try:
+        state = vars(runner)
+        for name in RUNNER_INSTANCE_METHODS:
+            if name in state:
+                return False
+        return True
+    except (TypeError, AttributeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1050,7 +1072,13 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_text_test_runner_configuration(runner):
         print("PP_CI_TEST_RUNNER_CONFIGURATION_INVALID / HOLD / DENY")
         return 1
+    if not verify_runner_instance_method_bindings(runner):
+        print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
     result = runner.run(combined)
+    if not verify_runner_instance_method_bindings(runner):
+        print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_CHANGED / HOLD / DENY")
+        return 1
     if not verify_text_test_runner_configuration(runner):
         print("PP_CI_TEST_RUNNER_CONFIGURATION_CHANGED / HOLD / DENY")
         return 1
