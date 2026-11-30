@@ -30,6 +30,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_loaded_test_case_dispatch,
     snapshot_tracking_result_callbacks, verify_tracking_result_callback_snapshot,
     verify_tracking_result_instance_bindings,
+    snapshot_result_verdict_method, verify_result_verdict_method,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2104,6 +2105,42 @@ class ResultInstanceIntegrityV72Tests(unittest.TestCase):
         snapshot = snapshot_tracking_result_callbacks()
         self.assertFalse(verify_tracking_result_instance_bindings(
             Substitute(StringIO(), True, 1), snapshot))
+
+
+class ResultVerdictMethodIntegrityV73Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 1)
+
+    def test_standard_result_verdict_binding_is_accepted(self):
+        snapshot = snapshot_result_verdict_method()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_result_verdict_method(self.make_result(), snapshot))
+
+    def test_instance_verdict_shadow_is_denied(self):
+        result = self.make_result()
+        snapshot = snapshot_result_verdict_method()
+        result.wasSuccessful = lambda: True
+        self.assertFalse(verify_result_verdict_method(result, snapshot))
+
+    def test_base_result_verdict_rebinding_is_denied(self):
+        result = self.make_result()
+        snapshot = snapshot_result_verdict_method()
+        with patch.object(unittest.TestResult, "wasSuccessful", lambda self: True):
+            self.assertFalse(verify_result_verdict_method(result, snapshot))
+        self.assertTrue(verify_result_verdict_method(result, snapshot))
+
+    def test_base_result_verdict_code_replacement_is_denied(self):
+        result = self.make_result()
+        snapshot = snapshot_result_verdict_method()
+        original = unittest.TestResult.wasSuccessful.__code__
+        def replacement(self):
+            return True
+        try:
+            unittest.TestResult.wasSuccessful.__code__ = replacement.__code__
+            self.assertFalse(verify_result_verdict_method(result, snapshot))
+        finally:
+            unittest.TestResult.wasSuccessful.__code__ = original
+        self.assertTrue(verify_result_verdict_method(result, snapshot))
 
 
 if __name__ == "__main__":
