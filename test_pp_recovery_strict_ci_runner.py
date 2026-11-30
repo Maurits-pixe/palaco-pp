@@ -2411,5 +2411,64 @@ class ResultFactoryStandardStateV79Tests(unittest.TestCase):
                 self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
 
 
+class DualResultFactoryProbeV80Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_two_independent_clean_factory_results_are_accepted(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertTrue(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_reusing_same_collector_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        shared = runner._makeResult()
+        with patch.object(unittest.TextTestRunner, "_makeResult",
+                          lambda self: shared):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_second_result_prepopulated_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        calls = [0]
+        def alternate(self):
+            calls[0] += 1
+            result = original(self)
+            if calls[0] == 2:
+                result.test_event_trace.append(("success", "forged"))
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", alternate):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+        self.assertEqual(2, calls[0])
+
+    def test_factory_second_result_wrong_class_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        calls = [0]
+        def alternate(self):
+            calls[0] += 1
+            return (original(self) if calls[0] == 1
+                    else unittest.TestResult())
+        with patch.object(unittest.TextTestRunner, "_makeResult", alternate):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+        self.assertEqual(2, calls[0])
+
+    def test_reused_factory_result_blocks_strict_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        shared = self.make_runner()._makeResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch.object(unittest.TextTestRunner, "_makeResult",
+                              lambda self: shared):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
