@@ -29,6 +29,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_unittest_case_dispatch, verify_unittest_case_dispatch_snapshot,
     verify_loaded_test_case_dispatch,
     snapshot_tracking_result_callbacks, verify_tracking_result_callback_snapshot,
+    verify_tracking_result_instance_bindings,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2072,6 +2073,37 @@ class ResultCallbackIntegrityV71Tests(unittest.TestCase):
                     self.assertIn("RESULT_CALLBACKS_CHANGED_DURING_RUN", log.getvalue())
         finally:
             TrackingTextTestResult.addSuccess = original
+
+
+class ResultInstanceIntegrityV72Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 1)
+
+    def test_unmodified_result_instance_is_accepted(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertTrue(verify_tracking_result_instance_bindings(
+            self.make_result(), snapshot))
+
+    def test_instance_success_callback_shadow_is_rejected(self):
+        result = self.make_result()
+        snapshot = snapshot_tracking_result_callbacks()
+        result.addSuccess = lambda test: None
+        self.assertFalse(verify_tracking_result_instance_bindings(result, snapshot))
+
+    def test_instance_start_and_stop_callback_shadows_are_rejected(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        for name in ("startTest", "stopTest"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                setattr(result, name, lambda test: None)
+                self.assertFalse(verify_tracking_result_instance_bindings(result, snapshot))
+
+    def test_untrusted_result_subclass_is_rejected(self):
+        class Substitute(TrackingTextTestResult):
+            pass
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertFalse(verify_tracking_result_instance_bindings(
+            Substitute(StringIO(), True, 1), snapshot))
 
 
 if __name__ == "__main__":
