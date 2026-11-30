@@ -201,6 +201,25 @@ def verify_runner_instance_method_bindings(runner: object) -> bool:
         return False
 
 
+def snapshot_runner_result_factory() -> tuple | None:
+    """Pin the TextTestRunner class-level result factory and Python code."""
+    fn = vars(unittest.TextTestRunner).get("_makeResult")
+    if type(fn) is not type(snapshot_runner_result_factory):
+        return None
+    return (fn, fn.__code__)
+
+
+def verify_runner_result_factory_snapshot(snapshot: object) -> bool:
+    """Fail closed on class factory replacement or in-place code mutation."""
+    return (
+        type(snapshot) is tuple and len(snapshot) == 2
+        and type(snapshot[0]) is type(snapshot_runner_result_factory)
+        and type(snapshot[1]) is type(snapshot_runner_result_factory.__code__)
+        and vars(unittest.TextTestRunner).get("_makeResult") is snapshot[0]
+        and snapshot[0].__code__ is snapshot[1]
+    )
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1068,6 +1087,10 @@ def run(argv: list[str] | None = None) -> int:
     if result_callback_snapshot is None:
         print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
         return 1
+    runner_factory_snapshot = snapshot_runner_result_factory()
+    if runner_factory_snapshot is None:
+        print("PP_CI_RUNNER_RESULT_FACTORY_INVALID / HOLD / DENY")
+        return 1
     runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
     if not verify_text_test_runner_configuration(runner):
         print("PP_CI_TEST_RUNNER_CONFIGURATION_INVALID / HOLD / DENY")
@@ -1076,6 +1099,9 @@ def run(argv: list[str] | None = None) -> int:
         print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_INVALID / HOLD / DENY")
         return 1
     result = runner.run(combined)
+    if not verify_runner_result_factory_snapshot(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
     if not verify_runner_instance_method_bindings(runner):
         print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_CHANGED / HOLD / DENY")
         return 1
