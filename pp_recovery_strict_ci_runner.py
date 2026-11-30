@@ -129,6 +129,34 @@ def verify_tracking_result_instance_bindings(result: object, snapshot: object) -
     return True
 
 
+def snapshot_result_verdict_method() -> tuple | None:
+    """Pin the base unittest result verdict method and its code object."""
+    fn = vars(unittest.TestResult).get("wasSuccessful")
+    if type(fn) is not type(snapshot_result_verdict_method):
+        return None
+    return (fn, fn.__code__)
+
+
+def verify_result_verdict_method(result: object, snapshot: object) -> bool:
+    """Reject swapped code, subclass overrides and instance verdict shadowing."""
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or type(snapshot[0]) is not type(snapshot_result_verdict_method)
+            or type(snapshot[1]) is not type(snapshot_result_verdict_method.__code__)
+            or type(result) is not TrackingTextTestResult):
+        return False
+    try:
+        if ("wasSuccessful" in vars(result)
+                or vars(unittest.TestResult).get("wasSuccessful") is not snapshot[0]
+                or snapshot[0].__code__ is not snapshot[1]
+                or inspect.getattr_static(type(result), "wasSuccessful") is not snapshot[0]):
+            return False
+        bound = getattr(result, "wasSuccessful")
+        return (getattr(bound, "__self__", None) is result
+                and getattr(bound, "__func__", None) is snapshot[0])
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -988,6 +1016,10 @@ def run(argv: list[str] | None = None) -> int:
     if suite_instance_snapshot is None:
         print("PP_CI_TEST_SUITE_INSTANCE_SNAPSHOT_INVALID / HOLD / DENY")
         return 1
+    result_verdict_snapshot = snapshot_result_verdict_method()
+    if result_verdict_snapshot is None:
+        print("PP_CI_RESULT_VERDICT_METHOD_INVALID / HOLD / DENY")
+        return 1
     result_callback_snapshot = snapshot_tracking_result_callbacks()
     if result_callback_snapshot is None:
         print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
@@ -1130,6 +1162,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_tracking_result_instance_bindings(result, result_callback_snapshot):
         print("PP_CI_RESULT_INSTANCE_CALLBACK_INVALID / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_method(result, result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_METHOD_CHANGED / HOLD / DENY")
         return 1
     print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
     return 0
