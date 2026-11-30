@@ -249,6 +249,32 @@ RESULT_INITIAL_LIST_FIELDS = (
 )
 
 
+RESULT_STANDARD_LIST_FIELDS = (
+    "errors", "failures", "skipped", "expectedFailures",
+    "unexpectedSuccesses",
+)
+RESULT_STANDARD_FLAG_FIELDS = ("shouldStop", "failfast", "buffer", "tb_locals")
+
+
+def verify_result_initial_standard_state(result: object) -> bool:
+    """Require the base unittest result journals and flags to start clean.
+
+    This complements the custom tracker journals: a factory must not create
+    a pre-stopped result or seed hidden failure/skip/success state.
+    """
+    if type(result) is not TrackingTextTestResult:
+        return False
+    try:
+        state = vars(result)
+        return (
+            all(type(state.get(name)) is list and not state[name]
+                for name in RESULT_STANDARD_LIST_FIELDS)
+            and all(state.get(name) is False for name in RESULT_STANDARD_FLAG_FIELDS)
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
 def verify_runner_result_factory_output(runner: object, callback_snapshot: object) -> bool:
     """Create one inert probe result and verify its evidence contract.
 
@@ -264,8 +290,11 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                 or type(result.testsRun) is not int or result.testsRun != 0):
             return False
         state = vars(result)
-        return all(type(state.get(name)) is list and not state[name]
-                   for name in RESULT_INITIAL_LIST_FIELDS)
+        return (
+            all(type(state.get(name)) is list and not state[name]
+                for name in RESULT_INITIAL_LIST_FIELDS)
+            and verify_result_initial_standard_state(result)
+        )
     except (AttributeError, TypeError, ValueError):
         return False
 
