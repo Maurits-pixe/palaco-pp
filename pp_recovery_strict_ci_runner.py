@@ -220,6 +220,28 @@ def verify_runner_result_factory_snapshot(snapshot: object) -> bool:
     )
 
 
+def verify_runner_result_factory_execution_parameters(snapshot: object) -> bool:
+    """Require the result factory to retain its parameter-free Python contract.
+
+    Function identity and code-object identity alone do not rule out changes
+    to function defaults, keyword defaults, closure or attached metadata.
+    The standard _makeResult factory takes only self and has none of these.
+    """
+    if not verify_runner_result_factory_snapshot(snapshot):
+        return False
+    fn = snapshot[0]
+    try:
+        return (
+            fn.__defaults__ is None
+            and fn.__kwdefaults__ is None
+            and fn.__closure__ is None
+            and type(fn.__dict__) is dict
+            and not fn.__dict__
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1091,6 +1113,9 @@ def run(argv: list[str] | None = None) -> int:
     if runner_factory_snapshot is None:
         print("PP_CI_RUNNER_RESULT_FACTORY_INVALID / HOLD / DENY")
         return 1
+    if not verify_runner_result_factory_execution_parameters(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
     runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
     if not verify_text_test_runner_configuration(runner):
         print("PP_CI_TEST_RUNNER_CONFIGURATION_INVALID / HOLD / DENY")
@@ -1101,6 +1126,9 @@ def run(argv: list[str] | None = None) -> int:
     result = runner.run(combined)
     if not verify_runner_result_factory_snapshot(runner_factory_snapshot):
         print("PP_CI_RUNNER_RESULT_FACTORY_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_execution_parameters(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_PARAMETERS_CHANGED / HOLD / DENY")
         return 1
     if not verify_runner_instance_method_bindings(runner):
         print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_CHANGED / HOLD / DENY")
