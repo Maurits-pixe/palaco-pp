@@ -35,7 +35,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
     verify_runner_result_factory_execution_parameters,
-    verify_runner_result_factory_output,
+    verify_runner_result_factory_output, verify_result_initial_standard_state,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2361,6 +2361,51 @@ class ResultFactoryOutputContractV78Tests(unittest.TestCase):
                    return_value=inventory):
             with patch.object(unittest.TextTestRunner, "_makeResult",
                               lambda self: unittest.TestResult()):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class ResultFactoryStandardStateV79Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_standard_result_starts_clean(self):
+        self.assertTrue(verify_result_initial_standard_state(self.make_result()))
+
+    def test_prepopulated_unittest_journals_are_denied(self):
+        for name in ("errors", "failures", "skipped",
+                     "expectedFailures", "unexpectedSuccesses"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                getattr(result, name).append(("forged", "entry"))
+                self.assertFalse(verify_result_initial_standard_state(result))
+
+    def test_retyped_unittest_journals_are_denied(self):
+        for name in ("errors", "failures", "skipped",
+                     "expectedFailures", "unexpectedSuccesses"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                setattr(result, name, ())
+                self.assertFalse(verify_result_initial_standard_state(result))
+
+    def test_stop_and_execution_flags_are_denied(self):
+        for name in ("shouldStop", "failfast", "buffer", "tb_locals"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                setattr(result, name, True)
+                self.assertFalse(verify_result_initial_standard_state(result))
+
+    def test_pre_stopped_factory_output_blocks_strict_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def poisoned(self):
+            result = self.resultclass(self.stream, self.descriptions, self.verbosity)
+            result.shouldStop = True
+            return result
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch.object(unittest.TextTestRunner, "_makeResult", poisoned):
                 with redirect_stdout(StringIO()) as output:
                     self.assertEqual(1, run())
                 self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
