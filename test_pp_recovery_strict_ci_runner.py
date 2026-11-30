@@ -31,6 +31,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_tracking_result_callbacks, verify_tracking_result_callback_snapshot,
     verify_tracking_result_instance_bindings,
     snapshot_result_verdict_method, verify_result_verdict_method,
+    verify_text_test_runner_configuration,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2141,6 +2142,49 @@ class ResultVerdictMethodIntegrityV73Tests(unittest.TestCase):
         finally:
             unittest.TestResult.wasSuccessful.__code__ = original
         self.assertTrue(verify_result_verdict_method(result, snapshot))
+
+
+class TestRunnerConfigurationIntegrityV74Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_standard_runner_configuration_is_accepted(self):
+        self.assertTrue(verify_text_test_runner_configuration(self.make_runner()))
+
+    def test_alternate_result_collector_is_denied(self):
+        runner = self.make_runner()
+        runner.resultclass = unittest.TextTestResult
+        self.assertFalse(verify_text_test_runner_configuration(runner))
+
+    def test_unsafe_runner_execution_flags_are_denied(self):
+        for name, value in (("verbosity", 1), ("failfast", True),
+                            ("buffer", True), ("tb_locals", True)):
+            with self.subTest(name=name):
+                runner = self.make_runner()
+                setattr(runner, name, value)
+                self.assertFalse(verify_text_test_runner_configuration(runner))
+
+    def test_subclass_runner_is_denied(self):
+        class UnreviewedRunner(unittest.TextTestRunner):
+            pass
+        runner = UnreviewedRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+        self.assertFalse(verify_text_test_runner_configuration(runner))
+
+    def test_runner_resultclass_mutated_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def alter_runner(runner_self, suite):
+            runner_self.resultclass = unittest.TextTestResult
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       autospec=True, side_effect=alter_runner):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_RUNNER_CONFIGURATION_CHANGED", output.getvalue())
 
 
 if __name__ == "__main__":
