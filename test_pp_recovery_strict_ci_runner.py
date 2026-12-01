@@ -2463,11 +2463,15 @@ class DualResultFactoryProbeV80Tests(unittest.TestCase):
         shared = self.make_runner()._makeResult()
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
-            with patch.object(unittest.TextTestRunner, "_makeResult",
-                              lambda self: shared):
-                with redirect_stdout(StringIO()) as output:
-                    self.assertEqual(1, run())
-                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+            # Isolate v80's output contract from v77's earlier class-level
+            # function parameter guard in this deliberately mocked scenario.
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_execution_parameters",
+                       return_value=True):
+                with patch.object(unittest.TextTestRunner, "_makeResult",
+                                  lambda self: shared):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
 
 
 if __name__ == "__main__":
