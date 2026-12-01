@@ -475,6 +475,41 @@ def verify_base_result_callback_parameters(snapshot: object) -> bool:
         return False
 
 
+RESULT_RUN_LIFECYCLE_METHODS = ("startTestRun", "stopTestRun", "stop")
+
+
+def snapshot_result_run_lifecycle() -> dict | None:
+    """Pin upstream unittest.TestResult run-control methods and their code."""
+    snapshot = {}
+    for name in RESULT_RUN_LIFECYCLE_METHODS:
+        method = vars(unittest.TestResult).get(name)
+        if type(method) is not type(snapshot_result_run_lifecycle):
+            return None
+        snapshot[name] = (method, method.__code__)
+    return snapshot
+
+
+def verify_result_run_lifecycle(snapshot: object) -> bool:
+    """Reject changed run-control methods, executable code and defaults."""
+    if type(snapshot) is not dict or set(snapshot) != set(RESULT_RUN_LIFECYCLE_METHODS):
+        return False
+    try:
+        for name, pair in snapshot.items():
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not type(verify_result_run_lifecycle)
+                    or type(pair[1]) is not type(verify_result_run_lifecycle.__code__)
+                    or vars(unittest.TestResult).get(name) is not pair[0]
+                    or pair[0].__code__ is not pair[1]
+                    or pair[0].__defaults__ is not None
+                    or pair[0].__kwdefaults__ is not None
+                    or type(vars(pair[0])) is not dict
+                    or vars(pair[0])):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1345,6 +1380,10 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_text_result_callback_parameters(text_result_callback_snapshot):
         print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
         return 1
+    run_lifecycle_snapshot = snapshot_result_run_lifecycle()
+    if not verify_result_run_lifecycle(run_lifecycle_snapshot):
+        print("PP_CI_RESULT_RUN_LIFECYCLE_INVALID / HOLD / DENY")
+        return 1
     base_callback_snapshot = snapshot_base_result_callbacks()
     if base_callback_snapshot is None:
         print("PP_CI_BASE_RESULT_CALLBACKS_INVALID / HOLD / DENY")
@@ -1391,6 +1430,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_text_result_callback_parameters(text_result_callback_snapshot):
         print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_result_run_lifecycle(run_lifecycle_snapshot):
+        print("PP_CI_RESULT_RUN_LIFECYCLE_CHANGED / HOLD / DENY")
         return 1
     if not verify_base_result_callback_snapshot(base_callback_snapshot):
         print("PP_CI_BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
