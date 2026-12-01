@@ -362,7 +362,14 @@ def snapshot_base_result_callbacks() -> dict | None:
         function = vars(unittest.TestResult).get(name)
         if type(function) is not type(snapshot_base_result_callbacks):
             return None
-        snapshot[name] = (function, function.__code__)
+        metadata = vars(function)
+        if set(metadata) - {"__wrapped__"}:
+            return None
+        wrapped = metadata.get("__wrapped__")
+        if wrapped is not None and type(wrapped) is not type(snapshot_base_result_callbacks):
+            return None
+        wrapped_snapshot = (wrapped, wrapped.__code__) if wrapped is not None else None
+        snapshot[name] = (function, function.__code__, wrapped_snapshot)
     return snapshot
 
 
@@ -371,7 +378,7 @@ def verify_base_result_callback_snapshot(snapshot: object) -> bool:
     if type(snapshot) is not dict or set(snapshot) != set(BASE_RESULT_CALLBACK_METHODS):
         return False
     for name, pair in snapshot.items():
-        if (type(pair) is not tuple or len(pair) != 2
+        if (type(pair) is not tuple or len(pair) != 3
                 or type(pair[0]) is not type(snapshot_base_result_callbacks)
                 or type(pair[1]) is not type(snapshot_base_result_callbacks.__code__)
                 or vars(unittest.TestResult).get(name) is not pair[0]
@@ -442,11 +449,22 @@ def verify_base_result_callback_parameters(snapshot: object) -> bool:
     if not verify_base_result_callback_snapshot(snapshot):
         return False
     try:
-        for function, _code in snapshot.values():
+        for function, _code, wrapped_snapshot in snapshot.values():
+            metadata = vars(function)
             if (function.__defaults__ is not None
                     or function.__kwdefaults__ is not None
-                    or type(function.__dict__) is not dict
-                    or function.__dict__):
+                    or type(metadata) is not dict
+                    or set(metadata) - {"__wrapped__"}):
+                return False
+            wrapped = metadata.get("__wrapped__")
+            if wrapped_snapshot is None:
+                if wrapped is not None:
+                    return False
+            elif (type(wrapped_snapshot) is not tuple
+                  or len(wrapped_snapshot) != 2
+                  or wrapped is not wrapped_snapshot[0]
+                  or type(wrapped) is not type(verify_base_result_callback_parameters)
+                  or wrapped.__code__ is not wrapped_snapshot[1]):
                 return False
         return True
     except (AttributeError, TypeError):
