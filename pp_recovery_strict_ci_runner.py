@@ -412,6 +412,27 @@ def verify_text_result_callback_snapshot(snapshot: object) -> bool:
         return False
 
 
+def verify_text_result_callback_parameters(snapshot: object) -> bool:
+    """Deny runtime changes to intermediate result callback defaults/metadata.
+
+    The eight standard TextTestResult callback implementations do not use
+    positional defaults, keyword defaults, or dynamic function attributes.
+    Method identity and executable code remain checked separately by v85.
+    """
+    if not verify_text_result_callback_snapshot(snapshot):
+        return False
+    try:
+        for function, _code in snapshot.values():
+            if (function.__defaults__ is not None
+                    or function.__kwdefaults__ is not None
+                    or type(function.__dict__) is not dict
+                    or function.__dict__):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1279,6 +1300,9 @@ def run(argv: list[str] | None = None) -> int:
     if text_result_callback_snapshot is None:
         print("PP_CI_TEXT_RESULT_CALLBACKS_INVALID / HOLD / DENY")
         return 1
+    if not verify_text_result_callback_parameters(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
     base_callback_snapshot = snapshot_base_result_callbacks()
     if base_callback_snapshot is None:
         print("PP_CI_BASE_RESULT_CALLBACKS_INVALID / HOLD / DENY")
@@ -1319,6 +1343,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_text_result_callback_snapshot(text_result_callback_snapshot):
         print("PP_CI_TEXT_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_parameters(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
         return 1
     if not verify_base_result_callback_snapshot(base_callback_snapshot):
         print("PP_CI_BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
