@@ -43,6 +43,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_text_result_callback_parameters,
     verify_base_result_callback_parameters,
     snapshot_result_run_lifecycle, verify_result_run_lifecycle,
+    verify_result_instance_run_lifecycle,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2929,6 +2930,40 @@ class ResultRunLifecycleIntegrityV90Tests(unittest.TestCase):
                     self.assertIn("RESULT_RUN_LIFECYCLE_CHANGED", output.getvalue())
         finally:
             unittest.TestResult.stopTestRun = original
+
+
+class ResultInstanceRunLifecycleV91Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_unmodified_result_lifecycle_bindings_are_accepted(self):
+        self.assertTrue(verify_result_instance_run_lifecycle(
+            self.make_result(), snapshot_result_run_lifecycle()))
+
+    def test_instance_start_run_override_is_rejected(self):
+        result = self.make_result()
+        result.startTestRun = lambda: None
+        self.assertFalse(verify_result_instance_run_lifecycle(
+            result, snapshot_result_run_lifecycle()))
+
+    def test_instance_stop_run_override_is_rejected(self):
+        result = self.make_result()
+        result.stopTestRun = lambda: None
+        self.assertFalse(verify_result_instance_run_lifecycle(
+            result, snapshot_result_run_lifecycle()))
+
+    def test_instance_stop_override_is_rejected(self):
+        result = self.make_result()
+        result.stop = lambda: None
+        self.assertFalse(verify_result_instance_run_lifecycle(
+            result, snapshot_result_run_lifecycle()))
+
+    def test_intermediate_lifecycle_dispatch_override_is_rejected(self):
+        result = self.make_result()
+        snapshot = snapshot_result_run_lifecycle()
+        with patch.object(unittest.TextTestResult, "stop", lambda self: None):
+            self.assertFalse(verify_result_instance_run_lifecycle(result, snapshot))
+        self.assertTrue(verify_result_instance_run_lifecycle(result, snapshot))
 
 
 if __name__ == "__main__":
