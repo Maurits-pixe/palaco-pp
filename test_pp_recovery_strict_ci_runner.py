@@ -38,6 +38,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_runner_result_factory_output, verify_result_initial_standard_state,
     verify_result_probe_journal_independence,
     verify_executed_result_journal_separation,
+    snapshot_base_result_callbacks, verify_base_result_callback_snapshot,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2541,6 +2542,51 @@ class ExecutedResultJournalSeparationV82Tests(unittest.TestCase):
 
     def test_untracked_executed_result_type_is_denied(self):
         self.assertFalse(verify_executed_result_journal_separation(unittest.TestResult()))
+
+
+class BaseResultCallbackIntegrityV83Tests(unittest.TestCase):
+    def test_base_result_callback_snapshot_is_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(6, len(snapshot))
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_base_result_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        with patch.object(unittest.TestResult, "startTest", lambda self, test: None):
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_base_result_callback_code_swap_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        original = unittest.TestResult.addSuccess.__code__
+        def replacement(self, test):
+            return None
+        try:
+            unittest.TestResult.addSuccess.__code__ = replacement.__code__
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        finally:
+            unittest.TestResult.addSuccess.__code__ = original
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_base_result_callback_mutation_during_run_is_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.startTest
+        def mutate(_suite):
+            unittest.TestResult.startTest = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN",
+                                  output.getvalue())
+        finally:
+            unittest.TestResult.startTest = original
 
 
 if __name__ == "__main__":
