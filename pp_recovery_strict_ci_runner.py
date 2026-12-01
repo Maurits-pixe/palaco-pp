@@ -464,7 +464,11 @@ def verify_base_result_callback_parameters(snapshot: object) -> bool:
                   or len(wrapped_snapshot) != 2
                   or wrapped is not wrapped_snapshot[0]
                   or type(wrapped) is not type(verify_base_result_callback_parameters)
-                  or wrapped.__code__ is not wrapped_snapshot[1]):
+                  or wrapped.__code__ is not wrapped_snapshot[1]
+                  or wrapped.__defaults__ is not None
+                  or wrapped.__kwdefaults__ is not None
+                  or type(vars(wrapped)) is not dict
+                  or vars(wrapped)):
                 return False
         return True
     except (AttributeError, TypeError):
