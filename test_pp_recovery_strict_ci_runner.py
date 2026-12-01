@@ -41,6 +41,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_base_result_callbacks, verify_base_result_callback_snapshot,
     snapshot_text_result_callbacks, verify_text_result_callback_snapshot,
     verify_text_result_callback_parameters,
+    verify_base_result_callback_parameters,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2735,6 +2736,55 @@ class TextResultCallbackParameterIntegrityV86Tests(unittest.TestCase):
                     with redirect_stdout(StringIO()) as output:
                         self.assertEqual(1, run())
                     self.assertIn("TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED",
+                                  output.getvalue())
+        finally:
+            fn.__defaults__ = original
+
+
+class BaseResultCallbackParameterIntegrityV87Tests(unittest.TestCase):
+    def test_base_callback_parameters_are_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_positional_defaults_are_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addSuccess
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_keyword_defaults_are_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addFailure
+        with patch.object(fn, "__kwdefaults__", {"test": None}):
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_function_metadata_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addError
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_default_mutation_during_run_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TestResult.addSuccess
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACK_PARAMETERS_CHANGED",
                                   output.getvalue())
         finally:
             fn.__defaults__ = original
