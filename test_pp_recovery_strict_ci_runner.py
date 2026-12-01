@@ -36,6 +36,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
     verify_runner_result_factory_execution_parameters,
     verify_runner_result_factory_output, verify_result_initial_standard_state,
+    verify_result_probe_journal_independence,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2472,6 +2473,44 @@ class DualResultFactoryProbeV80Tests(unittest.TestCase):
                     with redirect_stdout(StringIO()) as output:
                         self.assertEqual(1, run())
                     self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class ResultJournalIndependenceV81Tests(unittest.TestCase):
+    def make_pair(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def test_independent_journal_lists_are_accepted(self):
+        first, second = self.make_pair()
+        self.assertTrue(verify_result_probe_journal_independence(first, second))
+
+    def test_shared_custom_journal_between_results_is_denied(self):
+        first, second = self.make_pair()
+        second.test_event_trace = first.test_event_trace
+        self.assertFalse(verify_result_probe_journal_independence(first, second))
+
+    def test_shared_standard_journal_between_results_is_denied(self):
+        first, second = self.make_pair()
+        second.errors = first.errors
+        self.assertFalse(verify_result_probe_journal_independence(first, second))
+
+    def test_alias_between_different_journals_within_result_is_denied(self):
+        first, second = self.make_pair()
+        first.stopped_test_ids = first.started_test_ids
+        self.assertFalse(verify_result_probe_journal_independence(first, second))
+
+    def test_factory_probe_denies_distinct_results_with_aliased_journals(self):
+        runner = unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        shared = []
+        def aliased(self):
+            result = original(self)
+            result.test_event_trace = shared
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", aliased):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
 
 
 if __name__ == "__main__":
