@@ -349,8 +349,10 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         return False
 
 
-BASE_RESULT_CALLBACK_METHODS = ("startTest", "stopTest", "addSuccess",
-                                "addFailure", "addError", "addSkip")
+BASE_RESULT_CALLBACK_METHODS = (
+    "startTest", "stopTest", "addSuccess", "addFailure", "addError",
+    "addSkip", "addExpectedFailure", "addUnexpectedSuccess",
+)
 
 
 def snapshot_base_result_callbacks() -> dict | None:
