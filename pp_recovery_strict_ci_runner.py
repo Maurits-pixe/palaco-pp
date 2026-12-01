@@ -585,31 +585,41 @@ def verify_result_instance_run_lifecycle(result: object, snapshot: object) -> bo
 
 
 def snapshot_subtest_result_callback() -> tuple | None:
-    """Pin upstream unittest.TestResult.addSubTest and its executable code."""
-    method = vars(unittest.TestResult).get("addSubTest")
-    if type(method) is not type(snapshot_subtest_result_callback):
+    """Pin distinct TestResult and TextTestResult subtest implementations."""
+    base = vars(unittest.TestResult).get("addSubTest")
+    text_method = vars(unittest.TextTestResult).get("addSubTest")
+    if (type(base) is not type(snapshot_subtest_result_callback)
+            or type(text_method) is not type(snapshot_subtest_result_callback)):
         return None
-    return (method, method.__code__)
+    return (base, base.__code__, text_method, text_method.__code__)
 
 
 def verify_subtest_result_callback(snapshot: object) -> bool:
-    """Fail closed if subtest error reporting can be redirected or changed."""
-    if (type(snapshot) is not tuple or len(snapshot) != 2
+    """Fail closed on mutation of either legitimate subtest callback layer."""
+    if (type(snapshot) is not tuple or len(snapshot) != 4
             or type(snapshot[0]) is not type(verify_subtest_result_callback)
-            or type(snapshot[1]) is not type(verify_subtest_result_callback.__code__)):
+            or type(snapshot[1]) is not type(verify_subtest_result_callback.__code__)
+            or type(snapshot[2]) is not type(verify_subtest_result_callback)
+            or type(snapshot[3]) is not type(verify_subtest_result_callback.__code__)):
         return False
     try:
-        method = snapshot[0]
-        return (vars(unittest.TestResult).get("addSubTest") is method
-                and method.__code__ is snapshot[1]
-                and inspect.getattr_static(unittest.TextTestResult, "addSubTest", None) is method
-                and inspect.getattr_static(TrackingTextTestResult, "addSubTest", None) is method
-                and method.__defaults__ is None
-                and method.__kwdefaults__ is None
-                and method.__closure__ is None
-                and type(vars(method)) is dict
-                and not vars(method))
-    except (AttributeError, TypeError):
+        base, base_code, text_method, text_code = snapshot
+        closure = text_method.__closure__
+        return (vars(unittest.TestResult).get("addSubTest") is base
+                and base.__code__ is base_code
+                and vars(unittest.TextTestResult).get("addSubTest") is text_method
+                and text_method.__code__ is text_code
+                and inspect.getattr_static(TrackingTextTestResult, "addSubTest", None) is text_method
+                and base.__defaults__ is None
+                and base.__kwdefaults__ is None
+                and base.__closure__ is None
+                and type(vars(base)) is dict and not vars(base)
+                and text_method.__defaults__ is None
+                and text_method.__kwdefaults__ is None
+                and type(closure) is tuple and len(closure) == 1
+                and closure[0].cell_contents is unittest.TextTestResult
+                and type(vars(text_method)) is dict and not vars(text_method))
+    except (AttributeError, TypeError, ValueError):
         return False
 
 
