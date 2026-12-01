@@ -39,6 +39,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_result_probe_journal_independence,
     verify_executed_result_journal_separation,
     snapshot_base_result_callbacks, verify_base_result_callback_snapshot,
+    snapshot_text_result_callbacks, verify_text_result_callback_snapshot,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2637,6 +2638,56 @@ class ExtendedBaseResultOutcomeIntegrityV84Tests(unittest.TestCase):
                                   output.getvalue())
         finally:
             unittest.TestResult.addUnexpectedSuccess = original
+
+
+class TextResultCallbackDispatchV85Tests(unittest.TestCase):
+    def test_text_result_callback_dispatch_is_accepted(self):
+        snapshot = snapshot_text_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(8, len(snapshot))
+        self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+
+    def test_text_result_method_rebinding_is_rejected(self):
+        snapshot = snapshot_text_result_callbacks()
+        with patch.object(unittest.TextTestResult, "addSuccess",
+                          lambda self, test: None):
+            self.assertFalse(verify_text_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+
+    def test_text_result_method_code_swap_is_rejected(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addSuccess
+        original = fn.__code__
+        class CompatibleReplacement(unittest.TextTestResult):
+            def addSuccess(self, test):
+                return super().addSuccess(test)
+        self.assertEqual(len(original.co_freevars),
+                         len(CompatibleReplacement.addSuccess.__code__.co_freevars))
+        try:
+            fn.__code__ = CompatibleReplacement.addSuccess.__code__
+            self.assertFalse(verify_text_result_callback_snapshot(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+
+    def test_text_result_mutation_during_run_is_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TextTestResult.addSuccess
+        def mutate(_suite):
+            unittest.TextTestResult.addSuccess = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEXT_RESULT_CALLBACKS_CHANGED_DURING_RUN",
+                                  output.getvalue())
+        finally:
+            unittest.TextTestResult.addSuccess = original
 
 
 if __name__ == "__main__":
