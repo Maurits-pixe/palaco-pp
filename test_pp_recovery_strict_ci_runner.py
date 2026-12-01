@@ -32,6 +32,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_tracking_result_instance_bindings,
     snapshot_result_verdict_method, verify_result_verdict_method,
     verify_result_verdict_execution_parameters,
+    verify_executed_result_verdict_consistency,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3000,6 +3001,46 @@ class VerdictExecutionParametersV92Tests(unittest.TestCase):
             with redirect_stdout(StringIO()) as output:
                 self.assertEqual(1, run())
             self.assertIn("RESULT_VERDICT_PARAMETERS_INVALID", output.getvalue())
+
+
+class ExecutedVerdictConsistencyV93Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_clean_result_has_consistent_true_verdict(self):
+        result = self.make_result()
+        self.assertTrue(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_failure_journal_has_consistent_false_verdict(self):
+        result = self.make_result()
+        result.failures.append((object(), "synthetic failure"))
+        self.assertTrue(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_unexpected_success_has_consistent_false_verdict(self):
+        result = self.make_result()
+        result.unexpectedSuccesses.append(object())
+        self.assertTrue(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_non_list_standard_journal_is_rejected(self):
+        result = self.make_result()
+        result.errors = ()
+        self.assertFalse(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_runner_fails_closed_when_consistency_guard_denies(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                       return_value=False):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("EXECUTED_RESULT_VERDICT_INCONSISTENT",
+                              output.getvalue())
 
 
 if __name__ == "__main__":
