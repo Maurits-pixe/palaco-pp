@@ -2548,7 +2548,7 @@ class BaseResultCallbackIntegrityV83Tests(unittest.TestCase):
     def test_base_result_callback_snapshot_is_accepted(self):
         snapshot = snapshot_base_result_callbacks()
         self.assertIsNotNone(snapshot)
-        self.assertEqual(6, len(snapshot))
+        self.assertEqual(8, len(snapshot))
         self.assertTrue(verify_base_result_callback_snapshot(snapshot))
 
     def test_base_result_callback_rebinding_is_rejected(self):
@@ -2587,6 +2587,54 @@ class BaseResultCallbackIntegrityV83Tests(unittest.TestCase):
                                   output.getvalue())
         finally:
             unittest.TestResult.startTest = original
+
+
+class ExtendedBaseResultOutcomeIntegrityV84Tests(unittest.TestCase):
+    def test_base_outcome_snapshot_includes_expected_and_unexpected(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertIn("addExpectedFailure", snapshot)
+        self.assertIn("addUnexpectedSuccess", snapshot)
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_expected_failure_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        with patch.object(unittest.TestResult, "addExpectedFailure",
+                          lambda self, test, err: None):
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_unexpected_success_callback_code_mutation_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addUnexpectedSuccess
+        original = fn.__code__
+        def replacement(self, test):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_unexpected_success_callback_mutation_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.addUnexpectedSuccess
+        def mutate(_suite):
+            unittest.TestResult.addUnexpectedSuccess = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN",
+                                  output.getvalue())
+        finally:
+            unittest.TestResult.addUnexpectedSuccess = original
 
 
 if __name__ == "__main__":
