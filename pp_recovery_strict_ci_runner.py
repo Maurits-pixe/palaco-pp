@@ -182,6 +182,28 @@ def verify_result_verdict_execution_parameters(snapshot: object) -> bool:
         return False
 
 
+def verify_executed_result_verdict_consistency(result: object, snapshot: object) -> bool:
+    """Require the executed result's verdict to match its standard journals.
+
+    This is a separate consistency check, not an authority grant: a boolean
+    success must be exactly consistent with errors, failures and unexpected
+    successes, under the pinned and verified unittest verdict method.
+    """
+    if (not verify_result_verdict_method(result, snapshot)
+            or not verify_result_verdict_execution_parameters(snapshot)):
+        return False
+    try:
+        state = vars(result)
+        names = ("errors", "failures", "unexpectedSuccesses")
+        if any(type(state.get(name)) is not list for name in names):
+            return False
+        expected_success = not any(state[name] for name in names)
+        verdict = result.wasSuccessful()
+        return type(verdict) is bool and verdict is expected_success
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def verify_text_test_runner_configuration(runner: object) -> bool:
     """Reject unreviewed result collectors and changed runner execution flags.
 
@@ -1643,6 +1665,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_result_instance_run_lifecycle(result, run_lifecycle_snapshot):
         print("PP_CI_RESULT_INSTANCE_RUN_LIFECYCLE_INVALID / HOLD / DENY")
+        return 1
+    if not verify_executed_result_verdict_consistency(result, result_verdict_snapshot):
+        print("PP_CI_EXECUTED_RESULT_VERDICT_INCONSISTENT / HOLD / DENY")
         return 1
     print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
     return 0
