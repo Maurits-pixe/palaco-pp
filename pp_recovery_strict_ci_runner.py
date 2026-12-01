@@ -380,6 +380,38 @@ def verify_base_result_callback_snapshot(snapshot: object) -> bool:
     return True
 
 
+def snapshot_text_result_callbacks() -> dict | None:
+    """Pin resolved TextTestResult methods used by our result subclass.
+
+    This covers intermediate TextTestResult overrides as well as inherited
+    TestResult callbacks. Method objects and code are checked after execution.
+    """
+    snapshot = {}
+    for name in BASE_RESULT_CALLBACK_METHODS:
+        method = inspect.getattr_static(unittest.TextTestResult, name, None)
+        if type(method) is not type(snapshot_text_result_callbacks):
+            return None
+        snapshot[name] = (method, method.__code__)
+    return snapshot
+
+
+def verify_text_result_callback_snapshot(snapshot: object) -> bool:
+    """Fail closed on changed TextTestResult dispatch or executable code."""
+    if type(snapshot) is not dict or set(snapshot) != set(BASE_RESULT_CALLBACK_METHODS):
+        return False
+    try:
+        for name, pair in snapshot.items():
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not type(snapshot_text_result_callbacks)
+                    or type(pair[1]) is not type(snapshot_text_result_callbacks.__code__)
+                    or inspect.getattr_static(unittest.TextTestResult, name, None) is not pair[0]
+                    or pair[0].__code__ is not pair[1]):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1243,6 +1275,10 @@ def run(argv: list[str] | None = None) -> int:
     if result_verdict_snapshot is None:
         print("PP_CI_RESULT_VERDICT_METHOD_INVALID / HOLD / DENY")
         return 1
+    text_result_callback_snapshot = snapshot_text_result_callbacks()
+    if text_result_callback_snapshot is None:
+        print("PP_CI_TEXT_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
     base_callback_snapshot = snapshot_base_result_callbacks()
     if base_callback_snapshot is None:
         print("PP_CI_BASE_RESULT_CALLBACKS_INVALID / HOLD / DENY")
@@ -1280,6 +1316,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_text_test_runner_configuration(runner):
         print("PP_CI_TEST_RUNNER_CONFIGURATION_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_snapshot(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
         return 1
     if not verify_base_result_callback_snapshot(base_callback_snapshot):
         print("PP_CI_BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
