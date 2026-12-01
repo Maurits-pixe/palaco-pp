@@ -31,6 +31,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_tracking_result_callbacks, verify_tracking_result_callback_snapshot,
     verify_tracking_result_instance_bindings,
     snapshot_result_verdict_method, verify_result_verdict_method,
+    verify_result_verdict_execution_parameters,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -2964,6 +2965,41 @@ class ResultInstanceRunLifecycleV91Tests(unittest.TestCase):
         with patch.object(unittest.TextTestResult, "stop", lambda self: None):
             self.assertFalse(verify_result_instance_run_lifecycle(result, snapshot))
         self.assertTrue(verify_result_instance_run_lifecycle(result, snapshot))
+
+
+class VerdictExecutionParametersV92Tests(unittest.TestCase):
+    def test_unmodified_success_verdict_parameters_are_accepted(self):
+        snapshot = snapshot_result_verdict_method()
+        self.assertTrue(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_success_verdict_positional_defaults_are_denied(self):
+        snapshot = snapshot_result_verdict_method()
+        fn = unittest.TestResult.wasSuccessful
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_success_verdict_keyword_defaults_are_denied(self):
+        snapshot = snapshot_result_verdict_method()
+        fn = unittest.TestResult.wasSuccessful
+        with patch.object(fn, "__kwdefaults__", {"flag": False}):
+            self.assertFalse(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_success_verdict_dynamic_metadata_is_denied(self):
+        snapshot = snapshot_result_verdict_method()
+        fn = unittest.TestResult.wasSuccessful
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_result_verdict_execution_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_preflight_refuses_modified_verdict_defaults(self):
+        fn = unittest.TestResult.wasSuccessful
+        with patch.object(fn, "__defaults__", (None,)):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(1, run())
+            self.assertIn("RESULT_VERDICT_PARAMETERS_INVALID", output.getvalue())
 
 
 if __name__ == "__main__":
