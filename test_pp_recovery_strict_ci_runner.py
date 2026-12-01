@@ -3095,5 +3095,57 @@ class SubTestResultCallbackIntegrityV94Tests(unittest.TestCase):
             unittest.TestResult.addSubTest = original
 
 
+class SubTestIntermediateDispatchV95Tests(unittest.TestCase):
+    def test_base_and_intermediate_subtest_callbacks_are_independently_pinned(self):
+        snapshot = snapshot_subtest_result_callback()
+        self.assertIsNot(snapshot[0], snapshot[2])
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(unittest.TextTestResult, "addSubTest",
+                          lambda self, test, subtest, err: None):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_code_swap_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TextTestResult.addSubTest
+        original = fn.__code__
+        class Replacement(unittest.TextTestResult):
+            def addSubTest(self, test, subtest, err):
+                return super().addSubTest(test, subtest, err)
+        try:
+            fn.__code__ = Replacement.addSubTest.__code__
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_defaults_are_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TextTestResult.addSubTest
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_mutation_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TextTestResult.addSubTest
+        def mutate(_suite):
+            unittest.TextTestResult.addSubTest = lambda self, test, subtest, err: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("SUBTEST_CALLBACK_CHANGED", output.getvalue())
+        finally:
+            unittest.TextTestResult.addSubTest = original
+
+
 if __name__ == "__main__":
     unittest.main()
