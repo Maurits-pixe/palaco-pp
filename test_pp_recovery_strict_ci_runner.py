@@ -33,6 +33,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_result_verdict_method, verify_result_verdict_method,
     verify_result_verdict_execution_parameters,
     verify_executed_result_verdict_consistency,
+    snapshot_subtest_result_callback, verify_subtest_result_callback,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3041,6 +3042,57 @@ class ExecutedVerdictConsistencyV93Tests(unittest.TestCase):
                     self.assertEqual(1, run())
                 self.assertIn("EXECUTED_RESULT_VERDICT_INCONSISTENT",
                               output.getvalue())
+
+
+class SubTestResultCallbackIntegrityV94Tests(unittest.TestCase):
+    def test_unmodified_subtest_callback_is_accepted(self):
+        snapshot = snapshot_subtest_result_callback()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_base_subtest_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(unittest.TestResult, "addSubTest",
+                          lambda self, test, subtest, err: None):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_subtest_callback_code_change_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TestResult.addSubTest
+        original = fn.__code__
+        def replacement(self, test, subtest, err):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_subtest_callback_defaults_are_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TestResult.addSubTest
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+
+    def test_subtest_callback_changed_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.addSubTest
+        def mutate(_suite):
+            unittest.TestResult.addSubTest = lambda self, test, subtest, err: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("SUBTEST_CALLBACK_CHANGED", output.getvalue())
+        finally:
+            unittest.TestResult.addSubTest = original
 
 
 if __name__ == "__main__":
