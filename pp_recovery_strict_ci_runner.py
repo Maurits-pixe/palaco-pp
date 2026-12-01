@@ -433,6 +433,26 @@ def verify_text_result_callback_parameters(snapshot: object) -> bool:
         return False
 
 
+def verify_base_result_callback_parameters(snapshot: object) -> bool:
+    """Require base unittest callback functions to retain clean parameters.
+
+    This complements the identity/code pinning of v83-v84 and prevents
+    persistent defaults or metadata modifications that preserve __code__.
+    """
+    if not verify_base_result_callback_snapshot(snapshot):
+        return False
+    try:
+        for function, _code in snapshot.values():
+            if (function.__defaults__ is not None
+                    or function.__kwdefaults__ is not None
+                    or type(function.__dict__) is not dict
+                    or function.__dict__):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1307,6 +1327,9 @@ def run(argv: list[str] | None = None) -> int:
     if base_callback_snapshot is None:
         print("PP_CI_BASE_RESULT_CALLBACKS_INVALID / HOLD / DENY")
         return 1
+    if not verify_base_result_callback_parameters(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
     result_callback_snapshot = snapshot_tracking_result_callbacks()
     if result_callback_snapshot is None:
         print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
@@ -1349,6 +1372,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_base_result_callback_snapshot(base_callback_snapshot):
         print("PP_CI_BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_parameters(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
         return 1
     if not verify_tracking_result_callback_snapshot(result_callback_snapshot):
         print("PP_CI_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
