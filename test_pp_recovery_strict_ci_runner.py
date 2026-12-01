@@ -2608,10 +2608,12 @@ class ExtendedBaseResultOutcomeIntegrityV84Tests(unittest.TestCase):
         snapshot = snapshot_base_result_callbacks()
         fn = unittest.TestResult.addUnexpectedSuccess
         original = fn.__code__
-        def replacement(self, test):
-            return None
+        class CompatibleReplacement(unittest.TestResult):
+            def addUnexpectedSuccess(self, test):
+                return super().addUnexpectedSuccess(test)
         try:
-            fn.__code__ = replacement.__code__
+            # Both functions carry the __class__ closure required by super().
+            fn.__code__ = CompatibleReplacement.addUnexpectedSuccess.__code__
             self.assertFalse(verify_base_result_callback_snapshot(snapshot))
         finally:
             fn.__code__ = original
