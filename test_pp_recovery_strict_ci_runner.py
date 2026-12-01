@@ -42,6 +42,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_text_result_callbacks, verify_text_result_callback_snapshot,
     verify_text_result_callback_parameters,
     verify_base_result_callback_parameters,
+    snapshot_result_run_lifecycle, verify_result_run_lifecycle,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2878,6 +2879,56 @@ class WrappedOriginalParameterIntegrityV89Tests(unittest.TestCase):
                                   output.getvalue())
         finally:
             fn.__defaults__ = original
+
+
+class ResultRunLifecycleIntegrityV90Tests(unittest.TestCase):
+    def test_unmodified_run_lifecycle_is_accepted(self):
+        snapshot = snapshot_result_run_lifecycle()
+        self.assertEqual({"startTestRun", "stopTestRun", "stop"}, set(snapshot))
+        self.assertTrue(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_method_rebinding_is_rejected(self):
+        snapshot = snapshot_result_run_lifecycle()
+        with patch.object(unittest.TestResult, "stop", lambda self: None):
+            self.assertFalse(verify_result_run_lifecycle(snapshot))
+        self.assertTrue(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_method_code_mutation_is_rejected(self):
+        snapshot = snapshot_result_run_lifecycle()
+        fn = unittest.TestResult.stopTestRun
+        original = fn.__code__
+        def replacement(self):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_result_run_lifecycle(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_default_mutation_is_rejected(self):
+        snapshot = snapshot_result_run_lifecycle()
+        fn = unittest.TestResult.startTestRun
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.stopTestRun
+        def mutate(_suite):
+            unittest.TestResult.stopTestRun = lambda self: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RESULT_RUN_LIFECYCLE_CHANGED", output.getvalue())
+        finally:
+            unittest.TestResult.stopTestRun = original
 
 
 if __name__ == "__main__":
