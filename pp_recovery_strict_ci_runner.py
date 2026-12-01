@@ -623,6 +623,28 @@ def verify_subtest_result_callback(snapshot: object) -> bool:
         return False
 
 
+def verify_executed_subtest_callback_binding(result: object, snapshot: object) -> bool:
+    """Require the executed collector's addSubTest to bind to its pinned class method.
+
+    This complements the two class callback snapshots from v95 and rejects
+    instance-level subtest dispatch shadowing on the actual result object.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_subtest_result_callback(snapshot)):
+        return False
+    try:
+        if "addSubTest" in vars(result):
+            return False
+        expected = snapshot[2]
+        if inspect.getattr_static(type(result), "addSubTest", None) is not expected:
+            return False
+        bound = getattr(result, "addSubTest")
+        return (getattr(bound, "__self__", None) is result
+                and getattr(bound, "__func__", None) is expected)
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1714,6 +1736,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_executed_result_verdict_consistency(result, result_verdict_snapshot):
         print("PP_CI_EXECUTED_RESULT_VERDICT_INCONSISTENT / HOLD / DENY")
+        return 1
+    if not verify_executed_subtest_callback_binding(result, subtest_callback_snapshot):
+        print("PP_CI_EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID / HOLD / DENY")
         return 1
     print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
     return 0
