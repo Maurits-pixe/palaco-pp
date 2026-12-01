@@ -391,7 +391,9 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                         for name in RESULT_INITIAL_LIST_FIELDS)
                     or not verify_result_initial_standard_state(result)):
                 return False
-        return verify_result_probe_journal_independence(first, second)
+        subtest_snapshot = snapshot_subtest_result_callback()
+        return (verify_result_probe_journal_independence(first, second)
+                and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -643,6 +645,18 @@ def verify_executed_subtest_callback_binding(result: object, snapshot: object) -
                 and getattr(bound, "__func__", None) is expected)
     except (AttributeError, TypeError):
         return False
+
+
+def verify_factory_probe_subtest_bindings(first: object, second: object,
+                                          snapshot: object) -> bool:
+    """Require two distinct inert result-factory outputs to bind addSubTest safely.
+
+    This complements v96's post-execution guard and catches poisoned factory
+    output before synthetic suite execution, without invoking the callbacks.
+    """
+    return (first is not second
+            and verify_executed_subtest_callback_binding(first, snapshot)
+            and verify_executed_subtest_callback_binding(second, snapshot))
 
 
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
