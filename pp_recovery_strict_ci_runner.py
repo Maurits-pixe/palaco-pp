@@ -157,6 +157,31 @@ def verify_result_verdict_method(result: object, snapshot: object) -> bool:
         return False
 
 
+def verify_result_verdict_execution_parameters(snapshot: object) -> bool:
+    """Deny unreviewed changes to unittest's success-verdict call contract.
+
+    This complements the function/code snapshots and instance binding checks
+    without invoking wasSuccessful on an unverified method.
+    """
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or type(snapshot[0]) is not type(verify_result_verdict_execution_parameters)
+            or type(snapshot[1]) is not type(verify_result_verdict_execution_parameters.__code__)):
+        return False
+    try:
+        function = snapshot[0]
+        return (
+            vars(unittest.TestResult).get("wasSuccessful") is function
+            and function.__code__ is snapshot[1]
+            and function.__defaults__ is None
+            and function.__kwdefaults__ is None
+            and function.__closure__ is None
+            and type(vars(function)) is dict
+            and not vars(function)
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
 def verify_text_test_runner_configuration(runner: object) -> bool:
     """Reject unreviewed result collectors and changed runner execution flags.
 
@@ -1400,6 +1425,9 @@ def run(argv: list[str] | None = None) -> int:
     if result_verdict_snapshot is None:
         print("PP_CI_RESULT_VERDICT_METHOD_INVALID / HOLD / DENY")
         return 1
+    if not verify_result_verdict_execution_parameters(result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
     text_result_callback_snapshot = snapshot_text_result_callbacks()
     if text_result_callback_snapshot is None:
         print("PP_CI_TEXT_RESULT_CALLBACKS_INVALID / HOLD / DENY")
@@ -1606,6 +1634,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_result_verdict_method(result, result_verdict_snapshot):
         print("PP_CI_RESULT_VERDICT_METHOD_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_execution_parameters(result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_PARAMETERS_CHANGED / HOLD / DENY")
         return 1
     if not verify_executed_result_journal_separation(result):
         print("PP_CI_EXECUTED_RESULT_JOURNAL_ALIAS / HOLD / DENY")
