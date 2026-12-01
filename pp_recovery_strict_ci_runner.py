@@ -275,6 +275,31 @@ def verify_result_initial_standard_state(result: object) -> bool:
         return False
 
 
+def verify_result_probe_journal_independence(first: object, second: object) -> bool:
+    """Prevent two clean-looking results from sharing mutable evidence lists.
+
+    Also reject aliases between distinct journal names within a single result.
+    Reusing a journal allows a subsequent result to mutate the earlier
+    probe's evidence despite distinct result-object identities.
+    """
+    if (type(first) is not TrackingTextTestResult
+            or type(second) is not TrackingTextTestResult or first is second):
+        return False
+    try:
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        journals = []
+        for result in (first, second):
+            state = vars(result)
+            for name in fields:
+                value = state.get(name)
+                if type(value) is not list or value:
+                    return False
+                journals.append(value)
+        return len({id(journal) for journal in journals}) == len(journals)
+    except (AttributeError, TypeError):
+        return False
+
+
 def verify_runner_result_factory_output(runner: object, callback_snapshot: object) -> bool:
     """Create one inert probe result and verify its evidence contract.
 
@@ -300,7 +325,7 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                         for name in RESULT_INITIAL_LIST_FIELDS)
                     or not verify_result_initial_standard_state(result)):
                 return False
-        return True
+        return verify_result_probe_journal_independence(first, second)
     except (AttributeError, TypeError, ValueError):
         return False
 
