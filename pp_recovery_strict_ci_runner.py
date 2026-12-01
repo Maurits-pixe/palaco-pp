@@ -510,6 +510,33 @@ def verify_result_run_lifecycle(snapshot: object) -> bool:
         return False
 
 
+def verify_result_instance_run_lifecycle(result: object, snapshot: object) -> bool:
+    """Reject per-result run-control shadows and unexpected class dispatch.
+
+    This checks the actual executed collector, supplementing the v90
+    unittest.TestResult class-level lifecycle snapshot.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_result_run_lifecycle(snapshot)):
+        return False
+    try:
+        state = vars(result)
+        for name in RESULT_RUN_LIFECYCLE_METHODS:
+            if name in state:
+                return False
+            expected = inspect.getattr_static(unittest.TextTestResult, name, None)
+            if (expected is not snapshot[name][0]
+                    or inspect.getattr_static(TrackingTextTestResult, name, None) is not expected):
+                return False
+            bound = getattr(result, name)
+            if (getattr(bound, "__self__", None) is not result
+                    or getattr(bound, "__func__", None) is not expected):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     """Retain actual loaded objects while unittest runs; refuse other items."""
     objects = []
@@ -1582,6 +1609,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_executed_result_journal_separation(result):
         print("PP_CI_EXECUTED_RESULT_JOURNAL_ALIAS / HOLD / DENY")
+        return 1
+    if not verify_result_instance_run_lifecycle(result, run_lifecycle_snapshot):
+        print("PP_CI_RESULT_INSTANCE_RUN_LIFECYCLE_INVALID / HOLD / DENY")
         return 1
     print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
     return 0
