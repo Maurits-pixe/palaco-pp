@@ -34,6 +34,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_result_verdict_execution_parameters,
     verify_executed_result_verdict_consistency,
     snapshot_subtest_result_callback, verify_subtest_result_callback,
+    verify_executed_subtest_callback_binding,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3145,6 +3146,49 @@ class SubTestIntermediateDispatchV95Tests(unittest.TestCase):
                     self.assertIn("SUBTEST_CALLBACK_CHANGED", output.getvalue())
         finally:
             unittest.TextTestResult.addSubTest = original
+
+
+class ExecutedSubtestCallbackBindingV96Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_clean_executed_subtest_binding_is_accepted(self):
+        result = self.make_result()
+        self.assertTrue(verify_executed_subtest_callback_binding(
+            result, snapshot_subtest_result_callback()))
+
+    def test_instance_subtest_override_is_rejected(self):
+        result = self.make_result()
+        result.addSubTest = lambda test, subtest, err: None
+        self.assertFalse(verify_executed_subtest_callback_binding(
+            result, snapshot_subtest_result_callback()))
+
+    def test_foreign_instance_subtest_binding_is_rejected(self):
+        result = self.make_result()
+        other = self.make_result()
+        result.addSubTest = other.addSubTest
+        self.assertFalse(verify_executed_subtest_callback_binding(
+            result, snapshot_subtest_result_callback()))
+
+    def test_tracker_class_subtest_override_is_rejected(self):
+        result = self.make_result()
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(TrackingTextTestResult, "addSubTest",
+                          lambda self, test, subtest, err: None, create=True):
+            self.assertFalse(verify_executed_subtest_callback_binding(result, snapshot))
+        self.assertTrue(verify_executed_subtest_callback_binding(result, snapshot))
+
+    def test_runner_fails_closed_when_executed_subtest_gate_denies(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_executed_subtest_callback_binding",
+                       return_value=False):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID",
+                              output.getvalue())
 
 
 if __name__ == "__main__":
