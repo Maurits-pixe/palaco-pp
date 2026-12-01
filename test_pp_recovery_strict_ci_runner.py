@@ -2831,5 +2831,54 @@ class BaseResultWrappedMetadataV88Tests(unittest.TestCase):
         self.assertTrue(verify_base_result_callback_parameters(snapshot))
 
 
+class WrappedOriginalParameterIntegrityV89Tests(unittest.TestCase):
+    def test_unmodified_wrapped_original_parameters_are_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_positional_default_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addFailure.__wrapped__
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_keyword_default_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addError.__wrapped__
+        with patch.object(fn, "__kwdefaults__", {"test": None}):
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_dynamic_metadata_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addUnexpectedSuccess.__wrapped__
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_default_mutation_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TestResult.addFailure.__wrapped__
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACK_PARAMETERS_CHANGED",
+                                  output.getvalue())
+        finally:
+            fn.__defaults__ = original
+
+
 if __name__ == "__main__":
     unittest.main()
