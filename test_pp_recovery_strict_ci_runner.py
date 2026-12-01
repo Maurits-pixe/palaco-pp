@@ -37,6 +37,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_runner_result_factory_execution_parameters,
     verify_runner_result_factory_output, verify_result_initial_standard_state,
     verify_result_probe_journal_independence,
+    verify_executed_result_journal_separation,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2511,6 +2512,35 @@ class ResultJournalIndependenceV81Tests(unittest.TestCase):
             return result
         with patch.object(unittest.TextTestRunner, "_makeResult", aliased):
             self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+
+class ExecutedResultJournalSeparationV82Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_independent_execution_journals_are_accepted(self):
+        result = self.make_result()
+        result.started_test_ids.append("sample.test")
+        result.test_outcome_events.append(("success", "sample.test"))
+        self.assertTrue(verify_executed_result_journal_separation(result))
+
+    def test_alias_between_executed_custom_journals_is_denied(self):
+        result = self.make_result()
+        result.stopped_test_ids = result.started_test_ids
+        self.assertFalse(verify_executed_result_journal_separation(result))
+
+    def test_alias_between_standard_and_custom_journals_is_denied(self):
+        result = self.make_result()
+        result.errors = result.test_event_trace
+        self.assertFalse(verify_executed_result_journal_separation(result))
+
+    def test_nonlist_executed_journal_is_denied(self):
+        result = self.make_result()
+        result.test_lifecycle_events = ()
+        self.assertFalse(verify_executed_result_journal_separation(result))
+
+    def test_untracked_executed_result_type_is_denied(self):
+        self.assertFalse(verify_executed_result_journal_separation(unittest.TestResult()))
 
 
 if __name__ == "__main__":
