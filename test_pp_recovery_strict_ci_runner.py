@@ -40,6 +40,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_executed_result_journal_separation,
     snapshot_base_result_callbacks, verify_base_result_callback_snapshot,
     snapshot_text_result_callbacks, verify_text_result_callback_snapshot,
+    verify_text_result_callback_parameters,
     TrackingTextTestResult)
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
 
@@ -2688,6 +2689,55 @@ class TextResultCallbackDispatchV85Tests(unittest.TestCase):
                                   output.getvalue())
         finally:
             unittest.TextTestResult.addSuccess = original
+
+
+class TextResultCallbackParameterIntegrityV86Tests(unittest.TestCase):
+    def test_standard_callback_parameters_are_accepted(self):
+        snapshot = snapshot_text_result_callbacks()
+        self.assertTrue(verify_text_result_callback_parameters(snapshot))
+
+    def test_added_positional_defaults_are_denied(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addSuccess
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+            self.assertFalse(verify_text_result_callback_parameters(snapshot))
+
+    def test_added_keyword_defaults_are_denied(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addFailure
+        with patch.object(fn, "__kwdefaults__", {"test": None}):
+            self.assertFalse(verify_text_result_callback_parameters(snapshot))
+
+    def test_added_function_metadata_is_denied(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addError
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_text_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_text_result_callback_parameters(snapshot))
+
+    def test_default_mutation_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TextTestResult.addSuccess
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED",
+                                  output.getvalue())
+        finally:
+            fn.__defaults__ = original
 
 
 if __name__ == "__main__":
