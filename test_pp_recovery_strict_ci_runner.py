@@ -2790,5 +2790,46 @@ class BaseResultCallbackParameterIntegrityV87Tests(unittest.TestCase):
             fn.__defaults__ = original
 
 
+class BaseResultWrappedMetadataV88Tests(unittest.TestCase):
+    def test_legitimate_unittest_wrapped_callbacks_are_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        for name in ("addFailure", "addError", "addUnexpectedSuccess"):
+            self.assertIn("__wrapped__", vars(unittest.TestResult.__dict__[name]))
+            self.assertIsNotNone(snapshot[name][2])
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_existing_wrapped_target_rebinding_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addFailure
+        original = fn.__wrapped__
+        try:
+            fn.__wrapped__ = unittest.TestResult.addSuccess
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__wrapped__ = original
+
+    def test_wrapped_original_code_mutation_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        wrapped = unittest.TestResult.addError.__wrapped__
+        original = wrapped.__code__
+        def replacement(self, test, err):
+            return None
+        try:
+            wrapped.__code__ = replacement.__code__
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            wrapped.__code__ = original
+
+    def test_additional_metadata_on_wrapped_callback_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addError
+        fn.__dict__["untrusted"] = object()
+        try:
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+
 if __name__ == "__main__":
     unittest.main()
