@@ -275,6 +275,25 @@ def verify_result_initial_standard_state(result: object) -> bool:
         return False
 
 
+def verify_executed_result_journal_separation(result: object) -> bool:
+    """Require independent concrete evidence lists on the executed collector.
+
+    Unlike the preflight probe, these journals can legitimately contain test
+    events. Rejecting aliased journals prevents one event append from silently
+    modifying multiple audit channels after a real run.
+    """
+    if type(result) is not TrackingTextTestResult:
+        return False
+    try:
+        state = vars(result)
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        journals = [state.get(name) for name in fields]
+        return (all(type(journal) is list for journal in journals)
+                and len({id(journal) for journal in journals}) == len(fields))
+    except (AttributeError, TypeError):
+        return False
+
+
 def verify_result_probe_journal_independence(first: object, second: object) -> bool:
     """Prevent two clean-looking results from sharing mutable evidence lists.
 
@@ -1366,6 +1385,9 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_result_verdict_method(result, result_verdict_snapshot):
         print("PP_CI_RESULT_VERDICT_METHOD_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_executed_result_journal_separation(result):
+        print("PP_CI_EXECUTED_RESULT_JOURNAL_ALIAS / HOLD / DENY")
         return 1
     print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
     return 0
