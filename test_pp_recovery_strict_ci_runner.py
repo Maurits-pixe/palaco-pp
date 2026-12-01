@@ -35,6 +35,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_executed_result_verdict_consistency,
     snapshot_subtest_result_callback, verify_subtest_result_callback,
     verify_executed_subtest_callback_binding,
+    verify_factory_probe_subtest_bindings,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3189,6 +3190,43 @@ class ExecutedSubtestCallbackBindingV96Tests(unittest.TestCase):
                     self.assertEqual(1, run())
                 self.assertIn("EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID",
                               output.getvalue())
+
+
+class FactoryProbeSubtestBindingsV97Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_factory_probe_subtest_bindings_are_accepted(self):
+        self.assertTrue(verify_factory_probe_subtest_bindings(
+            self.make_result(), self.make_result(), snapshot_subtest_result_callback()))
+
+    def test_reused_probe_object_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_subtest_bindings(
+            result, result, snapshot_subtest_result_callback()))
+
+    def test_first_probe_local_callback_shadow_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.addSubTest = lambda test, subtest, err: None
+        self.assertFalse(verify_factory_probe_subtest_bindings(
+            first, second, snapshot_subtest_result_callback()))
+
+    def test_second_probe_foreign_bound_callback_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.addSubTest = first.addSubTest
+        self.assertFalse(verify_factory_probe_subtest_bindings(
+            first, second, snapshot_subtest_result_callback()))
+
+    def test_strict_runner_rejects_bad_factory_probe_subtest_binding(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_factory_probe_subtest_bindings",
+                       return_value=False):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
 
 
 if __name__ == "__main__":
