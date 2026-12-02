@@ -368,7 +368,8 @@ def verify_result_probe_journal_independence(first: object, second: object) -> b
 
 def verify_runner_result_factory_output(runner: object, callback_snapshot: object,
                                         subtest_snapshot: object = None,
-                                        lifecycle_snapshot: object = None) -> bool:
+                                        lifecycle_snapshot: object = None,
+                                        verdict_snapshot: object = None) -> bool:
     """Create one inert probe result and verify its evidence contract.
 
     This is a pre-execution factory probe: no tests are run or identities
@@ -397,10 +398,14 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             subtest_snapshot = snapshot_subtest_result_callback()
         if lifecycle_snapshot is None:
             lifecycle_snapshot = snapshot_result_run_lifecycle()
+        if verdict_snapshot is None:
+            verdict_snapshot = snapshot_result_verdict_method()
         return (verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
-                                                                lifecycle_snapshot))
+                                                                lifecycle_snapshot)
+                and verify_factory_probe_verdict_bindings(first, second,
+                                                          verdict_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -676,6 +681,19 @@ def verify_factory_probe_run_lifecycle_bindings(first: object, second: object,
     return (first is not second
             and verify_result_instance_run_lifecycle(first, snapshot)
             and verify_result_instance_run_lifecycle(second, snapshot))
+
+
+def verify_factory_probe_verdict_bindings(first: object, second: object,
+                                          snapshot: object) -> bool:
+    """Require two distinct inert collectors with original wasSuccessful bindings.
+
+    This reuses the captured v73/v92 function and parameter evidence without
+    invoking either collector's verdict method during factory preflight.
+    """
+    return (first is not second
+            and verify_result_verdict_execution_parameters(snapshot)
+            and verify_result_verdict_method(first, snapshot)
+            and verify_result_verdict_method(second, snapshot))
 
 
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
@@ -1586,7 +1604,8 @@ def run(argv: list[str] | None = None) -> int:
         return 1
     if not verify_runner_result_factory_output(runner, result_callback_snapshot,
                                                subtest_callback_snapshot,
-                                               run_lifecycle_snapshot):
+                                               run_lifecycle_snapshot,
+                                               result_verdict_snapshot):
         print("PP_CI_RUNNER_RESULT_FACTORY_OUTPUT_INVALID / HOLD / DENY")
         return 1
     result = runner.run(combined)
