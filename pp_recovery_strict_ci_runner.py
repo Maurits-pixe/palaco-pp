@@ -404,8 +404,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
                                                                 lifecycle_snapshot)
-                and verify_factory_probe_verdict_bindings(first, second,
-                                                          verdict_snapshot))
+                and verify_factory_probe_verdict_execution(first, second,
+                                                           verdict_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -694,6 +694,21 @@ def verify_factory_probe_verdict_bindings(first: object, second: object,
             and verify_result_verdict_execution_parameters(snapshot)
             and verify_result_verdict_method(first, snapshot)
             and verify_result_verdict_method(second, snapshot))
+
+
+def verify_factory_probe_verdict_execution(first: object, second: object,
+                                           snapshot: object) -> bool:
+    """Require both inert result probes to report a genuine clean verdict.
+
+    This invokes only the pinned unittest success-verdict implementation on
+    independent, empty factory probes; no test cases or identities are run.
+    """
+    return (first is not second
+            and verify_factory_probe_verdict_bindings(first, second, snapshot)
+            and verify_executed_result_verdict_consistency(first, snapshot)
+            and verify_executed_result_verdict_consistency(second, snapshot)
+            and first.wasSuccessful() is True
+            and second.wasSuccessful() is True)
 
 
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
