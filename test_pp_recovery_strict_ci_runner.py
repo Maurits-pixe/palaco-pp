@@ -38,6 +38,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_factory_probe_subtest_bindings,
     verify_factory_probe_run_lifecycle_bindings,
     verify_factory_probe_verdict_bindings,
+    verify_factory_probe_verdict_execution,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3413,6 +3414,41 @@ class AnchoredFactoryVerdictBindingV101Tests(unittest.TestCase):
                     self.assertEqual(0, run())
         self.assertEqual(1, len(seen))
         self.assertIs(seen[0][0], unittest.TestResult.wasSuccessful)
+
+
+class FactoryProbeVerdictExecutionV102Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probe_verdict_executions_are_accepted(self):
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            self.make_result(), self.make_result(), snapshot_result_verdict_method()))
+
+    def test_reused_probe_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_verdict_execution(
+            result, result, snapshot_result_verdict_method()))
+
+    def test_first_probe_with_error_journal_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.errors.append((object(), "synthetic error"))
+        self.assertFalse(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_second_probe_with_unexpected_success_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.unexpectedSuccesses.append(object())
+        self.assertFalse(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_factory_rejects_failed_probe_verdict_execution(self):
+        runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+        with patch("pp_recovery_strict_ci_runner.verify_factory_probe_verdict_execution",
+                   return_value=False):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_result_verdict_method()))
 
 
 if __name__ == "__main__":
