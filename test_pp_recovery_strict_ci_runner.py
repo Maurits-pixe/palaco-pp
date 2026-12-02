@@ -37,6 +37,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_executed_subtest_callback_binding,
     verify_factory_probe_subtest_bindings,
     verify_factory_probe_run_lifecycle_bindings,
+    verify_factory_probe_verdict_bindings,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3274,9 +3275,9 @@ class AnchoredSubtestFactorySnapshotV98Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         seen = []
         original = verify_runner_result_factory_output
-        def observe(runner, callbacks, subtests, lifecycle):
+        def observe(runner, callbacks, subtests, lifecycle, verdict):
             seen.append(subtests)
-            return original(runner, callbacks, subtests, lifecycle)
+            return original(runner, callbacks, subtests, lifecycle, verdict)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
             with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
@@ -3358,9 +3359,9 @@ class AnchoredLifecycleFactorySnapshotV100Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         seen = []
         original = verify_runner_result_factory_output
-        def observe(runner, callbacks, subtests, lifecycle):
+        def observe(runner, callbacks, subtests, lifecycle, verdict):
             seen.append(lifecycle)
-            return original(runner, callbacks, subtests, lifecycle)
+            return original(runner, callbacks, subtests, lifecycle, verdict)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
             with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
@@ -3369,6 +3370,49 @@ class AnchoredLifecycleFactorySnapshotV100Tests(unittest.TestCase):
                     self.assertEqual(0, run())
         self.assertEqual(1, len(seen))
         self.assertEqual({"startTestRun", "stopTestRun", "stop"}, set(seen[0]))
+
+
+class AnchoredFactoryVerdictBindingV101Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probe_verdict_bindings_are_accepted(self):
+        self.assertTrue(verify_factory_probe_verdict_bindings(
+            self.make_result(), self.make_result(), snapshot_result_verdict_method()))
+
+    def test_reused_probe_result_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_verdict_bindings(
+            result, result, snapshot_result_verdict_method()))
+
+    def test_first_probe_local_success_verdict_override_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.wasSuccessful = lambda: True
+        self.assertFalse(verify_factory_probe_verdict_bindings(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_second_probe_foreign_bound_success_verdict_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.wasSuccessful = first.wasSuccessful
+        self.assertFalse(verify_factory_probe_verdict_bindings(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_runner_supplies_original_success_verdict_snapshot_to_factory(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle, verdict):
+            seen.append(verdict)
+            return original(runner, callbacks, subtests, lifecycle, verdict)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertIs(seen[0][0], unittest.TestResult.wasSuccessful)
 
 
 if __name__ == "__main__":
