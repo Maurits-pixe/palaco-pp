@@ -36,6 +36,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     snapshot_subtest_result_callback, verify_subtest_result_callback,
     verify_executed_subtest_callback_binding,
     verify_factory_probe_subtest_bindings,
+    verify_factory_probe_run_lifecycle_bindings,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -3284,6 +3285,40 @@ class AnchoredSubtestFactorySnapshotV98Tests(unittest.TestCase):
                     self.assertEqual(0, run())
         self.assertEqual(1, len(seen))
         self.assertEqual(4, len(seen[0]))
+
+
+class FactoryProbeRunLifecycleBindingsV99Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probe_lifecycle_bindings_are_accepted(self):
+        self.assertTrue(verify_factory_probe_run_lifecycle_bindings(
+            self.make_result(), self.make_result(), snapshot_result_run_lifecycle()))
+
+    def test_reused_probe_result_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_run_lifecycle_bindings(
+            result, result, snapshot_result_run_lifecycle()))
+
+    def test_first_probe_run_start_shadow_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.startTestRun = lambda: None
+        self.assertFalse(verify_factory_probe_run_lifecycle_bindings(
+            first, second, snapshot_result_run_lifecycle()))
+
+    def test_second_probe_foreign_stop_binding_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.stop = first.stop
+        self.assertFalse(verify_factory_probe_run_lifecycle_bindings(
+            first, second, snapshot_result_run_lifecycle()))
+
+    def test_factory_rejects_lifecycle_binding_poisoning_before_execution(self):
+        runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+        with patch("pp_recovery_strict_ci_runner.verify_factory_probe_run_lifecycle_bindings",
+                   return_value=False):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(),
+                snapshot_subtest_result_callback()))
 
 
 if __name__ == "__main__":
