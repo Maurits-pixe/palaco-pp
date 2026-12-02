@@ -366,7 +366,8 @@ def verify_result_probe_journal_independence(first: object, second: object) -> b
         return False
 
 
-def verify_runner_result_factory_output(runner: object, callback_snapshot: object) -> bool:
+def verify_runner_result_factory_output(runner: object, callback_snapshot: object,
+                                        subtest_snapshot: object = None) -> bool:
     """Create one inert probe result and verify its evidence contract.
 
     This is a pre-execution factory probe: no tests are run or identities
@@ -391,7 +392,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                         for name in RESULT_INITIAL_LIST_FIELDS)
                     or not verify_result_initial_standard_state(result)):
                 return False
-        subtest_snapshot = snapshot_subtest_result_callback()
+        if subtest_snapshot is None:
+            subtest_snapshot = snapshot_subtest_result_callback()
         return (verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot))
     except (AttributeError, TypeError, ValueError):
@@ -1565,7 +1567,8 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_runner_instance_method_bindings(runner):
         print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_INVALID / HOLD / DENY")
         return 1
-    if not verify_runner_result_factory_output(runner, result_callback_snapshot):
+    if not verify_runner_result_factory_output(runner, result_callback_snapshot,
+                                               subtest_callback_snapshot):
         print("PP_CI_RUNNER_RESULT_FACTORY_OUTPUT_INVALID / HOLD / DENY")
         return 1
     result = runner.run(combined)
