@@ -3274,9 +3274,9 @@ class AnchoredSubtestFactorySnapshotV98Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         seen = []
         original = verify_runner_result_factory_output
-        def observe(runner, callbacks, subtests):
+        def observe(runner, callbacks, subtests, lifecycle):
             seen.append(subtests)
-            return original(runner, callbacks, subtests)
+            return original(runner, callbacks, subtests, lifecycle)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
             with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
@@ -3319,6 +3319,56 @@ class FactoryProbeRunLifecycleBindingsV99Tests(unittest.TestCase):
             self.assertFalse(verify_runner_result_factory_output(
                 runner, snapshot_tracking_result_callbacks(),
                 snapshot_subtest_result_callback()))
+
+
+class AnchoredLifecycleFactorySnapshotV100Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+
+    def verify_with(self, snapshot):
+        return verify_runner_result_factory_output(
+            self.make_runner(), snapshot_tracking_result_callbacks(),
+            snapshot_subtest_result_callback(), snapshot)
+
+    def test_explicit_run_lifecycle_preflight_snapshot_is_accepted(self):
+        self.assertTrue(self.verify_with(snapshot_result_run_lifecycle()))
+
+    def test_preflight_snapshot_rejects_rebound_base_method(self):
+        snapshot = snapshot_result_run_lifecycle()
+        with patch.object(unittest.TestResult, "stop", lambda self: None):
+            self.assertFalse(self.verify_with(snapshot))
+
+    def test_preflight_snapshot_rejects_inplace_code_change(self):
+        snapshot = snapshot_result_run_lifecycle()
+        fn = unittest.TestResult.stopTestRun
+        original = fn.__code__
+        def replacement(self):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(self.verify_with(snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_malformed_lifecycle_snapshot_fails_closed(self):
+        self.assertFalse(self.verify_with({"stop": ("invalid",)}))
+
+    def test_strict_runner_reuses_original_lifecycle_preflight_snapshot(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle):
+            seen.append(lifecycle)
+            return original(runner, callbacks, subtests, lifecycle)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertEqual({"startTestRun", "stopTestRun", "stop"}, set(seen[0]))
 
 
 if __name__ == "__main__":
