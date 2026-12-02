@@ -394,8 +394,11 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                 return False
         if subtest_snapshot is None:
             subtest_snapshot = snapshot_subtest_result_callback()
+        lifecycle_snapshot = snapshot_result_run_lifecycle()
         return (verify_result_probe_journal_independence(first, second)
-                and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot))
+                and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
+                and verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -659,6 +662,18 @@ def verify_factory_probe_subtest_bindings(first: object, second: object,
     return (first is not second
             and verify_executed_subtest_callback_binding(first, snapshot)
             and verify_executed_subtest_callback_binding(second, snapshot))
+
+
+def verify_factory_probe_run_lifecycle_bindings(first: object, second: object,
+                                                snapshot: object) -> bool:
+    """Require independent inert factory results with original run-control bindings.
+
+    This complements v91's executed-result lifecycle check without invoking
+    startTestRun, stopTestRun or stop during factory preflight.
+    """
+    return (first is not second
+            and verify_result_instance_run_lifecycle(first, snapshot)
+            and verify_result_instance_run_lifecycle(second, snapshot))
 
 
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
