@@ -3184,12 +3184,14 @@ class ExecutedSubtestCallbackBindingV96Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
-            with patch("pp_recovery_strict_ci_runner.verify_executed_subtest_callback_binding",
-                       return_value=False):
-                with redirect_stdout(StringIO()) as output:
-                    self.assertEqual(1, run())
-                self.assertIn("EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID",
-                              output.getvalue())
+            with patch("pp_recovery_strict_ci_runner.verify_factory_probe_subtest_bindings",
+                       return_value=True):
+                with patch("pp_recovery_strict_ci_runner.verify_executed_subtest_callback_binding",
+                           return_value=False):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID",
+                                  output.getvalue())
 
 
 class FactoryProbeSubtestBindingsV97Tests(unittest.TestCase):
@@ -3227,6 +3229,61 @@ class FactoryProbeSubtestBindingsV97Tests(unittest.TestCase):
                 with redirect_stdout(StringIO()) as output:
                     self.assertEqual(1, run())
                 self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class AnchoredSubtestFactorySnapshotV98Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_explicit_preflight_snapshot_is_accepted(self):
+        runner = self.make_runner()
+        self.assertTrue(verify_runner_result_factory_output(
+            runner, snapshot_tracking_result_callbacks(),
+            snapshot_subtest_result_callback()))
+
+    def test_stale_preflight_snapshot_rejects_rebound_intermediate_method(self):
+        runner = self.make_runner()
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(unittest.TextTestResult, "addSubTest",
+                          lambda self, test, subtest, err: None):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(), snapshot))
+
+    def test_preflight_snapshot_rejects_bad_base_code(self):
+        runner = self.make_runner()
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TestResult.addSubTest
+        original = fn.__code__
+        def replacement(self, test, subtest, err):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(), snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_invalid_preflight_snapshot_is_rejected(self):
+        self.assertFalse(verify_runner_result_factory_output(
+            self.make_runner(), snapshot_tracking_result_callbacks(),
+            ("invalid",)))
+
+    def test_strict_runner_passes_preflight_snapshot_to_factory_guard(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests):
+            seen.append(subtests)
+            return original(runner, callbacks, subtests)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertEqual(4, len(seen[0]))
 
 
 if __name__ == "__main__":
