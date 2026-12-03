@@ -3041,12 +3041,14 @@ class ExecutedVerdictConsistencyV93Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
-            with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
-                       return_value=False):
-                with redirect_stdout(StringIO()) as output:
-                    self.assertEqual(1, run())
-                self.assertIn("EXECUTED_RESULT_VERDICT_INCONSISTENT",
-                              output.getvalue())
+            with patch("pp_recovery_strict_ci_runner.verify_factory_probe_verdict_execution",
+                       return_value=True):
+                with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                           return_value=False):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("EXECUTED_RESULT_VERDICT_INCONSISTENT",
+                                  output.getvalue())
 
 
 class SubTestResultCallbackIntegrityV94Tests(unittest.TestCase):
@@ -3449,6 +3451,64 @@ class FactoryProbeVerdictExecutionV102Tests(unittest.TestCase):
                 runner, snapshot_tracking_result_callbacks(),
                 snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
                 snapshot_result_verdict_method()))
+
+
+class SingleInvocationFactoryVerdictV103Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probes_invoke_consistency_once_each(self):
+        first, second = self.make_result(), self.make_result()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            return original(result, snapshot)
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            self.assertTrue(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+        self.assertEqual([first, second], observed)
+
+    def test_first_probe_with_failure_is_rejected_without_verdict_call(self):
+        first, second = self.make_result(), self.make_result()
+        first.failures.append((object(), "synthetic failure"))
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency") as check:
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+            check.assert_not_called()
+
+    def test_second_probe_with_error_is_rejected_before_its_verdict_call(self):
+        first, second = self.make_result(), self.make_result()
+        second.errors.append((object(), "synthetic error"))
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            return original(result, snapshot)
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+        self.assertEqual([first], observed)
+
+    def test_first_failed_verdict_short_circuits_second(self):
+        first, second = self.make_result(), self.make_result()
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   return_value=False) as check:
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+            self.assertEqual(1, check.call_count)
+
+    def test_dirty_standard_journal_created_during_verdict_is_denied(self):
+        first, second = self.make_result(), self.make_result()
+        def mutate(result, _snapshot):
+            result.errors.append((object(), "modified during probe"))
+            return True
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=mutate):
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
 
 
 if __name__ == "__main__":
