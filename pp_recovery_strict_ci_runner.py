@@ -720,6 +720,8 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         for result in (first, second):
             if not verify_executed_result_verdict_consistency(result, snapshot):
                 return False
+            if not verify_factory_probe_verdict_bindings(first, second, snapshot):
+                return False
             for probe, originals in zip((first, second), expected):
                 state = vars(probe)
                 if (not verify_result_initial_standard_state(probe)
@@ -730,7 +732,8 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                                or state[name]
                                for name, original in zip(fields, originals))):
                     return False
-        return verify_result_probe_journal_independence(first, second)
+        return (verify_result_probe_journal_independence(first, second)
+                and verify_factory_probe_verdict_bindings(first, second, snapshot))
     except (AttributeError, TypeError, ValueError, KeyError):
         return False
 
