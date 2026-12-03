@@ -698,28 +698,37 @@ def verify_factory_probe_verdict_bindings(first: object, second: object,
 
 def verify_factory_probe_verdict_execution(first: object, second: object,
                                            snapshot: object) -> bool:
-    """Verify each clean inert result exactly once, without an extra verdict call.
+    """Invoke each trusted clean verdict exactly once and preserve all evidence.
 
-    The consistency verifier already executes and validates wasSuccessful().
-    Repeating it would create an unnecessary second invocation of mutable
-    third-party runtime behavior during pre-execution factory inspection.
+    Any changed journal identity, newly recorded event, standard flag or
+    test count fails closed, even when the verdict itself remains True.
     """
     if (first is second
-            or not verify_factory_probe_verdict_bindings(first, second, snapshot)):
+            or not verify_factory_probe_verdict_bindings(first, second, snapshot)
+            or not verify_result_probe_journal_independence(first, second)):
         return False
     try:
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
         for result in (first, second):
             state = vars(result)
-            if any(type(state.get(name)) is not list or state[name]
-                   for name in ("errors", "failures", "unexpectedSuccesses")):
+            if (not verify_result_initial_standard_state(result)
+                    or type(state.get("testsRun")) is not int
+                    or state["testsRun"] != 0):
                 return False
+            original_journals = tuple(state[name] for name in fields)
             if not verify_executed_result_verdict_consistency(result, snapshot):
                 return False
-            if any(type(state.get(name)) is not list or state[name]
-                   for name in ("errors", "failures", "unexpectedSuccesses")):
+            state = vars(result)
+            if (not verify_result_initial_standard_state(result)
+                    or type(state.get("testsRun")) is not int
+                    or state["testsRun"] != 0
+                    or any(type(state.get(name)) is not list
+                           or state[name] is not original
+                           or state[name]
+                           for name, original in zip(fields, original_journals))):
                 return False
-        return True
-    except (AttributeError, TypeError, ValueError):
+        return verify_result_probe_journal_independence(first, second)
+    except (AttributeError, TypeError, ValueError, KeyError):
         return False
 
 
