@@ -698,10 +698,10 @@ def verify_factory_probe_verdict_bindings(first: object, second: object,
 
 def verify_factory_probe_verdict_execution(first: object, second: object,
                                            snapshot: object) -> bool:
-    """Invoke each trusted clean verdict exactly once and preserve all evidence.
+    """Keep both factory probes' original evidence fixed across both verdicts.
 
-    Any changed journal identity, newly recorded event, standard flag or
-    test count fails closed, even when the verdict itself remains True.
+    The first result is rechecked after verifying the second, preventing a
+    second-probe call from silently replacing the first probe's clean lists.
     """
     if (first is second
             or not verify_factory_probe_verdict_bindings(first, second, snapshot)
@@ -709,24 +709,27 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         return False
     try:
         fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        expected = []
         for result in (first, second):
             state = vars(result)
             if (not verify_result_initial_standard_state(result)
                     or type(state.get("testsRun")) is not int
                     or state["testsRun"] != 0):
                 return False
-            original_journals = tuple(state[name] for name in fields)
+            expected.append(tuple(state[name] for name in fields))
+        for result in (first, second):
             if not verify_executed_result_verdict_consistency(result, snapshot):
                 return False
-            state = vars(result)
-            if (not verify_result_initial_standard_state(result)
-                    or type(state.get("testsRun")) is not int
-                    or state["testsRun"] != 0
-                    or any(type(state.get(name)) is not list
-                           or state[name] is not original
-                           or state[name]
-                           for name, original in zip(fields, original_journals))):
-                return False
+            for probe, originals in zip((first, second), expected):
+                state = vars(probe)
+                if (not verify_result_initial_standard_state(probe)
+                        or type(state.get("testsRun")) is not int
+                        or state["testsRun"] != 0
+                        or any(type(state.get(name)) is not list
+                               or state[name] is not original
+                               or state[name]
+                               for name, original in zip(fields, originals))):
+                    return False
         return verify_result_probe_journal_independence(first, second)
     except (AttributeError, TypeError, ValueError, KeyError):
         return False
