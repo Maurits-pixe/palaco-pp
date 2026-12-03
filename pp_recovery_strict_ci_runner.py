@@ -369,7 +369,9 @@ def verify_result_probe_journal_independence(first: object, second: object) -> b
 def verify_runner_result_factory_output(runner: object, callback_snapshot: object,
                                         subtest_snapshot: object = None,
                                         lifecycle_snapshot: object = None,
-                                        verdict_snapshot: object = None) -> bool:
+                                        verdict_snapshot: object = None,
+                                        base_snapshot: object = None,
+                                        text_snapshot: object = None) -> bool:
     """Create one inert probe result and verify its evidence contract.
 
     This is a pre-execution factory probe: no tests are run or identities
@@ -400,6 +402,10 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             lifecycle_snapshot = snapshot_result_run_lifecycle()
         if verdict_snapshot is None:
             verdict_snapshot = snapshot_result_verdict_method()
+        if base_snapshot is None:
+            base_snapshot = snapshot_base_result_callbacks()
+        if text_snapshot is None:
+            text_snapshot = snapshot_text_result_callbacks()
         return (verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
@@ -408,7 +414,9 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                                                            verdict_snapshot,
                                                            subtest_snapshot,
                                                            lifecycle_snapshot,
-                                                           callback_snapshot))
+                                                           callback_snapshot,
+                                                           base_snapshot,
+                                                           text_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -703,7 +711,9 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                                            snapshot: object,
                                            subtest_snapshot: object = None,
                                            lifecycle_snapshot: object = None,
-                                           callback_snapshot: object = None) -> bool:
+                                           callback_snapshot: object = None,
+                                           base_snapshot: object = None,
+                                           text_snapshot: object = None) -> bool:
     """Keep both factory probes' original evidence fixed across both verdicts.
 
     The first result is rechecked after verifying the second, preventing a
@@ -715,10 +725,12 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         lifecycle_snapshot = snapshot_result_run_lifecycle()
     if callback_snapshot is None:
         callback_snapshot = snapshot_tracking_result_callbacks()
-    # Retain upstream class-callback evidence across both inert verdict calls.
-    # These are additional independent checks on the standard-library dispatch.
-    base_snapshot = snapshot_base_result_callbacks()
-    text_snapshot = snapshot_text_result_callbacks()
+    # The strict runner forwards the original validated upstream snapshots.
+    # Direct legacy helper callers may supply no snapshots for compatibility.
+    if base_snapshot is None:
+        base_snapshot = snapshot_base_result_callbacks()
+    if text_snapshot is None:
+        text_snapshot = snapshot_text_result_callbacks()
     if (first is second
             or not verify_factory_probe_verdict_bindings(first, second, snapshot)
             or not verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
@@ -1686,7 +1698,9 @@ def run(argv: list[str] | None = None) -> int:
     if not verify_runner_result_factory_output(runner, result_callback_snapshot,
                                                subtest_callback_snapshot,
                                                run_lifecycle_snapshot,
-                                               result_verdict_snapshot):
+                                               result_verdict_snapshot,
+                                               base_callback_snapshot,
+                                               text_result_callback_snapshot):
         print("PP_CI_RUNNER_RESULT_FACTORY_OUTPUT_INVALID / HOLD / DENY")
         return 1
     result = runner.run(combined)
