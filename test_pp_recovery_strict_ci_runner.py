@@ -3893,5 +3893,63 @@ class AnchoredUpstreamFactorySnapshotV110Tests(unittest.TestCase):
         self.assertTrue(verify_text_result_callback_parameters(seen[0][1]))
 
 
+class DualProbeNamespaceContinuityV111Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_probe_namespaces_remain_stable(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_add_own_hidden_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "pp_hidden", "injected")
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_add_other_hidden_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "pp_hidden", "injected")
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_add_first_hidden_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "pp_hidden", "injected")
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_delete_existing_first_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: delattr(first, "testsRun")
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
 if __name__ == "__main__":
     unittest.main()
