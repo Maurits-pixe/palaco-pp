@@ -3278,9 +3278,9 @@ class AnchoredSubtestFactorySnapshotV98Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         seen = []
         original = verify_runner_result_factory_output
-        def observe(runner, callbacks, subtests, lifecycle, verdict):
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
             seen.append(subtests)
-            return original(runner, callbacks, subtests, lifecycle, verdict)
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
             with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
@@ -3362,9 +3362,9 @@ class AnchoredLifecycleFactorySnapshotV100Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         seen = []
         original = verify_runner_result_factory_output
-        def observe(runner, callbacks, subtests, lifecycle, verdict):
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
             seen.append(lifecycle)
-            return original(runner, callbacks, subtests, lifecycle, verdict)
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
             with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
@@ -3405,9 +3405,9 @@ class AnchoredFactoryVerdictBindingV101Tests(unittest.TestCase):
         inventory = audit_security_inventory(SUITES)
         seen = []
         original = verify_runner_result_factory_output
-        def observe(runner, callbacks, subtests, lifecycle, verdict):
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
             seen.append(verdict)
-            return original(runner, callbacks, subtests, lifecycle, verdict)
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
         with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
                    return_value=inventory):
             with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
@@ -3841,6 +3841,56 @@ class DualProbeUpstreamCallbackContinuityV109Tests(unittest.TestCase):
         finally:
             fn.__dict__.clear()
             fn.__dict__.update(original)
+
+
+class AnchoredUpstreamFactorySnapshotV110Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+
+    def verify_with(self, base, text):
+        return verify_runner_result_factory_output(
+            self.make_runner(), snapshot_tracking_result_callbacks(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_result_verdict_method(), base, text)
+
+    def test_original_upstream_snapshots_are_accepted(self):
+        self.assertTrue(self.verify_with(
+            snapshot_base_result_callbacks(), snapshot_text_result_callbacks()))
+
+    def test_base_callback_rebinding_after_preflight_is_rejected(self):
+        base, text = snapshot_base_result_callbacks(), snapshot_text_result_callbacks()
+        with patch.object(unittest.TestResult, "addSuccess", lambda self, test: None):
+            self.assertFalse(self.verify_with(base, text))
+
+    def test_text_callback_rebinding_after_preflight_is_rejected(self):
+        base, text = snapshot_base_result_callbacks(), snapshot_text_result_callbacks()
+        with patch.object(unittest.TextTestResult, "addFailure",
+                          lambda self, test, err: None):
+            self.assertFalse(self.verify_with(base, text))
+
+    def test_invalid_supplied_base_snapshot_is_denied(self):
+        self.assertFalse(self.verify_with(
+            {"invalid": ("unexpected",)}, snapshot_text_result_callbacks()))
+
+    def test_runner_forwards_both_original_upstream_snapshots(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
+            seen.append((base, text))
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertEqual(set(seen[0][0]), set(snapshot_base_result_callbacks()))
+        self.assertEqual(set(seen[0][1]), set(snapshot_text_result_callbacks()))
+        self.assertTrue(verify_base_result_callback_parameters(seen[0][0]))
+        self.assertTrue(verify_text_result_callback_parameters(seen[0][1]))
 
 
 if __name__ == "__main__":
