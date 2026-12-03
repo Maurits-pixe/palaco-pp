@@ -39,6 +39,7 @@ from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_o
     verify_factory_probe_run_lifecycle_bindings,
     verify_factory_probe_verdict_bindings,
     verify_factory_probe_verdict_execution,
+    verify_factory_probe_runner_configuration_binding,
     verify_text_test_runner_configuration,
     verify_runner_instance_method_bindings,
     snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
@@ -4007,6 +4008,44 @@ class DualProbeAttributeValueContinuityV112Tests(unittest.TestCase):
             if result is second else None)
         self.assertFalse(outcome)
         self.assertEqual([first, second], observed)
+
+
+class FactoryProbeRunnerConfigurationBindingV113Tests(unittest.TestCase):
+    def make_probe_triplet(self):
+        runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+        return runner, runner._makeResult(), runner._makeResult()
+
+    def test_both_probes_match_runner_settings(self):
+        runner, first, second = self.make_probe_triplet()
+        self.assertTrue(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_first_probe_cannot_redirect_output_stream(self):
+        runner, first, second = self.make_probe_triplet()
+        first.stream = StringIO()
+        self.assertFalse(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_second_probe_cannot_change_descriptions(self):
+        runner, first, second = self.make_probe_triplet()
+        second.descriptions = not runner.descriptions
+        self.assertFalse(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_second_probe_cannot_change_verbosity(self):
+        runner, first, second = self.make_probe_triplet()
+        second.verbosity = runner.verbosity + 1
+        self.assertFalse(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_factory_fails_closed_when_runner_configuration_binding_denies(self):
+        runner, first, second = self.make_probe_triplet()
+        with patch("pp_recovery_strict_ci_runner.verify_factory_probe_runner_configuration_binding",
+                   return_value=False):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_result_verdict_method()))
 
 
 if __name__ == "__main__":
