@@ -745,6 +745,7 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
     try:
         fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
         expected = []
+        original_keys = []
         for result in (first, second):
             state = vars(result)
             if (not verify_result_initial_standard_state(result)
@@ -752,6 +753,7 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                     or state["testsRun"] != 0):
                 return False
             expected.append(tuple(state[name] for name in fields))
+            original_keys.append(frozenset(state))
         for result in (first, second):
             if not verify_executed_result_verdict_consistency(result, snapshot):
                 return False
@@ -765,9 +767,10 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                     or not verify_base_result_callback_parameters(base_snapshot)
                     or not verify_text_result_callback_parameters(text_snapshot)):
                 return False
-            for probe, originals in zip((first, second), expected):
+            for probe, originals, keys in zip((first, second), expected, original_keys):
                 state = vars(probe)
-                if (not verify_result_initial_standard_state(probe)
+                if (frozenset(state) != keys
+                        or not verify_result_initial_standard_state(probe)
                         or type(state.get("testsRun")) is not int
                         or state["testsRun"] != 0
                         or any(type(state.get(name)) is not list
