@@ -407,7 +407,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                 and verify_factory_probe_verdict_execution(first, second,
                                                            verdict_snapshot,
                                                            subtest_snapshot,
-                                                           lifecycle_snapshot))
+                                                           lifecycle_snapshot,
+                                                           callback_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -701,7 +702,8 @@ def verify_factory_probe_verdict_bindings(first: object, second: object,
 def verify_factory_probe_verdict_execution(first: object, second: object,
                                            snapshot: object,
                                            subtest_snapshot: object = None,
-                                           lifecycle_snapshot: object = None) -> bool:
+                                           lifecycle_snapshot: object = None,
+                                           callback_snapshot: object = None) -> bool:
     """Keep both factory probes' original evidence fixed across both verdicts.
 
     The first result is rechecked after verifying the second, preventing a
@@ -711,11 +713,15 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         subtest_snapshot = snapshot_subtest_result_callback()
     if lifecycle_snapshot is None:
         lifecycle_snapshot = snapshot_result_run_lifecycle()
+    if callback_snapshot is None:
+        callback_snapshot = snapshot_tracking_result_callbacks()
     if (first is second
             or not verify_factory_probe_verdict_bindings(first, second, snapshot)
             or not verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
             or not verify_factory_probe_run_lifecycle_bindings(first, second,
                                                                 lifecycle_snapshot)
+            or not verify_tracking_result_instance_bindings(first, callback_snapshot)
+            or not verify_tracking_result_instance_bindings(second, callback_snapshot)
             or not verify_result_probe_journal_independence(first, second)):
         return False
     try:
@@ -735,7 +741,9 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                     or not verify_factory_probe_subtest_bindings(first, second,
                                                                  subtest_snapshot)
                     or not verify_factory_probe_run_lifecycle_bindings(first, second,
-                                                                       lifecycle_snapshot)):
+                                                                       lifecycle_snapshot)
+                    or not verify_tracking_result_instance_bindings(first, callback_snapshot)
+                    or not verify_tracking_result_instance_bindings(second, callback_snapshot)):
                 return False
             for probe, originals in zip((first, second), expected):
                 state = vars(probe)
@@ -752,7 +760,9 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                 and verify_factory_probe_subtest_bindings(first, second,
                                                           subtest_snapshot)
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
-                                                                lifecycle_snapshot))
+                                                                lifecycle_snapshot)
+                and verify_tracking_result_instance_bindings(first, callback_snapshot)
+                and verify_tracking_result_instance_bindings(second, callback_snapshot))
     except (AttributeError, TypeError, ValueError, KeyError):
         return False
 
