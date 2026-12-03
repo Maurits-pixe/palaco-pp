@@ -387,8 +387,9 @@ def verify_factory_probe_runner_configuration_binding(runner: object,
             if (state.get("stream") is not runner_state.get("stream")
                     or type(state.get("descriptions")) is not bool
                     or state["descriptions"] is not runner_state.get("descriptions")
-                    or type(state.get("verbosity")) is not int
-                    or state["verbosity"] != runner_state.get("verbosity")):
+                    or type(runner_state.get("verbosity")) is not int
+                    or state.get("showAll") is not (runner_state["verbosity"] > 1)
+                    or state.get("dots") is not (runner_state["verbosity"] == 1)):
                 return False
         return True
     except (AttributeError, TypeError, ValueError, KeyError):
