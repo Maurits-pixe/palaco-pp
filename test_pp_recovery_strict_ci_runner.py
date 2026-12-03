@@ -3490,7 +3490,7 @@ class SingleInvocationFactoryVerdictV103Tests(unittest.TestCase):
                    side_effect=observe):
             self.assertFalse(verify_factory_probe_verdict_execution(
                 first, second, snapshot_result_verdict_method()))
-        self.assertEqual([first], observed)
+        self.assertEqual([], observed)  # v104 rejects any dirty probe at initial preflight
 
     def test_first_failed_verdict_short_circuits_second(self):
         first, second = self.make_result(), self.make_result()
@@ -3549,6 +3549,50 @@ class FactoryVerdictEvidenceImmutabilityV104Tests(unittest.TestCase):
     def test_test_count_mutation_during_verdict_is_denied(self):
         self.assertFalse(self.verify_with_mutation(
             lambda result: setattr(result, "testsRun", 1)))
+
+
+class DualProbeCrossMutationV105Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def run_with_second_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            if result is second:
+                mutate(first)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method())
+        self.assertEqual([first, second], observed)
+        return outcome
+
+    def test_clean_dual_verdict_preserves_both_probe_evidence(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_second_verdict_replacing_first_empty_journal_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: setattr(first, "skipped", [])))
+
+    def test_second_verdict_appending_first_custom_journal_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: first.test_event_trace.append("injected")))
+
+    def test_second_verdict_changing_first_flag_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: setattr(first, "shouldStop", True)))
+
+    def test_second_verdict_changing_first_test_count_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: setattr(first, "testsRun", 1)))
 
 
 if __name__ == "__main__":
