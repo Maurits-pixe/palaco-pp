@@ -715,6 +715,10 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         lifecycle_snapshot = snapshot_result_run_lifecycle()
     if callback_snapshot is None:
         callback_snapshot = snapshot_tracking_result_callbacks()
+    # Retain upstream class-callback evidence across both inert verdict calls.
+    # These are additional independent checks on the standard-library dispatch.
+    base_snapshot = snapshot_base_result_callbacks()
+    text_snapshot = snapshot_text_result_callbacks()
     if (first is second
             or not verify_factory_probe_verdict_bindings(first, second, snapshot)
             or not verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
@@ -722,6 +726,8 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                                                                 lifecycle_snapshot)
             or not verify_tracking_result_instance_bindings(first, callback_snapshot)
             or not verify_tracking_result_instance_bindings(second, callback_snapshot)
+            or not verify_base_result_callback_parameters(base_snapshot)
+            or not verify_text_result_callback_parameters(text_snapshot)
             or not verify_result_probe_journal_independence(first, second)):
         return False
     try:
@@ -743,7 +749,9 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                     or not verify_factory_probe_run_lifecycle_bindings(first, second,
                                                                        lifecycle_snapshot)
                     or not verify_tracking_result_instance_bindings(first, callback_snapshot)
-                    or not verify_tracking_result_instance_bindings(second, callback_snapshot)):
+                    or not verify_tracking_result_instance_bindings(second, callback_snapshot)
+                    or not verify_base_result_callback_parameters(base_snapshot)
+                    or not verify_text_result_callback_parameters(text_snapshot)):
                 return False
             for probe, originals in zip((first, second), expected):
                 state = vars(probe)
@@ -762,7 +770,9 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
                                                                 lifecycle_snapshot)
                 and verify_tracking_result_instance_bindings(first, callback_snapshot)
-                and verify_tracking_result_instance_bindings(second, callback_snapshot))
+                and verify_tracking_result_instance_bindings(second, callback_snapshot)
+                and verify_base_result_callback_parameters(base_snapshot)
+                and verify_text_result_callback_parameters(text_snapshot))
     except (AttributeError, TypeError, ValueError, KeyError):
         return False
 
