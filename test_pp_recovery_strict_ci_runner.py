@@ -3511,5 +3511,45 @@ class SingleInvocationFactoryVerdictV103Tests(unittest.TestCase):
                 first, second, snapshot_result_verdict_method()))
 
 
+class FactoryVerdictEvidenceImmutabilityV104Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        def observe(result, snapshot):
+            verdict = original(result, snapshot)
+            if result is first:
+                mutate(result)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            return verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method())
+
+    def test_clean_probes_preserve_all_evidence(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_custom_audit_journal_append_during_verdict_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: result.test_event_trace.append("injected")))
+
+    def test_empty_standard_journal_replacement_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: setattr(result, "skipped", [])))
+
+    def test_standard_flag_mutation_during_verdict_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: setattr(result, "shouldStop", True)))
+
+    def test_test_count_mutation_during_verdict_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: setattr(result, "testsRun", 1)))
+
+
 if __name__ == "__main__":
     unittest.main()
