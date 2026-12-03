@@ -4032,9 +4032,9 @@ class FactoryProbeRunnerConfigurationBindingV113Tests(unittest.TestCase):
         self.assertFalse(verify_factory_probe_runner_configuration_binding(
             runner, first, second))
 
-    def test_second_probe_cannot_change_verbosity(self):
+    def test_second_probe_cannot_change_verbosity_derived_show_all(self):
         runner, first, second = self.make_probe_triplet()
-        second.verbosity = runner.verbosity + 1
+        second.showAll = False
         self.assertFalse(verify_factory_probe_runner_configuration_binding(
             runner, first, second))
 
