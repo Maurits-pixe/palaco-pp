@@ -366,6 +366,35 @@ def verify_result_probe_journal_independence(first: object, second: object) -> b
         return False
 
 
+def verify_factory_probe_runner_configuration_binding(runner: object,
+                                                      first: object,
+                                                      second: object) -> bool:
+    """Require both factory collectors to inherit the exact runner settings.
+
+    This checks the result constructor contract without running tests: both
+    inert collectors must retain the runner-owned output stream and the
+    original descriptions/verbosity values, with no silent redirection.
+    """
+    if (first is second
+            or not verify_text_test_runner_configuration(runner)):
+        return False
+    try:
+        runner_state = vars(runner)
+        for result in (first, second):
+            if type(result) is not TrackingTextTestResult:
+                return False
+            state = vars(result)
+            if (state.get("stream") is not runner_state.get("stream")
+                    or type(state.get("descriptions")) is not bool
+                    or state["descriptions"] is not runner_state.get("descriptions")
+                    or type(state.get("verbosity")) is not int
+                    or state["verbosity"] != runner_state.get("verbosity")):
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return False
+
+
 def verify_runner_result_factory_output(runner: object, callback_snapshot: object,
                                         subtest_snapshot: object = None,
                                         lifecycle_snapshot: object = None,
@@ -387,6 +416,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         second = runner._makeResult()
         if first is second:
             return False
+        if not verify_factory_probe_runner_configuration_binding(runner, first, second):
+            return False
         for result in (first, second):
             if (not verify_tracking_result_instance_bindings(result, callback_snapshot)
                     or type(result.testsRun) is not int or result.testsRun != 0):
@@ -406,7 +437,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             base_snapshot = snapshot_base_result_callbacks()
         if text_snapshot is None:
             text_snapshot = snapshot_text_result_callbacks()
-        return (verify_result_probe_journal_independence(first, second)
+        return (verify_factory_probe_runner_configuration_binding(runner, first, second)
+                and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
                                                                 lifecycle_snapshot)
