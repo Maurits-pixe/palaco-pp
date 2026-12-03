@@ -698,17 +698,29 @@ def verify_factory_probe_verdict_bindings(first: object, second: object,
 
 def verify_factory_probe_verdict_execution(first: object, second: object,
                                            snapshot: object) -> bool:
-    """Require both inert result probes to report a genuine clean verdict.
+    """Verify each clean inert result exactly once, without an extra verdict call.
 
-    This invokes only the pinned unittest success-verdict implementation on
-    independent, empty factory probes; no test cases or identities are run.
+    The consistency verifier already executes and validates wasSuccessful().
+    Repeating it would create an unnecessary second invocation of mutable
+    third-party runtime behavior during pre-execution factory inspection.
     """
-    return (first is not second
-            and verify_factory_probe_verdict_bindings(first, second, snapshot)
-            and verify_executed_result_verdict_consistency(first, snapshot)
-            and verify_executed_result_verdict_consistency(second, snapshot)
-            and first.wasSuccessful() is True
-            and second.wasSuccessful() is True)
+    if (first is second
+            or not verify_factory_probe_verdict_bindings(first, second, snapshot)):
+        return False
+    try:
+        for result in (first, second):
+            state = vars(result)
+            if any(type(state.get(name)) is not list or state[name]
+                   for name in ("errors", "failures", "unexpectedSuccesses")):
+                return False
+            if not verify_executed_result_verdict_consistency(result, snapshot):
+                return False
+            if any(type(state.get(name)) is not list or state[name]
+                   for name in ("errors", "failures", "unexpectedSuccesses")):
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
