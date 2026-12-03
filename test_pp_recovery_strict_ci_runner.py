@@ -3763,5 +3763,85 @@ class DualProbeTrackingCallbackContinuityV108Tests(unittest.TestCase):
         self.assertEqual([first, second], observed)
 
 
+class DualProbeUpstreamCallbackContinuityV109Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_upstream_base_and_text_callbacks_remain_valid(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_replace_base_add_success(self):
+        original = unittest.TestResult.addSuccess
+        def mutate(result, first, second):
+            if result is first:
+                unittest.TestResult.addSuccess = lambda self, test: None
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first], observed)
+        finally:
+            unittest.TestResult.addSuccess = original
+
+    def test_first_verdict_cannot_replace_text_add_failure(self):
+        original = unittest.TextTestResult.addFailure
+        def mutate(result, first, second):
+            if result is first:
+                unittest.TextTestResult.addFailure = lambda self, test, err: None
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first], observed)
+        finally:
+            unittest.TextTestResult.addFailure = original
+
+    def test_second_verdict_cannot_change_base_callback_defaults(self):
+        original = unittest.TestResult.addSuccess.__defaults__
+        def mutate(result, first, second):
+            if result is second:
+                unittest.TestResult.addSuccess.__defaults__ = (None,)
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first, second], observed)
+        finally:
+            unittest.TestResult.addSuccess.__defaults__ = original
+
+    def test_second_verdict_cannot_change_text_callback_metadata(self):
+        fn = unittest.TextTestResult.addFailure
+        original = dict(fn.__dict__)
+        def mutate(result, first, second):
+            if result is second:
+                fn.__dict__["pp_probe_override"] = "denied"
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first, second], observed)
+        finally:
+            fn.__dict__.clear()
+            fn.__dict__.update(original)
+
+
 if __name__ == "__main__":
     unittest.main()
