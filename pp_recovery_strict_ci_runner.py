@@ -746,6 +746,8 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
         expected = []
         original_keys = []
+        original_other_state = []
+        immutable_types = (bool, int, float, str, bytes, type(None))
         for result in (first, second):
             state = vars(result)
             if (not verify_result_initial_standard_state(result)
@@ -754,6 +756,13 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                 return False
             expected.append(tuple(state[name] for name in fields))
             original_keys.append(frozenset(state))
+            # Keep original references alive, avoiding id-reuse false positives.
+            # Only exact built-in scalar types are compared by value; every
+            # other non-journal attribute must retain object identity.
+            original_other_state.append({
+                name: (value, type(value) in immutable_types)
+                for name, value in state.items() if name not in fields
+            })
         for result in (first, second):
             if not verify_executed_result_verdict_consistency(result, snapshot):
                 return False
@@ -767,9 +776,15 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                     or not verify_base_result_callback_parameters(base_snapshot)
                     or not verify_text_result_callback_parameters(text_snapshot)):
                 return False
-            for probe, originals, keys in zip((first, second), expected, original_keys):
+            for probe, originals, keys, other in zip(
+                    (first, second), expected, original_keys, original_other_state):
                 state = vars(probe)
                 if (frozenset(state) != keys
+                        or any(name not in state
+                               or type(state[name]) is not type(previous)
+                               or (state[name] != previous if scalar
+                                   else state[name] is not previous)
+                               for name, (previous, scalar) in other.items())
                         or not verify_result_initial_standard_state(probe)
                         or type(state.get("testsRun")) is not int
                         or state["testsRun"] != 0
