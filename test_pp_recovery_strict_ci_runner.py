@@ -3595,5 +3595,59 @@ class DualProbeCrossMutationV105Tests(unittest.TestCase):
             lambda first: setattr(first, "testsRun", 1)))
 
 
+class DualProbeVerdictMethodContinuityV106Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method())
+        return outcome, observed, first, second
+
+    def test_clean_verdicts_keep_both_original_method_bindings(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_first_verdict_cannot_shadow_its_own_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "wasSuccessful", lambda: True)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_shadow_other_probe_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "wasSuccessful", lambda: True)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_shadow_first_probe_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "wasSuccessful", lambda: True)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_install_foreign_bound_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "wasSuccessful", first.wasSuccessful)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
 if __name__ == "__main__":
     unittest.main()
