@@ -405,7 +405,9 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
                                                                 lifecycle_snapshot)
                 and verify_factory_probe_verdict_execution(first, second,
-                                                           verdict_snapshot))
+                                                           verdict_snapshot,
+                                                           subtest_snapshot,
+                                                           lifecycle_snapshot))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -697,14 +699,23 @@ def verify_factory_probe_verdict_bindings(first: object, second: object,
 
 
 def verify_factory_probe_verdict_execution(first: object, second: object,
-                                           snapshot: object) -> bool:
+                                           snapshot: object,
+                                           subtest_snapshot: object = None,
+                                           lifecycle_snapshot: object = None) -> bool:
     """Keep both factory probes' original evidence fixed across both verdicts.
 
     The first result is rechecked after verifying the second, preventing a
     second-probe call from silently replacing the first probe's clean lists.
     """
+    if subtest_snapshot is None:
+        subtest_snapshot = snapshot_subtest_result_callback()
+    if lifecycle_snapshot is None:
+        lifecycle_snapshot = snapshot_result_run_lifecycle()
     if (first is second
             or not verify_factory_probe_verdict_bindings(first, second, snapshot)
+            or not verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
+            or not verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
             or not verify_result_probe_journal_independence(first, second)):
         return False
     try:
@@ -720,7 +731,11 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
         for result in (first, second):
             if not verify_executed_result_verdict_consistency(result, snapshot):
                 return False
-            if not verify_factory_probe_verdict_bindings(first, second, snapshot):
+            if (not verify_factory_probe_verdict_bindings(first, second, snapshot)
+                    or not verify_factory_probe_subtest_bindings(first, second,
+                                                                 subtest_snapshot)
+                    or not verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                       lifecycle_snapshot)):
                 return False
             for probe, originals in zip((first, second), expected):
                 state = vars(probe)
@@ -733,7 +748,11 @@ def verify_factory_probe_verdict_execution(first: object, second: object,
                                for name, original in zip(fields, originals))):
                     return False
         return (verify_result_probe_journal_independence(first, second)
-                and verify_factory_probe_verdict_bindings(first, second, snapshot))
+                and verify_factory_probe_verdict_bindings(first, second, snapshot)
+                and verify_factory_probe_subtest_bindings(first, second,
+                                                          subtest_snapshot)
+                and verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot))
     except (AttributeError, TypeError, ValueError, KeyError):
         return False
 
