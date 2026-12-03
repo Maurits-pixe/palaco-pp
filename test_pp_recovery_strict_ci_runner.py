@@ -3951,5 +3951,63 @@ class DualProbeNamespaceContinuityV111Tests(unittest.TestCase):
         self.assertEqual([first, second], observed)
 
 
+class DualProbeAttributeValueContinuityV112Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_probe_attribute_values_remain_stable(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_change_own_verbosity(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "verbosity", 99)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_change_other_descriptions(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "descriptions", False)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_replace_first_stream(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "stream", StringIO())
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_change_own_verbosity_type(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "verbosity", "2")
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
 if __name__ == "__main__":
     unittest.main()
