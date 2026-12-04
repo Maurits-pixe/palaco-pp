@@ -488,6 +488,70 @@ def verify_factory_stream_method_code(runner: object, delegate_snapshot: object,
         return False
 
 
+def snapshot_factory_stream_method_metadata(code_snapshot: object) -> tuple | None:
+    """Freeze wrapper function metadata values without invoking descriptors."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    snapshots = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            if type(fn) is not type(snapshot_factory_stream_method_metadata):
+                return None
+            attributes = vars(fn)
+            annotations = fn.__annotations__
+            if type(attributes) is not dict or type(annotations) is not dict:
+                return None
+            # Retain exact object references for any non-scalar metadata.
+            # Scalars are immutable and may be compared without equality hooks.
+            attributes_copy = {key: value for key, value in attributes.items()}
+            annotations_copy = {key: value for key, value in annotations.items()}
+            scalar_fields = (fn.__name__, fn.__qualname__, fn.__module__, fn.__doc__)
+            if any(type(value) not in (str, type(None)) for value in scalar_fields):
+                return None
+            snapshots.append((fn, attributes_copy, annotations_copy, scalar_fields))
+        return tuple(snapshots)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_method_metadata(code_snapshot: object,
+                                          metadata_snapshot: object) -> bool:
+    """Reject attribute injection and mutated annotations on pinned methods."""
+    if type(metadata_snapshot) is not tuple or len(metadata_snapshot) != 2:
+        return False
+    try:
+        for original_code, entry in zip(code_snapshot, metadata_snapshot):
+            if type(entry) is not tuple or len(entry) != 4:
+                return False
+            fn, original_dict, original_annotations, original_scalars = entry
+            if (fn is not original_code[0]
+                    or type(original_dict) is not dict
+                    or type(original_annotations) is not dict
+                    or type(original_scalars) is not tuple):
+                return False
+            current_dict = vars(fn)
+            current_annotations = fn.__annotations__
+            if (type(current_dict) is not dict
+                    or type(current_annotations) is not dict
+                    or set(current_dict) != set(original_dict)
+                    or set(current_annotations) != set(original_annotations)):
+                return False
+            if any(current_dict[key] is not value
+                   for key, value in original_dict.items()):
+                return False
+            if any(current_annotations[key] is not value
+                   for key, value in original_annotations.items()):
+                return False
+            if (fn.__name__, fn.__qualname__, fn.__module__, fn.__doc__) != original_scalars:
+                return False
+        return True
+    except (AttributeError, TypeError, KeyError):
+        return False
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -536,18 +600,21 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         stream_snapshot = snapshot_factory_runner_stream_delegate(runner)
         dispatch_snapshot = snapshot_factory_stream_dispatch(runner)
         method_snapshot = snapshot_factory_stream_method_code(dispatch_snapshot)
+        metadata_snapshot = snapshot_factory_stream_method_metadata(method_snapshot)
         if (stream_snapshot is None or dispatch_snapshot is None
-                or method_snapshot is None):
+                or method_snapshot is None or metadata_snapshot is None):
             return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
         first = runner._makeResult()
-        if not verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
-                                                 method_snapshot):
+        if not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)):
             return False
         second = runner._makeResult()
-        if (not verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
-                                                 method_snapshot)
+        if (not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot))
                 or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
@@ -571,8 +638,9 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             base_snapshot = snapshot_base_result_callbacks()
         if text_snapshot is None:
             text_snapshot = snapshot_text_result_callbacks()
-        return (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
-                                                 method_snapshot)
+        return ((verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot))
                 and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
