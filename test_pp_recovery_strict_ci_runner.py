@@ -4195,5 +4195,88 @@ class NestedStreamDispatchIntegrityV115Tests(unittest.TestCase):
                 runner, snapshot_tracking_result_callbacks()))
 
 
+class NestedStreamMethodCodeV116Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+        )
+        delegate = snapshot_factory_runner_stream_delegate(runner)
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        return delegate, dispatch, code
+
+    def verify(self, runner, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_method_code
+        return verify_factory_stream_method_code(runner, *snapshots)
+
+    def test_authentic_wrapper_method_code_is_accepted(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        self.assertIsNotNone(snapshot[-1])
+        self.assertTrue(self.verify(runner, snapshot))
+
+    def test_in_place_writeln_code_mutation_is_denied(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        fn = snapshot[1][2]
+        original = fn.__code__
+        def replacement(self, value=""):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(self.verify(runner, snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_in_place_getattr_code_mutation_is_denied(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        fn = snapshot[1][1]
+        original = fn.__code__
+        def replacement(self, name):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(self.verify(runner, snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_writeln_default_parameter_swap_is_denied(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        fn = snapshot[1][2]
+        original = fn.__defaults__
+        try:
+            fn.__defaults__ = ("forged",)
+            self.assertFalse(self.verify(runner, snapshot))
+        finally:
+            fn.__defaults__ = original
+
+    def test_factory_rejects_method_code_mutation_during_first_call(self):
+        runner = self.make_runner()
+        original_factory = unittest.TextTestRunner._makeResult
+        fn = type(runner.stream).writeln
+        original_code = fn.__code__
+        def replacement(self, value=""):
+            return None
+        def tampered_factory(self):
+            result = original_factory(self)
+            fn.__code__ = replacement.__code__
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult",
+                              tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            fn.__code__ = original_code
+
+
 if __name__ == "__main__":
     unittest.main()
