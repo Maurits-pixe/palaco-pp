@@ -4581,5 +4581,79 @@ class OrderedMetadataIntegrityV120Tests(unittest.TestCase):
             del fn.pp_v120_order
 
 
+class NestedContainerIdentityV121Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_unchanged_shared_containers_are_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        shared = ["clean"]
+        root = {"left": shared, "right": shared}
+        saved = snapshot_factory_container_identity(root)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_container_identity(root, saved))
+
+    def test_equal_content_nested_list_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_container_identity, verify_factory_container_identity,
+            verify_factory_metadata_tree, freeze_factory_metadata_tree,
+        )
+        root = {"nested": ["same"]}
+        saved = snapshot_factory_container_identity(root)
+        structural = freeze_factory_metadata_tree(root)
+        root["nested"] = ["same"]
+        self.assertTrue(verify_factory_metadata_tree(root, structural))
+        self.assertFalse(verify_factory_container_identity(root, saved))
+
+    def test_split_shared_alias_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        shared = ["equal"]
+        root = {"a": shared, "b": shared}
+        saved = snapshot_factory_container_identity(root)
+        root["b"] = ["equal"]
+        self.assertFalse(verify_factory_container_identity(root, saved))
+
+    def test_replaced_keyword_default_nested_container_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_container_identities,
+            verify_factory_stream_container_identities,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = fn.__kwdefaults__
+        try:
+            fn.__kwdefaults__ = {"options": {"rules": ["safe"]}}
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            saved = snapshot_factory_stream_container_identities(code)
+            self.assertIsNotNone(saved)
+            fn.__kwdefaults__["options"]["rules"] = ["safe"]
+            self.assertFalse(verify_factory_stream_container_identities(code, saved))
+        finally:
+            fn.__kwdefaults__ = original
+
+    def test_factory_probe_equal_content_container_swap_denied(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v121_nested = {"items": ["safe"]}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v121_nested["items"] = ["safe"]
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v121_nested
+
+
 if __name__ == "__main__":
     unittest.main()
