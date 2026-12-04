@@ -585,6 +585,11 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if kind is memoryview:
             # A view may expose writable foreign/native memory; fail closed.
             raise ValueError("metadata memoryview not supported")
+        if kind in (set, frozenset):
+            # Unordered collections were previously treated as opaque values:
+            # in-place set writes preserved identity while changing metadata.
+            # Do not iterate or hash foreign elements during verification.
+            raise ValueError("unordered metadata collection not supported")
         if kind not in (dict, list, tuple):
             return ("opaque", kind, item)
         marker = id(item)
