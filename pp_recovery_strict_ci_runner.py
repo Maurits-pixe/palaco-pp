@@ -448,6 +448,46 @@ def verify_factory_stream_dispatch(runner: object, delegate_snapshot: object,
             and all(a is b for a, b in zip(current, dispatch_snapshot)))
 
 
+def snapshot_factory_stream_method_code(dispatch_snapshot: object) -> tuple | None:
+    """Retain Python wrapper method code/parameters, not just descriptors."""
+    if type(dispatch_snapshot) is not tuple or len(dispatch_snapshot) != 6:
+        return None
+    getattribute, writeln = dispatch_snapshot[1:3]
+    fn_type = type(snapshot_factory_stream_method_code)
+    if type(getattribute) is not fn_type or type(writeln) is not fn_type:
+        return None
+    try:
+        return tuple((fn, fn.__code__, fn.__defaults__, fn.__kwdefaults__,
+                      fn.__closure__) for fn in (getattribute, writeln))
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_method_code(runner: object, delegate_snapshot: object,
+                                      dispatch_snapshot: object,
+                                      code_snapshot: object) -> bool:
+    """Reject in-place Python wrapper writer code and parameter changes."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or not verify_factory_stream_dispatch(
+                runner, delegate_snapshot, dispatch_snapshot)):
+        return False
+    try:
+        for index, entry in enumerate(code_snapshot):
+            if type(entry) is not tuple or len(entry) != 5:
+                return False
+            fn, code, defaults, kwdefaults, closure = entry
+            if (fn is not dispatch_snapshot[index + 1]
+                    or type(fn) is not type(snapshot_factory_stream_method_code)
+                    or fn.__code__ is not code
+                    or fn.__defaults__ is not defaults
+                    or fn.__kwdefaults__ is not kwdefaults
+                    or fn.__closure__ is not closure):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -495,15 +535,19 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
     try:
         stream_snapshot = snapshot_factory_runner_stream_delegate(runner)
         dispatch_snapshot = snapshot_factory_stream_dispatch(runner)
-        if stream_snapshot is None or dispatch_snapshot is None:
+        method_snapshot = snapshot_factory_stream_method_code(dispatch_snapshot)
+        if (stream_snapshot is None or dispatch_snapshot is None
+                or method_snapshot is None):
             return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
         first = runner._makeResult()
-        if not verify_factory_stream_dispatch(runner, stream_snapshot, dispatch_snapshot):
+        if not verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                 method_snapshot):
             return False
         second = runner._makeResult()
-        if (not verify_factory_stream_dispatch(runner, stream_snapshot, dispatch_snapshot)
+        if (not verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                 method_snapshot)
                 or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
@@ -527,7 +571,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             base_snapshot = snapshot_base_result_callbacks()
         if text_snapshot is None:
             text_snapshot = snapshot_text_result_callbacks()
-        return (verify_factory_stream_dispatch(runner, stream_snapshot, dispatch_snapshot)
+        return (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                 method_snapshot)
                 and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
