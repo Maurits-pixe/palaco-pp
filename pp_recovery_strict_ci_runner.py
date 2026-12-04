@@ -400,6 +400,47 @@ def verify_factory_runner_stream_delegate(runner: object, snapshot: object) -> b
         return False
 
 
+def snapshot_factory_stream_dispatch(runner: object) -> tuple | None:
+    """Pin class-level writer dispatch for the wrapper and its delegate."""
+    delegate_snapshot = snapshot_factory_runner_stream_delegate(runner)
+    if delegate_snapshot is None:
+        return None
+    wrapper, delegate = delegate_snapshot
+    try:
+        wrapper_state = vars(wrapper)
+        if any(name in wrapper_state for name in ("write", "writeln", "flush")):
+            return None
+        try:
+            delegate_state = vars(delegate)
+        except TypeError:
+            delegate_state = {}
+        if any(name in delegate_state for name in ("write", "flush")):
+            return None
+        wrapper_write = inspect.getattr_static(type(wrapper), "write", None)
+        wrapper_writeln = inspect.getattr_static(type(wrapper), "writeln", None)
+        delegate_write = inspect.getattr_static(type(delegate), "write", None)
+        delegate_flush = inspect.getattr_static(type(delegate), "flush", None)
+        if any(item is None for item in
+               (wrapper_write, wrapper_writeln, delegate_write, delegate_flush)):
+            return None
+        return (type(wrapper), wrapper_write, wrapper_writeln,
+                type(delegate), delegate_write, delegate_flush)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_dispatch(runner: object, delegate_snapshot: object,
+                                   dispatch_snapshot: object) -> bool:
+    """Deny writer monkeypatching even with unchanged stream object identities."""
+    if (type(dispatch_snapshot) is not tuple or len(dispatch_snapshot) != 6
+            or not verify_factory_runner_stream_delegate(runner, delegate_snapshot)):
+        return False
+    current = snapshot_factory_stream_dispatch(runner)
+    if current is None:
+        return False
+    return all(a is b for a, b in zip(current, dispatch_snapshot))
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -446,15 +487,16 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         return False
     try:
         stream_snapshot = snapshot_factory_runner_stream_delegate(runner)
-        if stream_snapshot is None:
+        dispatch_snapshot = snapshot_factory_stream_dispatch(runner)
+        if stream_snapshot is None or dispatch_snapshot is None:
             return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
         first = runner._makeResult()
-        if not verify_factory_runner_stream_delegate(runner, stream_snapshot):
+        if not verify_factory_stream_dispatch(runner, stream_snapshot, dispatch_snapshot):
             return False
         second = runner._makeResult()
-        if (not verify_factory_runner_stream_delegate(runner, stream_snapshot)
+        if (not verify_factory_stream_dispatch(runner, stream_snapshot, dispatch_snapshot)
                 or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
@@ -478,7 +520,7 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             base_snapshot = snapshot_base_result_callbacks()
         if text_snapshot is None:
             text_snapshot = snapshot_text_result_callbacks()
-        return (verify_factory_runner_stream_delegate(runner, stream_snapshot)
+        return (verify_factory_stream_dispatch(runner, stream_snapshot, dispatch_snapshot)
                 and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
