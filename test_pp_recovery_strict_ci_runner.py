@@ -4349,5 +4349,76 @@ class StreamMethodMetadataV117Tests(unittest.TestCase):
                 del fn.pp_v117_marker
 
 
+class NestedMethodMetadataV118Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+            snapshot_factory_nested_method_metadata,
+        )
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        metadata = snapshot_factory_stream_method_metadata(code)
+        return metadata, snapshot_factory_nested_method_metadata(metadata)
+
+    def verify(self, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_nested_method_metadata
+        return verify_factory_nested_method_metadata(*snapshots)
+
+    def test_authentic_nested_method_metadata_is_accepted(self):
+        snapshots = self.snapshots(self.make_runner())
+        self.assertIsNotNone(snapshots[1])
+        self.assertTrue(self.verify(snapshots))
+
+    def test_nested_function_attribute_list_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        fn.pp_v118_nested = {"items": ["clean"]}
+        try:
+            snapshots = self.snapshots(self.make_runner())
+            fn.pp_v118_nested["items"].append("forged")
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            del fn.pp_v118_nested
+
+    def test_nested_annotation_dictionary_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        original = dict(fn.__annotations__)
+        try:
+            fn.__annotations__["pp_v118_nested"] = {"rules": ["safe"]}
+            snapshots = self.snapshots(self.make_runner())
+            fn.__annotations__["pp_v118_nested"]["rules"][0] = "forged"
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            fn.__annotations__.clear()
+            fn.__annotations__.update(original)
+
+    def test_cyclic_metadata_is_denied_without_recursing(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        cycle = []
+        cycle.append(cycle)
+        self.assertIsNone(freeze_factory_metadata_tree(cycle))
+
+    def test_first_factory_call_nested_metadata_mutation_is_denied(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v118_nested = {"items": ["clean"]}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v118_nested["items"].append("forged")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v118_nested
+
+
 if __name__ == "__main__":
     unittest.main()
