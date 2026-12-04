@@ -366,6 +366,40 @@ def verify_result_probe_journal_independence(first: object, second: object) -> b
         return False
 
 
+def snapshot_factory_runner_stream_delegate(runner: object) -> tuple | None:
+    """Retain the wrapper and its underlying stream before inert probes."""
+    if not verify_text_test_runner_configuration(runner):
+        return None
+    try:
+        wrapper = vars(runner).get("stream")
+        state = vars(wrapper)
+        if (type(state) is not dict or "stream" not in state
+                or state["stream"] is None
+                or any(name in state for name in ("write", "writeln", "flush"))):
+            return None
+        return (wrapper, state["stream"])
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_runner_stream_delegate(runner: object, snapshot: object) -> bool:
+    """Fail closed if the stream wrapper redirects its mutable delegate."""
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or not verify_text_test_runner_configuration(runner)):
+        return False
+    try:
+        wrapper = vars(runner).get("stream")
+        if wrapper is not snapshot[0]:
+            return False
+        state = vars(wrapper)
+        return (type(state) is dict and "stream" in state
+                and state["stream"] is snapshot[1]
+                and not any(name in state
+                            for name in ("write", "writeln", "flush")))
+    except (AttributeError, TypeError):
+        return False
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -411,11 +445,17 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             or not verify_runner_instance_method_bindings(runner)):
         return False
     try:
+        stream_snapshot = snapshot_factory_runner_stream_delegate(runner)
+        if stream_snapshot is None:
+            return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
         first = runner._makeResult()
+        if not verify_factory_runner_stream_delegate(runner, stream_snapshot):
+            return False
         second = runner._makeResult()
-        if first is second:
+        if (not verify_factory_runner_stream_delegate(runner, stream_snapshot)
+                or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
             return False
@@ -438,7 +478,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             base_snapshot = snapshot_base_result_callbacks()
         if text_snapshot is None:
             text_snapshot = snapshot_text_result_callbacks()
-        return (verify_factory_probe_runner_configuration_binding(runner, first, second)
+        return (verify_factory_runner_stream_delegate(runner, stream_snapshot)
+                and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
                 and verify_factory_probe_run_lifecycle_bindings(first, second,
