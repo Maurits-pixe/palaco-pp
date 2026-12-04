@@ -4496,5 +4496,90 @@ class StreamParameterStateV119Tests(unittest.TestCase):
             fn.__defaults__ = original_defaults
 
 
+class OrderedMetadataIntegrityV120Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_unchanged_dictionary_order_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"first": {"a": 1, "b": 2}, "second": ["clean"]}
+        original = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(original)
+        self.assertTrue(verify_factory_metadata_tree(value, original))
+
+    def test_reinsertion_changes_order_and_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"first": 1, "second": 2}
+        original = freeze_factory_metadata_tree(value)
+        saved = value.pop("first")
+        value["first"] = saved
+        self.assertEqual({"first": 1, "second": 2}, value)
+        self.assertFalse(verify_factory_metadata_tree(value, original))
+
+    def test_nested_function_attribute_reorder_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+            snapshot_factory_nested_method_metadata,
+            verify_factory_nested_method_metadata,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v120_order = {"alpha": 1, "beta": 2}
+        try:
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            metadata = snapshot_factory_stream_method_metadata(code)
+            nested = snapshot_factory_nested_method_metadata(metadata)
+            assert nested is not None
+            value = fn.pp_v120_order.pop("alpha")
+            fn.pp_v120_order["alpha"] = value
+            self.assertFalse(verify_factory_nested_method_metadata(metadata, nested))
+        finally:
+            del fn.pp_v120_order
+
+    def test_keyword_default_order_mutation_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_parameter_state, verify_factory_stream_parameter_state,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        previous = fn.__kwdefaults__
+        try:
+            fn.__kwdefaults__ = {"options": {"alpha": 1, "beta": 2}}
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            parameters = snapshot_factory_stream_parameter_state(code)
+            self.assertIsNotNone(parameters)
+            value = fn.__kwdefaults__["options"].pop("alpha")
+            fn.__kwdefaults__["options"]["alpha"] = value
+            self.assertFalse(verify_factory_stream_parameter_state(code, parameters))
+        finally:
+            fn.__kwdefaults__ = previous
+
+    def test_factory_probe_reordering_metadata_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v120_order = {"alpha": 1, "beta": 2}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            value = fn.pp_v120_order.pop("alpha")
+            fn.pp_v120_order["alpha"] = value
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v120_order
+
+
 if __name__ == "__main__":
     unittest.main()
