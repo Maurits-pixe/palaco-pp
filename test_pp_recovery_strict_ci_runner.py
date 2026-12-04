@@ -4048,5 +4048,68 @@ class FactoryProbeRunnerConfigurationBindingV113Tests(unittest.TestCase):
                 snapshot_result_verdict_method()))
 
 
+class FactoryRunnerStreamDelegateV114Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_authentic_stream_wrapper_delegate_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            verify_factory_runner_stream_delegate,
+        )
+        runner = self.make_runner()
+        snapshot = snapshot_factory_runner_stream_delegate(runner)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_runner_stream_delegate(runner, snapshot))
+
+    def test_delegate_swap_with_unchanged_wrapper_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            verify_factory_runner_stream_delegate,
+        )
+        runner = self.make_runner()
+        wrapper = runner.stream
+        snapshot = snapshot_factory_runner_stream_delegate(runner)
+        wrapper.stream = StringIO()
+        self.assertIs(runner.stream, wrapper)
+        self.assertFalse(verify_factory_runner_stream_delegate(runner, snapshot))
+
+    def test_instance_writer_shadow_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            verify_factory_runner_stream_delegate,
+        )
+        runner = self.make_runner()
+        snapshot = snapshot_factory_runner_stream_delegate(runner)
+        runner.stream.write = lambda text: None
+        self.assertFalse(verify_factory_runner_stream_delegate(runner, snapshot))
+        self.assertIsNone(snapshot_factory_runner_stream_delegate(runner))
+
+    def test_first_factory_call_delegate_redirect_fails_closed(self):
+        runner = self.make_runner()
+        original = unittest.TextTestRunner._makeResult
+        def redirected(self):
+            self.stream.stream = StringIO()
+            return original(self)
+        with patch.object(unittest.TextTestRunner, "_makeResult", redirected):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks()))
+
+    def test_second_factory_call_delegate_redirect_fails_closed(self):
+        runner = self.make_runner()
+        original = unittest.TextTestRunner._makeResult
+        calls = [0]
+        def redirected(self):
+            calls[0] += 1
+            if calls[0] == 2:
+                self.stream.stream = StringIO()
+            return original(self)
+        with patch.object(unittest.TextTestRunner, "_makeResult", redirected):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks()))
+        self.assertEqual(2, calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()
