@@ -567,9 +567,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if budget[0] < 0 or depth > max_depth:
             raise ValueError("metadata budget exceeded")
         kind = type(item)
-        if kind in (str, bytes, int, bool, type(None), float):
-            if kind is float and item != item:  # Reject NaN comparisons.
-                raise ValueError("NaN metadata")
+        if kind is float:
+            # CPython float.hex preserves signed zero and exact binary value.
+            # NaN and infinities are invalid proof metadata.
+            encoded = item.hex()
+            if encoded in ("nan", "inf", "-inf"):
+                raise ValueError("nonfinite float metadata")
+            return ("float_hex", float, encoded)
+        if kind in (str, bytes, int, bool, type(None)):
             return ("scalar", kind, item)
         if kind not in (dict, list, tuple):
             return ("opaque", kind, item)
@@ -604,8 +609,12 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
         return False
     if tag == "opaque":
         return value is saved
+    if tag == "float_hex":
+        return (type(value) is float and type(saved) is str
+                and value.hex() not in ("nan", "inf", "-inf")
+                and value.hex() == saved)
     if tag == "scalar":
-        return type(value) in (str, bytes, int, bool, float, type(None)) and value == saved
+        return type(value) in (str, bytes, int, bool, type(None)) and value == saved
     if tag != "container" or expected_type not in (dict, list, tuple):
         return False
     if type(saved) is not tuple:
