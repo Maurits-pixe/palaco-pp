@@ -661,6 +661,52 @@ def verify_factory_nested_method_metadata(metadata_snapshot: object,
         return False
 
 
+def snapshot_factory_stream_parameter_state(code_snapshot: object) -> tuple | None:
+    """Freeze mutable default/keyword-default values in pinned wrapper methods."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    snapshots = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            if type(fn) is not type(snapshot_factory_stream_parameter_state):
+                return None
+            defaults = freeze_factory_metadata_tree(fn.__defaults__)
+            kwdefaults = freeze_factory_metadata_tree(fn.__kwdefaults__)
+            if defaults is None or kwdefaults is None:
+                return None
+            # The audited unittest methods must not capture closure variables.
+            if fn.__closure__ is not None:
+                return None
+            snapshots.append((fn, defaults, kwdefaults))
+        return tuple(snapshots)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_parameter_state(code_snapshot: object,
+                                          parameter_snapshot: object) -> bool:
+    """Deny in-place parameter-value mutations at each factory checkpoint."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or type(parameter_snapshot) is not tuple or len(parameter_snapshot) != 2):
+        return False
+    try:
+        for code_entry, state in zip(code_snapshot, parameter_snapshot):
+            if (type(code_entry) is not tuple or len(code_entry) != 5
+                    or type(state) is not tuple or len(state) != 3):
+                return False
+            fn, defaults, kwdefaults = state
+            if (fn is not code_entry[0] or fn.__closure__ is not None
+                    or not verify_factory_metadata_tree(fn.__defaults__, defaults)
+                    or not verify_factory_metadata_tree(fn.__kwdefaults__, kwdefaults)):
+                return False
+        return True
+    except (AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -711,9 +757,10 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         method_snapshot = snapshot_factory_stream_method_code(dispatch_snapshot)
         metadata_snapshot = snapshot_factory_stream_method_metadata(method_snapshot)
         nested_snapshot = snapshot_factory_nested_method_metadata(metadata_snapshot)
+        parameter_snapshot = snapshot_factory_stream_parameter_state(method_snapshot)
         if (stream_snapshot is None or dispatch_snapshot is None
                 or method_snapshot is None or metadata_snapshot is None
-                or nested_snapshot is None):
+                or nested_snapshot is None or parameter_snapshot is None):
             return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
@@ -721,13 +768,15 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         if not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
                 and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
-                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)):
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)):
             return False
         second = runner._makeResult()
         if (not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
                 and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
-                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot))
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot))
                 or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
@@ -754,7 +803,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         return ((verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
                 and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
-                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot))
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot))
                 and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
