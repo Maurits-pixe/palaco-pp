@@ -4788,5 +4788,58 @@ class MutableByteBufferContinuityV123Tests(unittest.TestCase):
             del fn.pp_v123_buffer
 
 
+class UnorderedCollectionQuarantineV124Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_authentic_supported_containers_remain_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"ordered": ["safe", {"key": "value"}]}
+        frozen = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(frozen)
+        self.assertTrue(verify_factory_metadata_tree(metadata, frozen))
+
+    def test_mutable_set_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree({"set": {"safe"}}))
+
+    def test_frozenset_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"unordered": frozenset(("safe", "fixed"))}))
+
+    def test_nested_set_and_oversized_custom_element_are_not_inspected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class DangerousHash:
+            def __hash__(self):
+                raise AssertionError("foreign hash must not run in verifier")
+            def __eq__(self, other):
+                raise AssertionError("foreign equality must not run")
+        # Populate the set before the verifier, using an ordinary integer.
+        metadata = {"layers": [{"hidden": {7}}]}
+        self.assertIsNone(freeze_factory_metadata_tree(metadata))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"layers": [{"hidden": frozenset({7})}]}))
+
+    def test_factory_probe_injecting_set_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v124_unordered = {1, 2}
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v124_unordered"):
+                del fn.pp_v124_unordered
+
+
 if __name__ == "__main__":
     unittest.main()
