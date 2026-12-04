@@ -4835,5 +4835,68 @@ class UnorderedCollectionQuarantineV124Tests(unittest.TestCase):
                 del fn.pp_v124_unordered
 
 
+class MutableStdlibContainerQuarantineV125Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_builtin_metadata_remains_supported(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"history": ["safe", {"revision": 125}]}
+        snapshot = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+
+    def test_mutable_deque_and_array_are_quarantined(self):
+        import array
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"deque": collections.deque(("safe",))}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"array": array.array("B", [1, 2, 3])}))
+
+    def test_mapping_proxy_and_mapping_subclasses_are_quarantined(self):
+        import collections
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (
+            types.MappingProxyType({"safe": True}),
+            collections.defaultdict(list, {"safe": [1]}),
+            collections.OrderedDict((("safe", 1),)),
+            collections.Counter({"safe": 1}),
+        )
+        for value in candidates:
+            with self.subTest(container=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_user_collections_nested_in_metadata_are_quarantined(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": collections.UserDict({"safe": 1})}]}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": collections.UserList(["safe"])}]}))
+
+    def test_first_factory_call_injecting_deque_fails_closed(self):
+        import collections
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v125_deque = collections.deque(["forged"])
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v125_deque"):
+                del fn.pp_v125_deque
+
+
 if __name__ == "__main__":
     unittest.main()
