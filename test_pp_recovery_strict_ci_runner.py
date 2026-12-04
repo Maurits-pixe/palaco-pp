@@ -4111,5 +4111,79 @@ class FactoryRunnerStreamDelegateV114Tests(unittest.TestCase):
         self.assertEqual(2, calls[0])
 
 
+class NestedStreamDispatchIntegrityV115Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def verify_pair(self, runner, delegate, dispatch):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_dispatch
+        return verify_factory_stream_dispatch(runner, delegate, dispatch)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            snapshot_factory_stream_dispatch,
+        )
+        return (snapshot_factory_runner_stream_delegate(runner),
+                snapshot_factory_stream_dispatch(runner))
+
+    def test_normal_nested_writer_dispatch_is_accepted(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        self.assertIsNotNone(dispatch)
+        self.assertTrue(self.verify_pair(runner, delegate, dispatch))
+
+    def test_delegate_instance_write_shadow_is_denied(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        runner.stream.stream.write = lambda text: None
+        self.assertFalse(self.verify_pair(runner, delegate, dispatch))
+
+    def test_delegate_class_write_rebinding_is_denied(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        target = type(runner.stream.stream)
+        original = target.write
+        # Built-in StringIO type is immutable; use an editable delegate type.
+        class WritableSink:
+            def write(self, text):
+                return len(text)
+            def flush(self):
+                return None
+        runner = unittest.TextTestRunner(
+            stream=WritableSink(), verbosity=2,
+            resultclass=TrackingTextTestResult)
+        delegate, dispatch = self.snapshots(runner)
+        saved = WritableSink.write
+        try:
+            WritableSink.write = lambda self, text: 0
+            self.assertFalse(self.verify_pair(runner, delegate, dispatch))
+        finally:
+            WritableSink.write = saved
+
+    def test_wrapper_class_writeln_rebinding_is_denied(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        wrapper_type = type(runner.stream)
+        original = wrapper_type.writeln
+        try:
+            wrapper_type.writeln = lambda self, value="": None
+            self.assertFalse(self.verify_pair(runner, delegate, dispatch))
+        finally:
+            wrapper_type.writeln = original
+
+    def test_factory_rejects_delegate_writer_shadow_after_first_call(self):
+        runner = self.make_runner()
+        original = unittest.TextTestRunner._makeResult
+        def redirected(self):
+            result = original(self)
+            self.stream.stream.write = lambda text: None
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", redirected):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks()))
+
+
 if __name__ == "__main__":
     unittest.main()
