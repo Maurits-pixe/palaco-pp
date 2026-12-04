@@ -4278,5 +4278,76 @@ class NestedStreamMethodCodeV116Tests(unittest.TestCase):
             fn.__code__ = original_code
 
 
+class StreamMethodMetadataV117Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+        )
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        return code, snapshot_factory_stream_method_metadata(code)
+
+    def verify(self, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_method_metadata
+        return verify_factory_stream_method_metadata(*snapshots)
+
+    def test_authentic_metadata_is_accepted(self):
+        snapshot = self.snapshots(self.make_runner())
+        self.assertIsNotNone(snapshot[1])
+        self.assertTrue(self.verify(snapshot))
+
+    def test_writeln_function_attribute_injection_is_denied(self):
+        snapshot = self.snapshots(self.make_runner())
+        fn = snapshot[0][1][0]
+        try:
+            fn.pp_v117_marker = object()
+            self.assertFalse(self.verify(snapshot))
+        finally:
+            del fn.pp_v117_marker
+
+    def test_getattr_annotation_injection_is_denied(self):
+        snapshot = self.snapshots(self.make_runner())
+        fn = snapshot[0][0][0]
+        original = dict(fn.__annotations__)
+        try:
+            fn.__annotations__["pp_v117_marker"] = "str"
+            self.assertFalse(self.verify(snapshot))
+        finally:
+            fn.__annotations__.clear()
+            fn.__annotations__.update(original)
+
+    def test_writeln_qualname_replacement_is_denied(self):
+        snapshot = self.snapshots(self.make_runner())
+        fn = snapshot[0][1][0]
+        original = fn.__qualname__
+        try:
+            fn.__qualname__ = "forged_writeln"
+            self.assertFalse(self.verify(snapshot))
+        finally:
+            fn.__qualname__ = original
+
+    def test_first_factory_call_metadata_mutation_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original_factory = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original_factory(self)
+            fn.pp_v117_marker = object()
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v117_marker"):
+                del fn.pp_v117_marker
+
+
 if __name__ == "__main__":
     unittest.main()
