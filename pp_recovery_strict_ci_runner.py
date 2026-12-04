@@ -552,6 +552,115 @@ def verify_factory_stream_method_metadata(code_snapshot: object,
         return False
 
 
+def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
+                                 max_nodes: int = 256) -> tuple | None:
+    """Snapshot exact built-in containers without calling custom value hooks.
+
+    Unknown objects remain opaque and are later checked by identity.
+    Cyclic, excessively nested or oversized structures fail closed.
+    """
+    budget = [max_nodes]
+    active = set()
+
+    def freeze(item, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > max_depth:
+            raise ValueError("metadata budget exceeded")
+        kind = type(item)
+        if kind in (str, bytes, int, bool, type(None), float):
+            if kind is float and item != item:  # Reject NaN comparisons.
+                raise ValueError("NaN metadata")
+            return ("scalar", kind, item)
+        if kind not in (dict, list, tuple):
+            return ("opaque", kind, item)
+        marker = id(item)
+        if marker in active:
+            raise ValueError("cyclic metadata")
+        active.add(marker)
+        try:
+            if kind is dict:
+                if any(type(key) is not str for key in item):
+                    raise ValueError("unexpected metadata dictionary key")
+                payload = tuple((key, freeze(child, depth + 1))
+                                for key, child in item.items())
+            else:
+                payload = tuple(freeze(child, depth + 1) for child in item)
+            return ("container", kind, payload)
+        finally:
+            active.remove(marker)
+
+    try:
+        return freeze(value, 0)
+    except (ValueError, RecursionError, RuntimeError, TypeError):
+        return None
+
+
+def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
+    """Compare frozen structural metadata without executing custom equality."""
+    if type(snapshot) is not tuple or len(snapshot) != 3:
+        return False
+    tag, expected_type, saved = snapshot
+    if type(value) is not expected_type:
+        return False
+    if tag == "opaque":
+        return value is saved
+    if tag == "scalar":
+        return type(value) in (str, bytes, int, bool, float, type(None)) and value == saved
+    if tag != "container" or expected_type not in (dict, list, tuple):
+        return False
+    if type(saved) is not tuple:
+        return False
+    if expected_type is dict:
+        if (len(value) != len(saved)
+                or any(type(key) is not str for key in value)):
+            return False
+        for key, child in saved:
+            if key not in value or not verify_factory_metadata_tree(value[key], child):
+                return False
+        return True
+    return (len(value) == len(saved)
+            and all(verify_factory_metadata_tree(item, child)
+                    for item, child in zip(value, saved)))
+
+
+def snapshot_factory_nested_method_metadata(metadata_snapshot: object) -> tuple | None:
+    """Freeze nested metadata for both pinned wrapper methods."""
+    if type(metadata_snapshot) is not tuple or len(metadata_snapshot) != 2:
+        return None
+    snapshots = []
+    for entry in metadata_snapshot:
+        if type(entry) is not tuple or len(entry) != 4:
+            return None
+        fn = entry[0]
+        attributes = freeze_factory_metadata_tree(vars(fn))
+        annotations = freeze_factory_metadata_tree(fn.__annotations__)
+        if attributes is None or annotations is None:
+            return None
+        snapshots.append((fn, attributes, annotations))
+    return tuple(snapshots)
+
+
+def verify_factory_nested_method_metadata(metadata_snapshot: object,
+                                          nested_snapshot: object) -> bool:
+    """Refuse in-place nested list/dict edits in function attributes/annotations."""
+    if type(nested_snapshot) is not tuple or len(nested_snapshot) != 2:
+        return False
+    try:
+        for original, frozen in zip(metadata_snapshot, nested_snapshot):
+            if type(original) is not tuple or len(original) != 4:
+                return False
+            if type(frozen) is not tuple or len(frozen) != 3:
+                return False
+            fn, attributes, annotations = frozen
+            if (fn is not original[0]
+                    or not verify_factory_metadata_tree(vars(fn), attributes)
+                    or not verify_factory_metadata_tree(fn.__annotations__, annotations)):
+                return False
+        return True
+    except (AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -601,20 +710,24 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         dispatch_snapshot = snapshot_factory_stream_dispatch(runner)
         method_snapshot = snapshot_factory_stream_method_code(dispatch_snapshot)
         metadata_snapshot = snapshot_factory_stream_method_metadata(method_snapshot)
+        nested_snapshot = snapshot_factory_nested_method_metadata(metadata_snapshot)
         if (stream_snapshot is None or dispatch_snapshot is None
-                or method_snapshot is None or metadata_snapshot is None):
+                or method_snapshot is None or metadata_snapshot is None
+                or nested_snapshot is None):
             return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
         first = runner._makeResult()
         if not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
-                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)):
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)):
             return False
         second = runner._makeResult()
         if (not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
-                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot))
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot))
                 or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
@@ -640,7 +753,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
             text_snapshot = snapshot_text_result_callbacks()
         return ((verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
-                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot))
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot))
                 and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
