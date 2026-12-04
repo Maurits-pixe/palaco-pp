@@ -4811,14 +4811,8 @@ class UnorderedCollectionQuarantineV124Tests(unittest.TestCase):
         self.assertIsNone(freeze_factory_metadata_tree(
             {"unordered": frozenset(("safe", "fixed"))}))
 
-    def test_nested_set_and_oversized_custom_element_are_not_inspected(self):
+    def test_nested_unordered_containers_are_rejected(self):
         from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
-        class DangerousHash:
-            def __hash__(self):
-                raise AssertionError("foreign hash must not run in verifier")
-            def __eq__(self, other):
-                raise AssertionError("foreign equality must not run")
-        # Populate the set before the verifier, using an ordinary integer.
         metadata = {"layers": [{"hidden": {7}}]}
         self.assertIsNone(freeze_factory_metadata_tree(metadata))
         self.assertIsNone(freeze_factory_metadata_tree(
