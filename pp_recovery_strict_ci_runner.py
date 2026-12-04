@@ -10,6 +10,7 @@ import array
 import collections
 import hashlib
 import inspect
+import io
 import re
 import sys
 import types
@@ -596,7 +597,9 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if kind in (collections.deque, collections.defaultdict,
                     collections.OrderedDict, collections.Counter,
                     collections.UserDict, collections.UserList,
-                    types.MappingProxyType, array.array):
+                    collections.ChainMap, collections.UserString,
+                    types.MappingProxyType, types.SimpleNamespace,
+                    io.BytesIO, io.StringIO, array.array):
             # Mutable stdlib containers, proxies onto mutable mappings and
             # binary buffers cannot safely use opaque identity-only checks.
             # Refuse by exact type without invoking their iteration hooks.
