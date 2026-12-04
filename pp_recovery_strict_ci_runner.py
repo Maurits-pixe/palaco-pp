@@ -6,10 +6,13 @@ produce nonzero exit status. Intended for CI; no production operations.
 from __future__ import annotations
 
 import ast
+import array
+import collections
 import hashlib
 import inspect
 import re
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -590,6 +593,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             # in-place set writes preserved identity while changing metadata.
             # Do not iterate or hash foreign elements during verification.
             raise ValueError("unordered metadata collection not supported")
+        if kind in (collections.deque, collections.defaultdict,
+                    collections.OrderedDict, collections.Counter,
+                    collections.UserDict, collections.UserList,
+                    types.MappingProxyType, array.array):
+            # Mutable stdlib containers, proxies onto mutable mappings and
+            # binary buffers cannot safely use opaque identity-only checks.
+            # Refuse by exact type without invoking their iteration hooks.
+            raise ValueError("mutable standard-library metadata not supported")
         if kind not in (dict, list, tuple):
             return ("opaque", kind, item)
         marker = id(item)
