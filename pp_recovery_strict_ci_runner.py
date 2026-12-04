@@ -711,6 +711,99 @@ def verify_factory_stream_parameter_state(code_snapshot: object,
         return False
 
 
+def snapshot_factory_container_identity(root: object) -> tuple | None:
+    """Retain every reachable built-in container at its structural path.
+
+    Strong references prevent id reuse. Repeated aliases are intentionally
+    recorded at each path. The v118 bounded structural snapshot first rejects
+    cycles, oversized structures, exotic dictionary keys and excess depth.
+    """
+    if freeze_factory_metadata_tree(root) is None:
+        return None
+    nodes = []
+
+    def walk(value, path):
+        if type(value) not in (dict, list, tuple):
+            return
+        nodes.append((path, value))
+        if type(value) is dict:
+            for key, child in value.items():
+                walk(child, path + (key,))
+        else:
+            for index, child in enumerate(value):
+                walk(child, path + (index,))
+
+    try:
+        walk(root, ())
+        return tuple(nodes)
+    except (TypeError, RuntimeError, RecursionError):
+        return None
+
+
+def verify_factory_container_identity(root: object, snapshot: object) -> bool:
+    """Refuse swapped equal-content containers or changed alias topology."""
+    if type(snapshot) is not tuple:
+        return False
+    current = snapshot_factory_container_identity(root)
+    if current is None or len(current) != len(snapshot):
+        return False
+    try:
+        for (path, node), saved in zip(current, snapshot):
+            if (type(saved) is not tuple or len(saved) != 2
+                    or type(saved[0]) is not tuple
+                    or path != saved[0] or node is not saved[1]):
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def snapshot_factory_stream_container_identities(
+        code_snapshot: object) -> tuple | None:
+    """Pin nested metadata and default-container identities for both methods."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    records = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            roots = (vars(fn), fn.__annotations__, fn.__defaults__,
+                     fn.__kwdefaults__)
+            frozen = tuple(snapshot_factory_container_identity(root)
+                           for root in roots)
+            if any(record is None for record in frozen):
+                return None
+            records.append((fn, frozen))
+        return tuple(records)
+    except (TypeError, AttributeError):
+        return None
+
+
+def verify_factory_stream_container_identities(code_snapshot: object,
+                                               identity_snapshot: object) -> bool:
+    """Check all four metadata/default roots at each factory checkpoint."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or type(identity_snapshot) is not tuple or len(identity_snapshot) != 2):
+        return False
+    try:
+        for code_entry, record in zip(code_snapshot, identity_snapshot):
+            if (type(record) is not tuple or len(record) != 2
+                    or record[0] is not code_entry[0]
+                    or type(record[1]) is not tuple or len(record[1]) != 4):
+                return False
+            fn = record[0]
+            roots = (vars(fn), fn.__annotations__, fn.__defaults__,
+                     fn.__kwdefaults__)
+            if any(not verify_factory_container_identity(root, saved)
+                   for root, saved in zip(roots, record[1])):
+                return False
+        return True
+    except (AttributeError, TypeError, RuntimeError, RecursionError):
+        return False
+
+
 def verify_factory_probe_runner_configuration_binding(runner: object,
                                                       first: object,
                                                       second: object) -> bool:
@@ -762,9 +855,11 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
         metadata_snapshot = snapshot_factory_stream_method_metadata(method_snapshot)
         nested_snapshot = snapshot_factory_nested_method_metadata(metadata_snapshot)
         parameter_snapshot = snapshot_factory_stream_parameter_state(method_snapshot)
+        identity_snapshot = snapshot_factory_stream_container_identities(method_snapshot)
         if (stream_snapshot is None or dispatch_snapshot is None
                 or method_snapshot is None or metadata_snapshot is None
-                or nested_snapshot is None or parameter_snapshot is None):
+                or nested_snapshot is None or parameter_snapshot is None
+                or identity_snapshot is None):
             return False
         # Two separate retained probe objects expose reused collectors and
         # factories that alternate between clean and contaminated outputs.
@@ -773,14 +868,16 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                                                   method_snapshot)
                 and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
                 and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
-                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)):
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot)):
             return False
         second = runner._makeResult()
         if (not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
                                                   method_snapshot)
                 and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
                 and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
-                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot))
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot))
                 or first is second):
             return False
         if not verify_factory_probe_runner_configuration_binding(runner, first, second):
@@ -808,7 +905,8 @@ def verify_runner_result_factory_output(runner: object, callback_snapshot: objec
                                                   method_snapshot)
                 and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
                 and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
-                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot))
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot))
                 and verify_factory_probe_runner_configuration_binding(runner, first, second)
                 and verify_result_probe_journal_independence(first, second)
                 and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
