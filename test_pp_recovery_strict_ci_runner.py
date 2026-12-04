@@ -4725,5 +4725,68 @@ class ExactFloatMetadataV122Tests(unittest.TestCase):
             del fn.pp_v122_float
 
 
+class MutableByteBufferContinuityV123Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_authentic_mutable_buffer_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        value = {"buffer": bytearray(b"safe")}
+        snapshot = freeze_factory_metadata_tree(value)
+        identity = snapshot_factory_container_identity(value)
+        self.assertIsNotNone(snapshot)
+        self.assertIsNotNone(identity)
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+        self.assertTrue(verify_factory_container_identity(value, identity))
+
+    def test_in_place_bytearray_write_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"buffer": bytearray(b"safe")}
+        snapshot = freeze_factory_metadata_tree(value)
+        value["buffer"][0] = ord("f")
+        self.assertFalse(verify_factory_metadata_tree(value, snapshot))
+
+    def test_equal_content_bytearray_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        value = {"buffer": bytearray(b"safe")}
+        snapshot = freeze_factory_metadata_tree(value)
+        identity = snapshot_factory_container_identity(value)
+        value["buffer"] = bytearray(b"safe")
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+        self.assertFalse(verify_factory_container_identity(value, identity))
+
+    def test_large_buffers_and_memoryviews_fail_closed(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"buffer": bytearray(65537)}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"buffer": memoryview(bytearray(b"safe"))}))
+
+    def test_factory_probe_bytearray_mutation_is_denied(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v123_buffer = bytearray(b"safe")
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v123_buffer[0] = ord("f")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v123_buffer
+
+
 if __name__ == "__main__":
     unittest.main()
