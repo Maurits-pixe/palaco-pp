@@ -4898,5 +4898,61 @@ class MutableStdlibContainerQuarantineV125Tests(unittest.TestCase):
                 del fn.pp_v125_deque
 
 
+class MutableObjectAndStreamQuarantineV126Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_supported_exact_builtin_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"ordered": [{"state": "safe"}, bytearray(b"verified")]}
+        saved = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_metadata_tree(value, saved))
+
+    def test_bytesio_and_stringio_metadata_are_quarantined(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for stream in (io.BytesIO(b"safe"), io.StringIO("safe")):
+            with self.subTest(stream_type=type(stream).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+                stream.close()
+
+    def test_simple_namespace_and_chainmap_are_quarantined(self):
+        import collections
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for holder in (types.SimpleNamespace(state="safe"),
+                       collections.ChainMap({"state": "safe"})):
+            with self.subTest(holder_type=type(holder).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"holder": holder}))
+
+    def test_nested_userstring_is_quarantined(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        metadata = {"nested": [{"value": collections.UserString("safe")}]}
+        self.assertIsNone(freeze_factory_metadata_tree(metadata))
+
+    def test_first_factory_call_injecting_stream_fails_closed(self):
+        import io
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v126_stream = io.StringIO("redirected")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v126_stream"):
+                fn.pp_v126_stream.close()
+                del fn.pp_v126_stream
+
+
 if __name__ == "__main__":
     unittest.main()
