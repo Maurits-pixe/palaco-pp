@@ -4655,5 +4655,75 @@ class NestedContainerIdentityV121Tests(unittest.TestCase):
             del fn.pp_v121_nested
 
 
+class ExactFloatMetadataV122Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_finite_float_snapshot_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"numbers": [1.25, -0.0, 0.0]}
+        saved = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_metadata_tree(value, saved))
+
+    def test_signed_zero_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        values = {"zero": -0.0}
+        saved = freeze_factory_metadata_tree(values)
+        values["zero"] = 0.0
+        self.assertEqual(-0.0, values["zero"])
+        self.assertFalse(verify_factory_metadata_tree(values, saved))
+
+    def test_nonfinite_float_metadata_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for invalid in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=str(invalid)):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": invalid}))
+
+    def test_nested_function_annotation_float_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+            snapshot_factory_nested_method_metadata,
+            verify_factory_nested_method_metadata,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = dict(fn.__annotations__)
+        try:
+            fn.__annotations__["pp_v122_float"] = {"zero": -0.0}
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            metadata = snapshot_factory_stream_method_metadata(code)
+            nested = snapshot_factory_nested_method_metadata(metadata)
+            self.assertIsNotNone(nested)
+            fn.__annotations__["pp_v122_float"]["zero"] = 0.0
+            self.assertFalse(verify_factory_nested_method_metadata(metadata, nested))
+        finally:
+            fn.__annotations__.clear()
+            fn.__annotations__.update(original)
+
+    def test_factory_probe_signed_zero_change_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v122_float = {"zero": -0.0}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v122_float["zero"] = 0.0
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v122_float
+
+
 if __name__ == "__main__":
     unittest.main()
