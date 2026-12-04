@@ -611,11 +611,15 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     if type(saved) is not tuple:
         return False
     if expected_type is dict:
+        # Python dict iteration order is observable execution state. Existing
+        # key/value checks alone permit pop-and-reinsert reordering of the
+        # same dictionary object. Compare the exact insertion-order sequence.
         if (len(value) != len(saved)
-                or any(type(key) is not str for key in value)):
+                or any(type(key) is not str for key in value)
+                or tuple(value) != tuple(key for key, _child in saved)):
             return False
         for key, child in saved:
-            if key not in value or not verify_factory_metadata_tree(value[key], child):
+            if not verify_factory_metadata_tree(value[key], child):
                 return False
         return True
     return (len(value) == len(saved)
