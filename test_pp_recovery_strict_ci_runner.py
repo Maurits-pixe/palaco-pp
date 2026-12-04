@@ -4135,7 +4135,13 @@ class NestedStreamDispatchIntegrityV115Tests(unittest.TestCase):
         self.assertTrue(self.verify_pair(runner, delegate, dispatch))
 
     def test_delegate_instance_write_shadow_is_denied(self):
-        runner = self.make_runner()
+        class WritableSink:
+            def write(self, text):
+                return len(text)
+            def flush(self):
+                return None
+        runner = unittest.TextTestRunner(
+            stream=WritableSink(), verbosity=2, resultclass=TrackingTextTestResult)
         delegate, dispatch = self.snapshots(runner)
         runner.stream.stream.write = lambda text: None
         self.assertFalse(self.verify_pair(runner, delegate, dispatch))
@@ -4143,9 +4149,7 @@ class NestedStreamDispatchIntegrityV115Tests(unittest.TestCase):
     def test_delegate_class_write_rebinding_is_denied(self):
         runner = self.make_runner()
         delegate, dispatch = self.snapshots(runner)
-        target = type(runner.stream.stream)
-        original = target.write
-        # Built-in StringIO type is immutable; use an editable delegate type.
+        # Use an editable sink type for a safe class-method mutation fixture.
         class WritableSink:
             def write(self, text):
                 return len(text)
@@ -4174,7 +4178,13 @@ class NestedStreamDispatchIntegrityV115Tests(unittest.TestCase):
             wrapper_type.writeln = original
 
     def test_factory_rejects_delegate_writer_shadow_after_first_call(self):
-        runner = self.make_runner()
+        class WritableSink:
+            def write(self, text):
+                return len(text)
+            def flush(self):
+                return None
+        runner = unittest.TextTestRunner(
+            stream=WritableSink(), verbosity=2, resultclass=TrackingTextTestResult)
         original = unittest.TextTestRunner._makeResult
         def redirected(self):
             result = original(self)
