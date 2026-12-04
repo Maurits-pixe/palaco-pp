@@ -4420,5 +4420,81 @@ class NestedMethodMetadataV118Tests(unittest.TestCase):
             del fn.pp_v118_nested
 
 
+class StreamParameterStateV119Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+            snapshot_factory_stream_parameter_state,
+        )
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        return code, snapshot_factory_stream_parameter_state(code)
+
+    def verify(self, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_parameter_state
+        return verify_factory_stream_parameter_state(*snapshots)
+
+    def test_authentic_parameter_state_is_accepted(self):
+        snapshots = self.snapshots(self.make_runner())
+        self.assertIsNotNone(snapshots[1])
+        self.assertTrue(self.verify(snapshots))
+
+    def test_nested_positional_default_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        original = fn.__defaults__
+        try:
+            fn.__defaults__ = (["clean"],)
+            snapshots = self.snapshots(self.make_runner())
+            fn.__defaults__[0].append("forged")
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            fn.__defaults__ = original
+
+    def test_nested_keyword_default_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        original = fn.__kwdefaults__
+        try:
+            fn.__kwdefaults__ = {"options": {"rules": ["clean"]}}
+            snapshots = self.snapshots(self.make_runner())
+            fn.__kwdefaults__["options"]["rules"].append("forged")
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            fn.__kwdefaults__ = original
+
+    def test_cyclic_keyword_default_is_rejected(self):
+        fn = type(self.make_runner().stream).writeln
+        original = fn.__kwdefaults__
+        cycle = []
+        cycle.append(cycle)
+        try:
+            fn.__kwdefaults__ = {"cycle": cycle}
+            snapshots = self.snapshots(self.make_runner())
+            self.assertIsNone(snapshots[1])
+        finally:
+            fn.__kwdefaults__ = original
+
+    def test_first_factory_call_changes_nested_default_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original_defaults = fn.__defaults__
+        original_factory = unittest.TextTestRunner._makeResult
+        try:
+            fn.__defaults__ = (["clean"],)
+            def tampered_factory(self):
+                result = original_factory(self)
+                fn.__defaults__[0].append("forged")
+                return result
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            fn.__defaults__ = original_defaults
+
+
 if __name__ == "__main__":
     unittest.main()
