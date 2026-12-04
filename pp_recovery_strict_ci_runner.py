@@ -576,6 +576,15 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             return ("float_hex", float, encoded)
         if kind in (str, bytes, int, bool, type(None)):
             return ("scalar", kind, item)
+        if kind is bytearray:
+            # Mutable built-in buffers must not remain opaque identity-only
+            # values: a write can change bytes without changing the object.
+            if len(item) > 65536:
+                raise ValueError("metadata byte buffer too large")
+            return ("bytearray", bytearray, bytes(item))
+        if kind is memoryview:
+            # A view may expose writable foreign/native memory; fail closed.
+            raise ValueError("metadata memoryview not supported")
         if kind not in (dict, list, tuple):
             return ("opaque", kind, item)
         marker = id(item)
@@ -609,6 +618,9 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
         return False
     if tag == "opaque":
         return value is saved
+    if tag == "bytearray":
+        return (type(value) is bytearray and type(saved) is bytes
+                and len(value) <= 65536 and bytes(value) == saved)
     if tag == "float_hex":
         return (type(value) is float and type(saved) is str
                 and value.hex() not in ("nan", "inf", "-inf")
@@ -732,9 +744,11 @@ def snapshot_factory_container_identity(root: object) -> tuple | None:
     nodes = []
 
     def walk(value, path):
-        if type(value) not in (dict, list, tuple):
+        if type(value) not in (dict, list, tuple, bytearray):
             return
         nodes.append((path, value))
+        if type(value) is bytearray:
+            return
         if type(value) is dict:
             for key, child in value.items():
                 walk(child, path + (key,))
