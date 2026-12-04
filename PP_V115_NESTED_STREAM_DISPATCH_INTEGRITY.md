@@ -8,7 +8,7 @@ v114 pins both the `TextTestRunner.stream` wrapper and the delegate stored in `w
 
 ## Controls
 
-- Capture class-level writer descriptors for the wrapper's `write` and `writeln` and the delegate's `write` and `flush` without executing properties (via `inspect.getattr_static`).
+- Capture the wrapper's class-level `__getattr__` and `writeln` descriptors and the delegate's `write` and `flush` descriptors without executing properties (via `inspect.getattr_static`). The standard `unittest._WritelnDecorator` dynamically delegates `write` through `__getattr__` and does not define a standalone class-level `write` method.
 - Require unchanged concrete wrapper/delegate classes and descriptor identities after factory call one, after call two and after the two inert-result verdict checks.
 - Refuse instance-local writer overrides on wrapper or delegate. Types without `__dict__` are permitted if static class writer descriptors are available.
 - Continue v114 stream delegate continuity and v113 result configuration binding.
@@ -28,3 +28,7 @@ All controls are checkpoint-based and in-process. Restored-between-checkpoint mu
 ## Verification
 
 Require exact-commit GitHub Actions success and independent human review. Keep production **HOLD / DENY** regardless of a green synthetic test run.
+
+## CI correction
+
+The first v115 run failed because the original checker incorrectly required a nonexistent `_WritelnDecorator.write` class descriptor. Correction commit `4494607` uses the real dynamic delegation contract; the failed run remains a documented failure, not a PASS.
