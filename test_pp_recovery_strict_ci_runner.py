@@ -6966,5 +6966,105 @@ class DatabaseResourceStateQuarantineV149Tests(unittest.TestCase):
             payload.close()
 
 
+class ArchiveHandleStateQuarantineV150Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(150, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_zipfile_rejected_before_and_after_member_write(self):
+        import io
+        import zipfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+            archive.writestr("safe.txt", "safe")
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"zip": archive}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+
+    def test_tarfile_rejected_before_and_after_member_write(self):
+        import io
+        import tarfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree({"tar": archive}))
+            item = tarfile.TarInfo(name="safe.txt")
+            item.size = 4
+            archive.addfile(item, io.BytesIO(b"safe"))
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"tar": archive}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"tar": archive}))
+
+    def test_zipfile_subclass_rejected_without_member_hooks(self):
+        import io
+        import zipfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileZip(zipfile.ZipFile):
+            def namelist(self):
+                raise AssertionError("namelist hook invoked")
+            def read(self, *args, **kwargs):
+                raise AssertionError("read hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr hook invoked")
+        with HostileZip(io.BytesIO(), mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+
+    def test_tarfile_subclass_rejected_without_member_hooks(self):
+        import io
+        import tarfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileTar(tarfile.TarFile):
+            def getmembers(self):
+                raise AssertionError("getmembers hook invoked")
+            def extractall(self, *args, **kwargs):
+                raise AssertionError("extract hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr hook invoked")
+        with HostileTar(fileobj=io.BytesIO(), mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"tar": archive}]}))
+
+    def test_archive_quarantine_does_not_change_archive_index(self):
+        import io
+        import zipfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        with zipfile.ZipFile(io.BytesIO(), mode="w") as archive:
+            archive.writestr("safe.txt", "safe")
+            before = len(archive.filelist)
+            self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+            self.assertEqual(len(archive.filelist), before)
+
+    def test_factory_probe_injecting_zipfile_fails_closed(self):
+        import io
+        import zipfile
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = zipfile.ZipFile(io.BytesIO(), mode="w")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v150_zip = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v150_zip"):
+                del fn.pp_v150_zip
+            payload.close()
+
+
 if __name__ == "__main__":
     unittest.main()
