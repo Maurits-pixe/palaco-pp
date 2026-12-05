@@ -7413,5 +7413,87 @@ class ContextManagerStateQuarantineV154Tests(unittest.TestCase):
             payload.close()
 
 
+class XMLTreeStateQuarantineV155Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(155, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_element_rejected_before_and_after_attribute_change(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        element = ET.Element("security", {"decision": "hold"})
+        self.assertIsNone(freeze_factory_metadata_tree({"element": element}))
+        element.set("decision", "deny")
+        self.assertIsNone(freeze_factory_metadata_tree({"element": element}))
+
+    def test_nested_element_rejected_before_and_after_child_mutation(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        element = ET.Element("parent")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"element": element}]}))
+        ET.SubElement(element, "child").text = "changed"
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"element": element}]}))
+
+    def test_element_tree_rejected_before_and_after_root_change(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        tree = ET.ElementTree(ET.Element("original"))
+        self.assertIsNone(freeze_factory_metadata_tree({"tree": tree}))
+        tree._setroot(ET.Element("replacement"))
+        self.assertIsNone(freeze_factory_metadata_tree({"tree": tree}))
+
+    def test_element_subclass_rejected_without_instance_hooks(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileElement(ET.Element):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        element = HostileElement("safe")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"element": element}]}))
+
+    def test_element_tree_subclass_rejected_without_root_hooks(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileTree(ET.ElementTree):
+            def getroot(self):
+                raise AssertionError("root hook executed")
+            def iter(self, *args, **kwargs):
+                raise AssertionError("iter hook executed")
+        tree = HostileTree(ET.Element("safe"))
+        self.assertIsNone(freeze_factory_metadata_tree({"tree": tree}))
+
+    def test_factory_probe_injecting_xml_element_fails_closed(self):
+        import xml.etree.ElementTree as ET
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = ET.Element("synthetic")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v155_xml_element = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v155_xml_element"):
+                del fn.pp_v155_xml_element
+
+
 if __name__ == "__main__":
     unittest.main()
