@@ -5510,5 +5510,109 @@ class IteratorStateQuarantineV133Tests(unittest.TestCase):
                 del fn.pp_v133_iterator
 
 
+class ItertoolsExecutionStateQuarantineV134Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(134, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_counter_and_cycle_are_rejected_after_advancement(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for iterator in (itertools.count(), itertools.cycle((1, 2))):
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+            next(iterator)
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+
+    def test_chain_islice_and_repeat_rejected_nested(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (itertools.chain((1,), (2,)),
+                      itertools.islice((1, 2), 1),
+                      itertools.repeat("safe", 2))
+        for iterator in candidates:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"iterator": iterator}]}))
+
+    def test_callback_iterators_are_rejected_without_invocation(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        called = []
+        def predicate(value):
+            called.append(value)
+            return True
+        def combine(left, right):
+            called.append((left, right))
+            return left + right
+        candidates = (
+            itertools.dropwhile(predicate, (1, 2)),
+            itertools.takewhile(predicate, (1, 2)),
+            itertools.filterfalse(predicate, (1, 2)),
+            itertools.accumulate((1, 2), combine),
+            itertools.starmap(combine, ((1, 2),)),
+            itertools.groupby((1, 2), key=predicate),
+        )
+        for iterator in candidates:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"iterator": iterator}))
+        self.assertEqual(called, [])
+
+    def test_combinatoric_iterators_are_rejected(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (
+            itertools.product((1, 2), repeat=2),
+            itertools.permutations((1, 2)),
+            itertools.combinations((1, 2), 1),
+            itertools.combinations_with_replacement((1, 2), 1),
+            itertools.zip_longest((1,), (2,)),
+            itertools.pairwise((1, 2)),
+            itertools.compress((1, 2), (1, 0)),
+        )
+        for iterator in candidates:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [iterator]}))
+
+    def test_tee_cursor_is_rejected_without_consumption(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        called = []
+        def producer():
+            called.append("consumed")
+            yield 1
+        left, right = itertools.tee(producer())
+        self.assertIsNone(freeze_factory_metadata_tree({"left": left}))
+        self.assertIsNone(freeze_factory_metadata_tree({"right": right}))
+        self.assertEqual(called, [])
+
+    def test_factory_probe_injecting_count_fails_closed(self):
+        import itertools
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        iterator = itertools.count()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v134_iterator = iterator
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v134_iterator"):
+                del fn.pp_v134_iterator
+
+
 if __name__ == "__main__":
     unittest.main()
