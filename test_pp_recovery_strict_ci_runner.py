@@ -1,0 +1,7760 @@
+"""Synthetic unit checks for CI's fail-closed test-result policy."""
+import copy
+from contextlib import redirect_stdout
+from io import StringIO
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import ModuleType, FunctionType
+from unittest.mock import patch
+import unittest
+
+from pp_recovery_strict_ci_runner import (SUITES, loaded_test_ids, loaded_test_objects, run,
+    verify_suite_origin, verify_critical_source_integrity, verify_test_source_integrity,
+    verify_imported_critical_module_origins, verify_loaded_test_class_bindings,
+    snapshot_loaded_test_methods, verify_loaded_test_method_snapshot,
+    snapshot_test_method_code, verify_test_method_code_snapshot,
+    verify_test_method_execution_parameters,
+    verify_test_method_global_namespace,
+    snapshot_test_fixture_hooks, verify_test_fixture_hook_snapshot,
+    verify_fixture_hook_execution_context,
+    verify_module_fixture_hooks_absent,
+    verify_suite_loader_hook_absent, verify_loader_hook_not_declared,
+    verify_unittest_loader_configuration,
+    snapshot_unittest_loader_methods, verify_unittest_loader_method_snapshot,
+    verify_loader_instance_method_bindings,
+    snapshot_unittest_suite_methods, verify_unittest_suite_method_snapshot,
+    verify_suite_instance_method_bindings, verify_nested_suite_instance_bindings,
+    snapshot_nested_suite_instances, verify_nested_suite_instance_snapshot,
+    snapshot_unittest_case_dispatch, verify_unittest_case_dispatch_snapshot,
+    verify_loaded_test_case_dispatch,
+    snapshot_tracking_result_callbacks, verify_tracking_result_callback_snapshot,
+    verify_tracking_result_instance_bindings,
+    snapshot_result_verdict_method, verify_result_verdict_method,
+    verify_result_verdict_execution_parameters,
+    verify_executed_result_verdict_consistency,
+    snapshot_subtest_result_callback, verify_subtest_result_callback,
+    verify_executed_subtest_callback_binding,
+    verify_factory_probe_subtest_bindings,
+    verify_factory_probe_run_lifecycle_bindings,
+    verify_factory_probe_verdict_bindings,
+    verify_factory_probe_verdict_execution,
+    verify_factory_probe_runner_configuration_binding,
+    verify_text_test_runner_configuration,
+    verify_runner_instance_method_bindings,
+    snapshot_runner_result_factory, verify_runner_result_factory_snapshot,
+    verify_runner_result_factory_execution_parameters,
+    verify_runner_result_factory_output, verify_result_initial_standard_state,
+    verify_result_probe_journal_independence,
+    verify_executed_result_journal_separation,
+    snapshot_base_result_callbacks, verify_base_result_callback_snapshot,
+    snapshot_text_result_callbacks, verify_text_result_callback_snapshot,
+    verify_text_result_callback_parameters,
+    verify_base_result_callback_parameters,
+    snapshot_result_run_lifecycle, verify_result_run_lifecycle,
+    verify_result_instance_run_lifecycle,
+    TrackingTextTestResult)
+from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT
+
+BOUNDARY_METADATA = {
+    "schema": "palaco.pp.recovery-002-ci-inventory-observation.v1",
+    "reference": "PP-RECOVERY-002",
+    "coverageState": "ALL_SCOPED_FILES_PRESENT_NOT_EXECUTION_PROOF",
+    "registeredSuites": len(SUITES),
+    "criticalModules": len(CRITICAL_MODULES),
+    "issuance": "NOT_AUTHORIZED",
+    "deployment": "BLOCKED",
+}
+
+
+class StrictRunnerPolicyTests(unittest.TestCase):
+    def test_unauthorized_issuance_or_unblocked_deployment_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        for field, invalid in (("issuance", "AUTHORIZED"),
+                               ("issuance", None),
+                               ("deployment", "READY"),
+                               ("deployment", None)):
+            with self.subTest(field=field, invalid=invalid):
+                inventory = audit_security_inventory(SUITES)
+                inventory[field] = invalid
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn("INVENTORY_AUTHORIZATION_INVALID", log.getvalue())
+                        execute.assert_not_called()
+
+    def test_mismatched_provenance_or_coverage_metadata_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        cases = (
+            ("schema", "unknown.schema"),
+            ("reference", "OTHER-RECOVERY"),
+            ("coverageState", "EXECUTION_PROVEN"),
+            ("registeredSuites", len(SUITES) - 1),
+            ("criticalModules", len(CRITICAL_MODULES) + 1),
+        )
+        for field, invalid in cases:
+            with self.subTest(field=field):
+                inventory = audit_security_inventory(SUITES)
+                inventory[field] = invalid
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn("INVENTORY_BOUNDARY_INVALID", log.getvalue())
+                        execute.assert_not_called()
+
+    def test_missing_boundary_field_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        for field in ("issuance", "deployment", "schema", "coverageState"):
+            with self.subTest(field=field):
+                inventory = audit_security_inventory(SUITES)
+                del inventory[field]
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with redirect_stdout(StringIO()):
+                        self.assertEqual(1, run())
+
+    def test_critical_import_origin_valid_for_real_module(self):
+        name = CRITICAL_MODULES[0]
+        module = ModuleType(name)
+        module.__file__ = str(ROOT / f"{name}.py")
+        digests = {
+            item: hashlib.sha256((ROOT / f"{item}.py").read_bytes()).hexdigest()
+            for item in CRITICAL_MODULES
+        }
+        with patch.dict("sys.modules", {name: module}):
+            self.assertTrue(verify_imported_critical_module_origins(digests))
+
+    def test_shadowed_critical_import_with_same_bytes_is_rejected(self):
+        name = CRITICAL_MODULES[0]
+        digests = {
+            item: hashlib.sha256((ROOT / f"{item}.py").read_bytes()).hexdigest()
+            for item in CRITICAL_MODULES
+        }
+        with TemporaryDirectory() as temporary:
+            external = Path(temporary) / f"{name}.py"
+            external.write_bytes((ROOT / f"{name}.py").read_bytes())
+            counterfeit = ModuleType(name)
+            counterfeit.__file__ = str(external)
+            with patch.dict("sys.modules", {name: counterfeit}):
+                self.assertFalse(
+                    verify_imported_critical_module_origins(digests)
+                )
+
+    def test_import_origin_absent_or_invalid_hash_map_fails_closed(self):
+        name = CRITICAL_MODULES[0]
+        digests = {
+            item: hashlib.sha256((ROOT / f"{item}.py").read_bytes()).hexdigest()
+            for item in CRITICAL_MODULES
+        }
+        counterfeit = ModuleType(name)
+        with patch.dict("sys.modules", {name: counterfeit}):
+            self.assertFalse(
+                verify_imported_critical_module_origins(digests)
+            )
+        self.assertFalse(verify_imported_critical_module_origins({}))
+
+    def test_shadowed_critical_import_blocks_runner_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        name = CRITICAL_MODULES[0]
+        with TemporaryDirectory() as temporary:
+            external = Path(temporary) / f"{name}.py"
+            external.write_bytes((ROOT / f"{name}.py").read_bytes())
+            counterfeit = ModuleType(name)
+            counterfeit.__file__ = str(external)
+            with patch.dict("sys.modules", {name: counterfeit}):
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn("CRITICAL_IMPORT_ORIGIN_MISMATCH", log.getvalue())
+                        execute.assert_not_called()
+
+    def test_critical_import_shadowed_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        name = CRITICAL_MODULES[0]
+        with TemporaryDirectory() as temporary:
+            external = Path(temporary) / f"{name}.py"
+            external.write_bytes((ROOT / f"{name}.py").read_bytes())
+            counterfeit = ModuleType(name)
+            counterfeit.__file__ = str(external)
+            with patch.dict("sys.modules", {}):
+                def inject_shadow(_suite):
+                    import sys
+                    sys.modules[name] = counterfeit
+                    return unittest.TestResult()
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                               side_effect=inject_shadow) as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn(
+                            "CRITICAL_IMPORT_CHANGED_DURING_RUN",
+                            log.getvalue(),
+                        )
+                        execute.assert_called_once()
+
+    def test_same_origin_import_object_replacement_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        name = CRITICAL_MODULES[0]
+        original = ModuleType(name)
+        original.__file__ = str(ROOT / f"{name}.py")
+        substitute = ModuleType(name)
+        substitute.__file__ = original.__file__
+        # Import real test suites before installing a synthetic module.
+        # Otherwise Python's first suite import can fail at discovery
+        # instead of exercising the intended post-run gate.
+        for suite_name in SUITES:
+            __import__(suite_name)
+        with patch.dict("sys.modules", {name: original}):
+            def replace_module(_suite):
+                sys.modules[name] = substitute
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=replace_module) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "CRITICAL_IMPORT_OBJECT_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+                    execute.assert_called_once()
+
+    def test_critical_import_disappearing_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        name = CRITICAL_MODULES[0]
+        original = ModuleType(name)
+        original.__file__ = str(ROOT / f"{name}.py")
+        # Import real test suites before installing a synthetic module.
+        # Otherwise Python's first suite import can fail at discovery
+        # instead of exercising the intended post-run gate.
+        for suite_name in SUITES:
+            __import__(suite_name)
+        with patch.dict("sys.modules", {name: original}):
+            def remove_module(_suite):
+                sys.modules.pop(name, None)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=remove_module):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "CRITICAL_IMPORT_OBJECT_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+
+    def test_security_suite_module_replacement_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        name = SUITES[0]
+        original = sys.modules[name]
+        substitute = ModuleType(name)
+        substitute.__file__ = original.__file__
+        with patch.dict("sys.modules", {name: original}):
+            def replace_module(_suite):
+                sys.modules[name] = substitute
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=replace_module) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "TEST_IMPORT_OBJECT_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+                    execute.assert_called_once()
+
+    def test_security_suite_module_disappearing_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        name = SUITES[0]
+        original = sys.modules[name]
+        with patch.dict("sys.modules", {name: original}):
+            def remove_module(_suite):
+                sys.modules.pop(name, None)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=remove_module) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "TEST_IMPORT_OBJECT_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+                    execute.assert_called_once()
+
+    def test_security_suite_origin_changed_without_object_swap_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        name = SUITES[0]
+        module = sys.modules[name]
+        original_file = module.__file__
+        with TemporaryDirectory() as temporary:
+            external = Path(temporary) / f"{name}.py"
+            external.write_bytes((ROOT / f"{name}.py").read_bytes())
+            def redirect_origin(_suite):
+                module.__file__ = str(external)
+                return unittest.TestResult()
+            try:
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                               side_effect=redirect_origin) as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn(
+                            "TEST_IMPORT_ORIGIN_CHANGED_DURING_RUN",
+                            log.getvalue(),
+                        )
+                        execute.assert_called_once()
+            finally:
+                module.__file__ = original_file
+
+    def test_real_loaded_security_classes_are_bound_to_suite_modules(self):
+        for suite_name in SUITES:
+            __import__(suite_name)
+        cases = [
+            case for suite_name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(suite_name)
+            )
+        ]
+        self.assertTrue(verify_loaded_test_class_bindings(cases))
+
+    def test_same_name_unregistered_test_class_is_denied(self):
+        import sys
+        name = SUITES[0]
+        module = __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(name)
+        )[0]
+        cls = type(case)
+        replacement = type(cls.__name__, (unittest.TestCase,), {
+            "__module__": name,
+            case._testMethodName: lambda self: None,
+        })
+        self.assertEqual(cls.__name__, replacement.__name__)
+        self.assertFalse(verify_loaded_test_class_bindings([replacement(
+            case._testMethodName
+        )]))
+        with patch.object(module, cls.__name__, replacement):
+            self.assertFalse(verify_loaded_test_class_bindings([case]))
+        self.assertTrue(verify_loaded_test_class_bindings([case]))
+
+    def test_security_test_class_rebinding_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        name = SUITES[0]
+        module = __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(name)
+        )[0]
+        cls = type(case)
+        with patch.object(module, cls.__name__, cls):
+            def swap_class(_suite):
+                setattr(module, cls.__name__, unittest.TestCase)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=swap_class) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "TEST_CLASS_BINDING_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+                    execute.assert_called_once()
+
+    def test_real_security_test_method_snapshots_are_stable(self):
+        for name in SUITES:
+            __import__(name)
+        cases = [
+            case for name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(name)
+            )
+        ]
+        snapshot = snapshot_loaded_test_methods(cases)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_loaded_test_method_snapshot(snapshot))
+
+    def test_instance_overridden_test_method_is_denied(self):
+        name = SUITES[0]
+        __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(name)
+        )[0]
+        with patch.object(case, case._testMethodName, lambda: None):
+            self.assertIsNone(snapshot_loaded_test_methods([case]))
+
+    def test_class_method_rebinding_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        cls = type(case)
+        method = case._testMethodName
+        original = vars(cls)[method]
+        def substitute(self):
+            return None
+        substitute.__module__ = cls.__module__
+        with patch.object(cls, method, original):
+            def swap(_suite):
+                setattr(cls, method, substitute)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=swap) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_METHOD_CHANGED_DURING_RUN", log.getvalue())
+                    execute.assert_called_once()
+
+    def test_class_method_deletion_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        cls = type(case)
+        method = case._testMethodName
+        original = vars(cls)[method]
+        try:
+            def delete(_suite):
+                delattr(cls, method)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=delete) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_METHOD_CHANGED_DURING_RUN", log.getvalue())
+                    execute.assert_called_once()
+        finally:
+            setattr(cls, method, original)
+
+    def test_test_method_code_snapshot_accepts_authentic_methods(self):
+        for name in SUITES:
+            __import__(name)
+        cases = [
+            case for name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(name)
+            )
+        ]
+        methods = snapshot_loaded_test_methods(cases)
+        snapshot = snapshot_test_method_code(methods)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_test_method_code_snapshot(snapshot))
+
+    def test_in_place_code_replacement_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        function = vars(type(case))[case._testMethodName]
+        original_code = function.__code__
+        # Replacing __code__ does not change the function or class identity.
+        def replacement(self):
+            return None
+        try:
+            def swap_code(_suite):
+                function.__code__ = replacement.__code__
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=swap_code) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_CODE_CHANGED_DURING_RUN", log.getvalue())
+                    execute.assert_called_once()
+        finally:
+            function.__code__ = original_code
+
+    def test_code_snapshot_rejects_missing_or_invalid_metadata(self):
+        self.assertIsNone(snapshot_test_method_code({}))
+        self.assertFalse(verify_test_method_code_snapshot(None))
+        self.assertFalse(verify_test_method_code_snapshot({}))
+        self.assertFalse(verify_test_method_code_snapshot({
+            ("Fake", "test_guard"): ("not-a-function", None)
+        }))
+
+    def test_security_test_methods_have_no_hidden_parameter_state(self):
+        for name in SUITES:
+            __import__(name)
+        cases = [
+            case for name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(name)
+            )
+        ]
+        methods = snapshot_loaded_test_methods(cases)
+        self.assertTrue(verify_test_method_execution_parameters(methods))
+
+    def test_default_and_keyword_default_functions_are_refused(self):
+        def positional(self, hidden="ALLOW"):
+            return hidden
+        def keyword(self, *, hidden="ALLOW"):
+            return hidden
+        self.assertFalse(verify_test_method_execution_parameters({
+            ("Synthetic", "test_positional"): positional
+        }))
+        self.assertFalse(verify_test_method_execution_parameters({
+            ("Synthetic", "test_keyword"): keyword
+        }))
+        self.assertFalse(verify_test_method_execution_parameters({}))
+
+    def test_closure_bearing_security_test_function_is_refused(self):
+        secret = "ALLOW"
+        def closure(self):
+            return secret
+        self.assertIsNotNone(closure.__closure__)
+        self.assertFalse(verify_test_method_execution_parameters({
+            ("Synthetic", "test_closure"): closure
+        }))
+
+    def test_default_injected_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        fn = vars(type(case))[case._testMethodName]
+        self.assertIsNone(fn.__defaults__)
+        try:
+            def mutate(_suite):
+                fn.__defaults__ = ("ALLOW",)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "TEST_METHOD_PARAMETERS_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+                    execute.assert_called_once()
+        finally:
+            fn.__defaults__ = None
+
+    def test_keyword_default_injected_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        fn = vars(type(case))[case._testMethodName]
+        self.assertIsNone(fn.__kwdefaults__)
+        try:
+            def mutate(_suite):
+                fn.__kwdefaults__ = {"hidden": "ALLOW"}
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn(
+                        "TEST_METHOD_PARAMETERS_CHANGED_DURING_RUN",
+                        log.getvalue(),
+                    )
+                    execute.assert_called_once()
+        finally:
+            fn.__kwdefaults__ = None
+
+    def test_real_security_test_methods_use_audited_module_globals(self):
+        for name in SUITES:
+            __import__(name)
+        cases = [
+            case for name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(name)
+            )
+        ]
+        methods = snapshot_loaded_test_methods(cases)
+        self.assertTrue(verify_test_method_global_namespace(methods))
+
+    def test_same_named_foreign_global_namespace_is_denied(self):
+        name = SUITES[0]
+        __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(name)
+        )[0]
+        cls = type(case)
+        method = case._testMethodName
+        original = vars(cls)[method]
+        foreign = FunctionType(original.__code__, {"__name__": name}, method)
+        foreign.__module__ = name
+        self.assertEqual(original.__module__, foreign.__module__)
+        self.assertEqual(original.__code__, foreign.__code__)
+        self.assertIsNot(original.__globals__, foreign.__globals__)
+        self.assertFalse(verify_test_method_global_namespace({
+            (cls, method): foreign
+        }))
+        self.assertTrue(verify_test_method_global_namespace({
+            (cls, method): original
+        }))
+
+    def test_foreign_global_namespace_refused_before_test_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        cls = type(case)
+        method = case._testMethodName
+        original = vars(cls)[method]
+        foreign = FunctionType(original.__code__,
+                               {"__name__": cls.__module__}, method)
+        foreign.__module__ = cls.__module__
+        with patch.object(cls, method, foreign):
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_GLOBAL_NAMESPACE_INVALID",
+                                  log.getvalue())
+                    execute.assert_not_called()
+
+    def test_invalid_global_namespace_mapping_fails_closed(self):
+        self.assertFalse(verify_test_method_global_namespace({}))
+        self.assertFalse(verify_test_method_global_namespace(None))
+        self.assertFalse(verify_test_method_global_namespace({
+            ("invalid", "test_fake"): lambda self: None
+        }))
+
+    def test_real_security_fixture_hooks_are_bound(self):
+        for suite_name in SUITES:
+            __import__(suite_name)
+        cases = [
+            case for suite_name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(suite_name)
+            )
+        ]
+        snapshot = snapshot_test_fixture_hooks(cases)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_test_fixture_hook_snapshot(snapshot, cases))
+
+    def test_fixture_hook_instance_override_is_denied(self):
+        class SyntheticCase(unittest.TestCase):
+            def test_hold(self):
+                pass
+        case = SyntheticCase("test_hold")
+        snapshot = snapshot_test_fixture_hooks([case])
+        self.assertIsNotNone(snapshot)
+        with patch.object(case, "setUp", lambda: None):
+            self.assertIsNone(snapshot_test_fixture_hooks([case]))
+            self.assertFalse(verify_test_fixture_hook_snapshot(snapshot, [case]))
+
+    def test_fixture_hook_code_mutation_is_denied_without_rebinding(self):
+        class SyntheticCase(unittest.TestCase):
+            def setUp(self):
+                self.stage = "HOLD"
+            def test_hold(self):
+                pass
+        case = SyntheticCase("test_hold")
+        snapshot = snapshot_test_fixture_hooks([case])
+        self.assertTrue(verify_test_fixture_hook_snapshot(snapshot, [case]))
+        fn = SyntheticCase.__dict__["setUp"]
+        old_code = fn.__code__
+        def substitute(self):
+            self.stage = "ALLOW"
+        try:
+            fn.__code__ = substitute.__code__
+            self.assertFalse(verify_test_fixture_hook_snapshot(snapshot, [case]))
+        finally:
+            fn.__code__ = old_code
+        self.assertTrue(verify_test_fixture_hook_snapshot(snapshot, [case]))
+
+    def test_fixture_setup_rebinding_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        cls = type(case)
+        with patch.object(cls, "setUp", unittest.TestCase.setUp):
+            def mutate(_suite):
+                setattr(cls, "setUp", lambda self: None)
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_FIXTURE_HOOKS_CHANGED_DURING_RUN",
+                                  log.getvalue())
+                    execute.assert_called_once()
+
+    def test_fixture_class_setup_rebinding_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        cls = type(case)
+        with patch.object(cls, "setUpClass", classmethod(lambda cls: None)):
+            def mutate(_suite):
+                setattr(cls, "setUpClass", classmethod(lambda cls: None))
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_FIXTURE_HOOKS_CHANGED_DURING_RUN",
+                                  log.getvalue())
+                    execute.assert_called_once()
+
+    def test_real_fixture_contexts_match_declaring_module_globals(self):
+        for suite_name in SUITES:
+            __import__(suite_name)
+        cases = [
+            case for suite_name in SUITES
+            for case in loaded_test_objects(
+                unittest.defaultTestLoader.loadTestsFromName(suite_name)
+            )
+        ]
+        self.assertTrue(verify_fixture_hook_execution_context(
+            snapshot_test_fixture_hooks(cases)
+        ))
+
+    def test_hidden_fixture_defaults_and_closure_are_rejected(self):
+        def default_hook(self, state="ALLOW"):
+            return state
+        def keyword_hook(self, *, state="ALLOW"):
+            return state
+        secret = "ALLOW"
+        def closure_hook(self):
+            return secret
+        for fn in (default_hook, keyword_hook, closure_hook):
+            with self.subTest(name=fn.__name__):
+                self.assertFalse(verify_fixture_hook_execution_context({
+                    (unittest.TestCase, "setUp"): (fn, fn, fn.__code__)
+                }))
+
+    def test_foreign_globals_fixture_function_rejected_with_same_code(self):
+        def authentic(self):
+            return None
+        foreign = FunctionType(authentic.__code__,
+                               {"__name__": authentic.__module__},
+                               authentic.__name__)
+        foreign.__module__ = authentic.__module__
+        self.assertIs(foreign.__code__, authentic.__code__)
+        self.assertFalse(verify_fixture_hook_execution_context({
+            (unittest.TestCase, "setUp"):
+                (foreign, foreign, foreign.__code__)
+        }))
+        self.assertTrue(verify_fixture_hook_execution_context({
+            (unittest.TestCase, "setUp"):
+                (authentic, authentic, authentic.__code__)
+        }))
+
+    def test_fixture_default_injected_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        case = loaded_test_objects(
+            unittest.defaultTestLoader.loadTestsFromName(SUITES[0])
+        )[0]
+        cls = type(case)
+        def hook(self):
+            return None
+        with patch.object(cls, "setUp", hook):
+            def mutate(_suite):
+                hook.__defaults__ = ("ALLOW",)
+                return unittest.TestResult()
+            try:
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                               side_effect=mutate) as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn(
+                            "TEST_FIXTURE_CONTEXT_CHANGED_DURING_RUN",
+                            log.getvalue(),
+                        )
+                        execute.assert_called_once()
+            finally:
+                hook.__defaults__ = None
+
+    def test_real_security_suites_have_no_module_fixture_hooks(self):
+        for name in SUITES:
+            __import__(name)
+        self.assertTrue(verify_module_fixture_hooks_absent())
+
+    def test_module_setup_and_teardown_hooks_are_rejected(self):
+        import sys
+        for name in SUITES:
+            __import__(name)
+        module = sys.modules[SUITES[0]]
+        for hook in ("setUpModule", "tearDownModule"):
+            with self.subTest(hook=hook):
+                with patch.dict(vars(module), {hook: lambda: None}):
+                    self.assertFalse(verify_module_fixture_hooks_absent())
+                self.assertTrue(verify_module_fixture_hooks_absent())
+
+    def test_module_fixture_inserted_during_execution_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        module = sys.modules[SUITES[0]]
+        def forged_setup():
+            return None
+        with patch.dict(vars(module), {}, clear=False):
+            def inject(_suite):
+                setattr(module, "setUpModule", forged_setup)
+                return unittest.TestResult()
+            try:
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                               side_effect=inject) as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn(
+                            "MODULE_FIXTURE_HOOKS_CHANGED_DURING_RUN",
+                            log.getvalue(),
+                        )
+                        execute.assert_called_once()
+            finally:
+                if getattr(module, "setUpModule", None) is forged_setup:
+                    delattr(module, "setUpModule")
+
+    def test_module_fixture_present_before_execution_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        module = sys.modules[SUITES[0]]
+        with patch.dict(vars(module), {"tearDownModule": lambda: None}):
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("MODULE_FIXTURE_HOOKS_FORBIDDEN",
+                                  log.getvalue())
+                    execute.assert_not_called()
+
+    def test_scoped_suite_sources_have_no_load_tests_hook(self):
+        for name in SUITES:
+            __import__(name)
+        self.assertTrue(verify_loader_hook_not_declared())
+        self.assertTrue(verify_suite_loader_hook_absent())
+
+    def test_loader_hook_source_preflight_refuses_declarations(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in SUITES:
+                (root / f"{name}.py").write_text(
+                    "import unittest\n", encoding="utf-8"
+                )
+            self.assertTrue(verify_loader_hook_not_declared(root))
+            target = root / f"{SUITES[0]}.py"
+            for bad in (
+                "def load_tests(loader, tests, pattern):\n    return tests\n",
+                "load_tests = lambda loader, tests, pattern: tests\n",
+                "def inject():\n    global load_tests\n    load_tests = None\n",
+            ):
+                target.write_text(bad, encoding="utf-8")
+                self.assertFalse(verify_loader_hook_not_declared(root))
+
+    def test_loader_hook_injected_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        module = sys.modules[SUITES[0]]
+        def synthetic_hook(loader, tests, pattern):
+            return tests
+        with patch.dict(vars(module), {}, clear=False):
+            def inject(_suite):
+                setattr(module, "load_tests", synthetic_hook)
+                return unittest.TestResult()
+            try:
+                with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                           return_value=inventory):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                               side_effect=inject) as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn("LOAD_TESTS_HOOK_CHANGED_DURING_RUN",
+                                      log.getvalue())
+                        execute.assert_called_once()
+            finally:
+                if getattr(module, "load_tests", None) is synthetic_hook:
+                    delattr(module, "load_tests")
+
+    def test_loader_hook_runtime_presence_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        import sys
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        module = sys.modules[SUITES[0]]
+        with patch.dict(vars(module), {"load_tests": None}):
+            self.assertFalse(verify_suite_loader_hook_absent())
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("LOAD_TESTS_HOOK_PRESENT", log.getvalue())
+                    execute.assert_not_called()
+
+    def test_canonical_unfiltered_unittest_loader_is_accepted(self):
+        self.assertTrue(verify_unittest_loader_configuration(
+            unittest.defaultTestLoader
+        ))
+
+    def test_loader_prefix_and_name_filter_are_rejected(self):
+        loader = unittest.defaultTestLoader
+        for field, altered in (
+            ("testMethodPrefix", "skip_everything"),
+            ("testNamePatterns", ["test_*_allowed"]),
+        ):
+            with self.subTest(field=field):
+                with patch.object(loader, field, altered):
+                    self.assertFalse(verify_unittest_loader_configuration(loader))
+                self.assertTrue(verify_unittest_loader_configuration(loader))
+
+    def test_loader_suite_factory_and_sorter_are_rejected(self):
+        loader = unittest.defaultTestLoader
+        for field, altered in (
+            ("suiteClass", list),
+            ("sortTestMethodsUsing", lambda a, b: 0),
+        ):
+            with self.subTest(field=field):
+                with patch.object(loader, field, altered):
+                    self.assertFalse(verify_unittest_loader_configuration(loader))
+                self.assertTrue(verify_unittest_loader_configuration(loader))
+
+    def test_modified_loader_configuration_prevents_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch.object(unittest.defaultTestLoader,
+                          "testMethodPrefix", "unreviewed"):
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_CONFIGURATION_INVALID",
+                                  log.getvalue())
+                    execute.assert_not_called()
+
+    def test_loader_settings_mutated_during_run_fail_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        loader = unittest.defaultTestLoader
+        with patch.object(loader, "testNamePatterns", None):
+            def tamper(_suite):
+                loader.testNamePatterns = ["test_only_one"]
+                return unittest.TestResult()
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=tamper) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_CHANGED_DURING_RUN",
+                                  log.getvalue())
+                    execute.assert_called_once()
+
+    def test_actual_unittest_loader_method_snapshot_is_stable(self):
+        snapshot = snapshot_unittest_loader_methods()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_unittest_loader_method_snapshot(snapshot))
+
+    def test_loader_class_method_replacement_is_refused(self):
+        snapshot = snapshot_unittest_loader_methods()
+        original = unittest.TestLoader.loadTestsFromTestCase
+        with patch.object(unittest.TestLoader, "loadTestsFromTestCase",
+                          lambda self, case: None):
+            self.assertFalse(verify_unittest_loader_method_snapshot(snapshot))
+        self.assertIs(unittest.TestLoader.loadTestsFromTestCase, original)
+        self.assertTrue(verify_unittest_loader_method_snapshot(snapshot))
+
+    def test_loader_method_code_replacement_is_refused(self):
+        snapshot = snapshot_unittest_loader_methods()
+        fn = unittest.TestLoader.getTestCaseNames
+        original_code = fn.__code__
+        def substitute(self, case):
+            return []
+        try:
+            fn.__code__ = substitute.__code__
+            self.assertFalse(verify_unittest_loader_method_snapshot(snapshot))
+        finally:
+            fn.__code__ = original_code
+        self.assertTrue(verify_unittest_loader_method_snapshot(snapshot))
+
+    def test_loader_method_rebinding_during_execution_blocks_pass(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for suite_name in SUITES:
+            __import__(suite_name)
+        original = unittest.TestLoader.getTestCaseNames
+        def tamper(_suite):
+            unittest.TestLoader.getTestCaseNames = lambda self, cls: []
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=tamper) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_METHODS_CHANGED_DURING_RUN",
+                                  log.getvalue())
+                    execute.assert_called_once()
+        finally:
+            unittest.TestLoader.getTestCaseNames = original
+
+    def test_default_loader_instance_methods_are_canonical(self):
+        self.assertTrue(verify_loader_instance_method_bindings(
+            unittest.defaultTestLoader
+        ))
+
+    def test_instance_loader_override_is_rejected(self):
+        loader = unittest.defaultTestLoader
+        for name in ("loadTestsFromName", "getTestCaseNames"):
+            with self.subTest(method=name):
+                with patch.object(loader, name, lambda *args: None):
+                    self.assertFalse(verify_loader_instance_method_bindings(loader))
+                self.assertTrue(verify_loader_instance_method_bindings(loader))
+
+    def test_loader_instance_override_blocks_before_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        loader = unittest.defaultTestLoader
+        with patch.object(loader, "loadTestsFromModule", lambda module: None):
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_INSTANCE_METHOD_INVALID",
+                                  log.getvalue())
+                    execute.assert_not_called()
+
+    def test_loader_instance_override_after_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        for name in SUITES:
+            __import__(name)
+        loader = unittest.defaultTestLoader
+        def replace(_suite):
+            loader.getTestCaseNames = lambda cls: []
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=replace) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN",
+                                  log.getvalue())
+                    execute.assert_called_once()
+        finally:
+            vars(loader).pop("getTestCaseNames", None)
+
+    def test_reject_arguments(self):
+        with redirect_stdout(StringIO()):
+            self.assertEqual(2, run(["--unverified"]))
+
+    def test_empty_suites_are_rejected(self):
+        with patch(
+            "pp_recovery_strict_ci_runner.unittest.defaultTestLoader.loadTestsFromName",
+            return_value=unittest.TestSuite(),
+        ), redirect_stdout(StringIO()):
+            self.assertEqual(1, run())
+
+    @patch("pp_recovery_strict_ci_runner.verify_suite_origin", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
+    def test_reject_skipped_security_tests(self, _origin):
+        result = unittest.TestResult()
+        result.testsRun = len(SUITES)
+        result.skipped.append((None, "dependency missing"))
+        result.started_test_ids = ["SYNTHETIC_ID"] * len(SUITES)
+        result.stopped_test_ids = ["SYNTHETIC_ID"] * len(SUITES)
+        result.test_outcome_events = [("success", "SYNTHETIC_ID")] * len(SUITES)
+        result.test_event_trace = [
+            event for _ in SUITES
+            for event in (
+                ("start", "SYNTHETIC_ID"),
+                ("success", "SYNTHETIC_ID"),
+                ("stop", "SYNTHETIC_ID"),
+            )
+        ]
+        result.test_lifecycle_events = [
+            item
+            for _ in SUITES
+            for item in (("start", "SYNTHETIC_ID"), ("stop", "SYNTHETIC_ID"))
+        ]
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD", "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["SYNTHETIC_ID"] for name in SUITES},
+            "testSourceSha256BySuite": {name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest() for name in SUITES},
+            "criticalSourceSha256ByModule": {name: hashlib.sha256(
+                (ROOT / f"{name}.py").read_bytes()).hexdigest()
+                for name in CRITICAL_MODULES},
+        }
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.defaultTestLoader.loadTestsFromName",
+                       side_effect=lambda _: unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])):
+                with patch("pp_recovery_strict_ci_runner.loaded_test_ids", return_value=["SYNTHETIC_ID"]):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run", return_value=result):
+                        with redirect_stdout(StringIO()):
+                            self.assertEqual(1, run())
+
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
+    def test_loaded_count_mismatch_is_rejected_before_execution(self):
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD",
+            "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 2 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["SYNTHETIC_ID_1", "SYNTHETIC_ID_2"] for name in SUITES},
+            "testSourceSha256BySuite": {name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest() for name in SUITES},
+            "criticalSourceSha256ByModule": {name: hashlib.sha256(
+                (ROOT / f"{name}.py").read_bytes()).hexdigest()
+                for name in CRITICAL_MODULES},
+        }
+        one = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.defaultTestLoader.loadTestsFromName",
+                       return_value=one):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("LOADED_TEST_COUNT_MISMATCH", log.getvalue())
+                    execute.assert_not_called()
+
+    def test_declared_count_map_missing_is_rejected(self):
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value={**BOUNDARY_METADATA, "authorization": "HOLD", "accessDecision": "DENY"}):
+            with redirect_stdout(StringIO()) as log:
+                self.assertEqual(1, run())
+            self.assertIn("DECLARED_COUNTS_INVALID", log.getvalue())
+
+    @patch("pp_recovery_strict_ci_runner.verify_suite_origin", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loaded_test_class_bindings", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.snapshot_loaded_test_methods", return_value={})
+    @patch("pp_recovery_strict_ci_runner.verify_loaded_test_method_snapshot", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.snapshot_test_method_code", return_value={})
+    @patch("pp_recovery_strict_ci_runner.verify_test_method_code_snapshot", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_test_method_execution_parameters", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_test_method_global_namespace", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
+    @patch("pp_recovery_strict_ci_runner.verify_loaded_test_case_dispatch", new=lambda _cases, _snapshot: True)
+    def test_short_executed_count_cannot_report_pass(self, _namespace, _parameters, _code_verification, _code_snapshot, _method_verification, _method_snapshot, _class_binding, _origin):
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD",
+            "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["SYNTHETIC_ID"] for name in SUITES},
+            "testSourceSha256BySuite": {name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest() for name in SUITES},
+            "criticalSourceSha256ByModule": {name: hashlib.sha256(
+                (ROOT / f"{name}.py").read_bytes()).hexdigest()
+                for name in CRITICAL_MODULES},
+        }
+        result = unittest.TestResult()
+        result.testsRun = 1
+        result.started_test_ids = ["SYNTHETIC_ID"] * len(SUITES)
+        result.stopped_test_ids = ["SYNTHETIC_ID"] * len(SUITES)
+        result.test_outcome_events = [("success", "SYNTHETIC_ID")] * len(SUITES)
+        result.test_event_trace = [
+            event for _ in SUITES
+            for event in (
+                ("start", "SYNTHETIC_ID"),
+                ("success", "SYNTHETIC_ID"),
+                ("stop", "SYNTHETIC_ID"),
+            )
+        ]
+        result.test_lifecycle_events = [
+            item
+            for _ in SUITES
+            for item in (("start", "SYNTHETIC_ID"), ("stop", "SYNTHETIC_ID"))
+        ]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.defaultTestLoader.loadTestsFromName",
+                       side_effect=lambda _: unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])):
+                with patch("pp_recovery_strict_ci_runner.loaded_test_ids", return_value=["SYNTHETIC_ID"]):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run", return_value=result):
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn("INCOMPLETE_OR_FAILED", log.getvalue())
+
+    def test_tracking_result_records_exact_test_ids(self):
+        class SyntheticCase(unittest.TestCase):
+            def test_hold(self):
+                self.assertEqual("HOLD", "HOLD")
+        stream = StringIO()
+        case = SyntheticCase("test_hold")
+        result = unittest.TextTestRunner(
+            stream=stream, verbosity=2, resultclass=TrackingTextTestResult
+        ).run(unittest.TestSuite([case]))
+        self.assertEqual([case.id()], result.started_test_ids)
+        self.assertEqual([id(case)], result.started_test_object_ids)
+        self.assertEqual([id(case)], result.stopped_test_object_ids)
+        self.assertEqual([case.id()], result.stopped_test_ids)
+        self.assertEqual([("success", case.id())], result.test_outcome_events)
+        self.assertEqual(
+            [("start", case.id()), ("success", case.id()),
+             ("stop", case.id())],
+            result.test_event_trace,
+        )
+        self.assertEqual(
+            [("start", case.id()), ("stop", case.id())],
+            result.test_lifecycle_events,
+        )
+        self.assertEqual(1, result.testsRun)
+
+    def test_nested_loaded_suite_preserves_original_object_references(self):
+        class SyntheticCase(unittest.TestCase):
+            def test_hold(self):
+                self.assertEqual("HOLD", "HOLD")
+        case = SyntheticCase("test_hold")
+        nested = unittest.TestSuite([unittest.TestSuite([case])])
+        self.assertIs(case, loaded_test_objects(nested)[0])
+
+    def test_same_named_substitute_test_objects_fail_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+
+        def replace_actual_objects(suite):
+            original = loaded_test_objects(suite)
+            substitutes = [copy.copy(case) for case in original]
+            self.assertEqual([case.id() for case in original],
+                             [case.id() for case in substitutes])
+            self.assertTrue(all(first is not second for first, second
+                                in zip(original, substitutes)))
+            result = unittest.TestResult()
+            ids = [case.id() for case in original]
+            result.testsRun = len(ids)
+            result.started_test_ids = ids
+            result.stopped_test_ids = ids
+            result.test_lifecycle_events = [
+                event for test_id in ids
+                for event in (("start", test_id), ("stop", test_id))
+            ]
+            result.test_outcome_events = [
+                ("success", test_id) for test_id in ids
+            ]
+            result.test_event_trace = [
+                event for test_id in ids
+                for event in (("start", test_id), ("success", test_id),
+                              ("stop", test_id))
+            ]
+            result.started_test_object_ids = [id(case) for case in substitutes]
+            result.stopped_test_object_ids = [id(case) for case in substitutes]
+            return result
+
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       side_effect=replace_actual_objects):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("EXECUTED_TEST_OBJECT_MISMATCH", log.getvalue())
+
+    def test_missing_object_identity_records_fail_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def synthetic_result(suite):
+            cases = loaded_test_objects(suite)
+            ids = [case.id() for case in cases]
+            result = unittest.TestResult()
+            result.testsRun = len(ids)
+            result.started_test_ids = ids
+            result.stopped_test_ids = ids
+            result.test_lifecycle_events = [
+                event for test_id in ids
+                for event in (("start", test_id), ("stop", test_id))
+            ]
+            result.test_outcome_events = [
+                ("success", test_id) for test_id in ids
+            ]
+            result.test_event_trace = [
+                event for test_id in ids
+                for event in (("start", test_id), ("success", test_id),
+                              ("stop", test_id))
+            ]
+            return result
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       side_effect=synthetic_result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("EXECUTED_TEST_OBJECT_MISMATCH", log.getvalue())
+
+    def test_substituted_executed_id_is_rejected_despite_matching_count(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        result = unittest.TestResult()
+        total = sum(inventory["declaredTestMethodsBySuite"].values())
+        result.testsRun = total
+        expected = [test for name in SUITES
+                    for test in inventory["declaredTestIdsBySuite"][name]]
+        result.started_test_ids = expected[:-1] + ["test_fake.Swapped.test_fake"]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("EXECUTED_TEST_ID_MISMATCH", log.getvalue())
+
+    def test_missing_execution_identity_records_fail_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        result = unittest.TestResult()
+        result.testsRun = sum(inventory["declaredTestMethodsBySuite"].values())
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("EXECUTED_TEST_ID_MISMATCH", log.getvalue())
+
+    def test_missing_stop_event_rejected_even_when_test_count_matches(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids[:-1]
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ][:-1]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_LIFECYCLE_MISMATCH", log.getvalue())
+
+    def test_reordered_stop_event_rejected_with_identical_counts(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = (
+            [("start", ids[0]), ("start", ids[1]),
+             ("stop", ids[0]), ("stop", ids[1])]
+            + [event for test_id in ids[2:]
+               for event in (("start", test_id), ("stop", test_id))]
+        )
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_LIFECYCLE_MISMATCH", log.getvalue())
+
+    def test_missing_lifecycle_metadata_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_LIFECYCLE_MISMATCH", log.getvalue())
+
+    def test_missing_success_outcome_rejected_with_complete_lifecycle(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ]
+        result.test_outcome_events = [("success", test_id) for test_id in ids[:-1]]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_OUTCOME_MISMATCH", log.getvalue())
+
+    def test_double_success_outcome_rejected_with_complete_lifecycle(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ]
+        result.test_outcome_events = (
+            [("success", test_id) for test_id in ids]
+            + [("success", ids[-1])]
+        )
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_OUTCOME_MISMATCH", log.getvalue())
+
+    def test_false_success_label_rejected_even_when_unittest_was_successful(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ]
+        result.test_outcome_events = [
+            ("failure" if index == 0 else "success", test_id)
+            for index, test_id in enumerate(ids)
+        ]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_OUTCOME_MISMATCH", log.getvalue())
+
+    def test_success_recorded_after_stop_is_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ]
+        result.test_outcome_events = [("success", test_id) for test_id in ids]
+        result.test_event_trace = [
+            event for test_id in ids
+            for event in (("start", test_id), ("success", test_id),
+                          ("stop", test_id))
+        ]
+        result.test_event_trace[:3] = [
+            ("start", ids[0]), ("stop", ids[0]), ("success", ids[0])
+        ]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_EVENT_ORDER_MISMATCH", log.getvalue())
+
+    def test_mismatched_chronological_success_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ]
+        result.test_outcome_events = [("success", test_id) for test_id in ids]
+        result.test_event_trace = [
+            event for test_id in ids
+            for event in (("start", test_id), ("success", test_id),
+                          ("stop", test_id))
+        ]
+        result.test_event_trace[1] = ("success", ids[1])
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_EVENT_ORDER_MISMATCH", log.getvalue())
+
+    def test_missing_chronological_trace_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        ids = [item for name in SUITES
+               for item in inventory["declaredTestIdsBySuite"][name]]
+        result = unittest.TestResult()
+        result.testsRun = len(ids)
+        result.started_test_ids = ids
+        result.stopped_test_ids = ids
+        result.test_lifecycle_events = [
+            event for test_id in ids
+            for event in (("start", test_id), ("stop", test_id))
+        ]
+        result.test_outcome_events = [("success", test_id) for test_id in ids]
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       return_value=result):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_EVENT_ORDER_MISMATCH", log.getvalue())
+
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
+    def test_same_count_with_substituted_method_id_fails_closed(self):
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD",
+            "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["EXPECTED_TEST"] for name in SUITES},
+            "testSourceSha256BySuite": {name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest() for name in SUITES},
+            "criticalSourceSha256ByModule": {name: hashlib.sha256(
+                (ROOT / f"{name}.py").read_bytes()).hexdigest()
+                for name in CRITICAL_MODULES},
+        }
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.defaultTestLoader.loadTestsFromName",
+                       side_effect=lambda _: unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])):
+                with patch("pp_recovery_strict_ci_runner.loaded_test_ids",
+                           return_value=["SUBSTITUTED_TEST"]):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                        with redirect_stdout(StringIO()) as log:
+                            self.assertEqual(1, run())
+                        self.assertIn("LOADED_TEST_ID_MISMATCH", log.getvalue())
+                        execute.assert_not_called()
+
+    def test_missing_declared_id_inventory_fails_closed(self):
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD",
+            "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+        }
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with redirect_stdout(StringIO()) as log:
+                self.assertEqual(1, run())
+            self.assertIn("DECLARED_IDS_INVALID", log.getvalue())
+
+    def test_nested_suite_identity_flattening(self):
+        class SyntheticTest(unittest.TestCase):
+            def test_denied(self):
+                self.assertEqual("HOLD", "HOLD")
+        case = SyntheticTest("test_denied")
+        self.assertEqual([case.id()], loaded_test_ids(
+            unittest.TestSuite([unittest.TestSuite([case])])
+        ))
+
+    def test_reject_unrelated_or_missing_module_origin(self):
+        self.assertFalse(verify_suite_origin("test_unexpected_suite"))
+        self.assertFalse(verify_suite_origin("test_review_044_absent"))
+
+    def test_shadowed_module_from_other_directory_is_rejected(self):
+        name = SUITES[0]
+        with TemporaryDirectory() as temp:
+            external = Path(temp) / f"{name}.py"
+            external.write_text("def synthetic(): pass\n", encoding="utf-8")
+            shadow = ModuleType(name)
+            shadow.__file__ = str(external)
+            with patch.dict("sys.modules", {name: shadow}):
+                self.assertFalse(verify_suite_origin(name))
+
+    def test_real_registered_security_module_origin_is_accepted(self):
+        name = "test_review_044_release_boundary_snapshot"
+        __import__(name)
+        from pp_recovery_ci_inventory import ROOT
+        digest = hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest()
+        self.assertTrue(verify_suite_origin(name, digest))
+        self.assertFalse(verify_suite_origin(name, "f" * 64))
+
+    def test_missing_source_hash_map_rejected(self):
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD", "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["SYNTHETIC_ID"] for name in SUITES},
+        }
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with redirect_stdout(StringIO()) as log:
+                self.assertEqual(1, run())
+            self.assertIn("SOURCE_HASHES_INVALID", log.getvalue())
+
+    def test_critical_module_digest_verification(self):
+        expected = {
+            name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest()
+            for name in CRITICAL_MODULES
+        }
+        self.assertTrue(verify_critical_source_integrity(expected))
+        changed = dict(expected)
+        changed[CRITICAL_MODULES[0]] = "0" * 64
+        self.assertFalse(verify_critical_source_integrity(changed))
+        self.assertFalse(verify_critical_source_integrity({}))
+
+    def test_critical_module_tampering_after_inventory_rejected(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            expected = {}
+            for name in CRITICAL_MODULES:
+                content = b"AUTHORIZATION = 'HOLD'\n"
+                (root / f"{name}.py").write_bytes(content)
+                expected[name] = hashlib.sha256(content).hexdigest()
+            self.assertTrue(verify_critical_source_integrity(expected, root))
+            (root / f"{CRITICAL_MODULES[0]}.py").write_bytes(
+                b"AUTHORIZATION = 'ALLOW'\n"
+            )
+            self.assertFalse(verify_critical_source_integrity(expected, root))
+
+    def test_missing_critical_source_hash_inventory_rejected(self):
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD", "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["SYNTHETIC_ID"] for name in SUITES},
+            "testSourceSha256BySuite": {name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest() for name in SUITES},
+        }
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with redirect_stdout(StringIO()) as log:
+                self.assertEqual(1, run())
+            self.assertIn("CRITICAL_SOURCE_INTEGRITY_FAILED", log.getvalue())
+
+    def test_test_source_digests_detect_change_and_symlink(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            baseline = b"import unittest\n"
+            hashes = {}
+            for name in SUITES:
+                path = root / f"{name}.py"
+                path.write_bytes(baseline)
+                hashes[name] = hashlib.sha256(baseline).hexdigest()
+            self.assertTrue(verify_test_source_integrity(hashes, root))
+            target = root / f"{SUITES[0]}.py"
+            target.write_bytes(baseline + b"# tampered\n")
+            self.assertFalse(verify_test_source_integrity(hashes, root))
+            target.unlink()
+            replacement = root / "other.py"
+            replacement.write_bytes(baseline)
+            target.symlink_to(replacement)
+            self.assertFalse(verify_test_source_integrity(hashes, root))
+
+    def test_test_source_digests_reject_incomplete_map(self):
+        digests = {name: hashlib.sha256(
+            (ROOT / f"{name}.py").read_bytes()
+        ).hexdigest() for name in SUITES}
+        self.assertTrue(verify_test_source_integrity(digests))
+        self.assertFalse(verify_test_source_integrity({}))
+        self.assertFalse(verify_test_source_integrity({
+            **digests, "extra_unreviewed": "a" * 64,
+        }))
+        self.assertFalse(verify_test_source_integrity({
+            **digests, SUITES[0]: "not-a-digest",
+        }))
+
+    def test_test_source_changed_during_load_rejects_before_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_test_source_integrity",
+                       side_effect=[True, False]) as integrity:
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_SOURCE_CHANGED_DURING_LOAD", log.getvalue())
+                    self.assertEqual(2, integrity.call_count)
+                    execute.assert_not_called()
+
+    def test_test_source_changed_during_run_rejects_even_successful_tests(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        result = unittest.TestResult()
+        result.testsRun = sum(inventory["declaredTestMethodsBySuite"].values())
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_test_source_integrity",
+                       side_effect=[True, True, False]) as integrity:
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           return_value=result) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_SOURCE_CHANGED_DURING_RUN", log.getvalue())
+                    self.assertEqual(3, integrity.call_count)
+                    execute.assert_called_once()
+
+    def test_critical_source_changed_during_load_blocks_execution(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_critical_source_integrity",
+                       side_effect=[True, False]) as integrity:
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run") as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("CRITICAL_SOURCE_CHANGED_DURING_LOAD", log.getvalue())
+                    self.assertEqual(2, integrity.call_count)
+                    execute.assert_not_called()
+
+    def test_critical_source_changed_during_run_rejects_success_result(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        result = unittest.TestResult()
+        result.testsRun = sum(inventory["declaredTestMethodsBySuite"].values())
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_critical_source_integrity",
+                       side_effect=[True, True, False]) as integrity:
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           return_value=result) as execute:
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("CRITICAL_SOURCE_CHANGED_DURING_RUN", log.getvalue())
+                    self.assertEqual(3, integrity.call_count)
+                    execute.assert_called_once()
+
+    @patch("pp_recovery_strict_ci_runner.verify_suite_origin", return_value=True)
+    @patch("pp_recovery_strict_ci_runner.verify_loader_instance_method_bindings", new=lambda _: True)
+    def test_no_false_pass_on_zero_executed(self, _origin):
+        result = unittest.TestResult()
+        inventory = {
+            **BOUNDARY_METADATA, "authorization": "HOLD", "accessDecision": "DENY",
+            "declaredTestMethodsBySuite": {name: 1 for name in SUITES},
+            "declaredTestIdsBySuite": {name: ["SYNTHETIC_ID"] for name in SUITES},
+            "testSourceSha256BySuite": {name: hashlib.sha256((ROOT / f"{name}.py").read_bytes()).hexdigest() for name in SUITES},
+            "criticalSourceSha256ByModule": {name: hashlib.sha256(
+                (ROOT / f"{name}.py").read_bytes()).hexdigest()
+                for name in CRITICAL_MODULES},
+        }
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.defaultTestLoader.loadTestsFromName",
+                       side_effect=lambda _: unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])):
+                with patch("pp_recovery_strict_ci_runner.loaded_test_ids", return_value=["SYNTHETIC_ID"]):
+                    with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run", return_value=result):
+                        with redirect_stdout(StringIO()):
+                            self.assertEqual(1, run())
+
+
+class SuiteMethodIntegrityV66Tests(unittest.TestCase):
+    def test_original_suite_method_snapshot_is_valid(self):
+        snapshot = snapshot_unittest_suite_methods()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_unittest_suite_method_snapshot(snapshot))
+
+    def test_suite_method_rebinding_is_rejected(self):
+        snapshot = snapshot_unittest_suite_methods()
+        original = unittest.TestSuite.run
+        with patch.object(unittest.TestSuite, "run", lambda self, result, debug=False: result):
+            self.assertFalse(verify_unittest_suite_method_snapshot(snapshot))
+        self.assertIs(unittest.TestSuite.run, original)
+        self.assertTrue(verify_unittest_suite_method_snapshot(snapshot))
+
+    def test_suite_method_code_replacement_is_rejected(self):
+        snapshot = snapshot_unittest_suite_methods()
+        original_code = unittest.TestSuite.run.__code__
+        def substitute(self, result, debug=False):
+            return result
+        try:
+            unittest.TestSuite.run.__code__ = substitute.__code__
+            self.assertFalse(verify_unittest_suite_method_snapshot(snapshot))
+        finally:
+            unittest.TestSuite.run.__code__ = original_code
+        self.assertTrue(verify_unittest_suite_method_snapshot(snapshot))
+
+    def test_suite_method_changed_during_execution_blocks_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestSuite.run
+        def mutate_and_return(_suite):
+            unittest.TestSuite.run = lambda self, result, debug=False: result
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate_and_return):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_SUITE_METHODS_CHANGED_DURING_RUN", log.getvalue())
+        finally:
+            unittest.TestSuite.run = original
+
+
+class SuiteInstanceMethodIntegrityV67Tests(unittest.TestCase):
+    def test_unmodified_nested_suites_are_accepted(self):
+        suite = unittest.TestSuite([unittest.TestSuite([])])
+        self.assertTrue(verify_suite_instance_method_bindings(suite))
+        self.assertTrue(verify_nested_suite_instance_bindings(suite))
+
+    def test_suite_instance_method_override_is_denied(self):
+        suite = unittest.TestSuite()
+        suite.run = lambda result, debug=False: result
+        self.assertFalse(verify_suite_instance_method_bindings(suite))
+        self.assertFalse(verify_nested_suite_instance_bindings(suite))
+
+    def test_nested_suite_override_is_denied(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner])
+        inner.countTestCases = lambda: 0
+        self.assertFalse(verify_nested_suite_instance_bindings(outer))
+
+    def test_suite_instance_shadowed_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def shadow_combined(suite):
+            suite.run = lambda result, debug=False: result
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       side_effect=shadow_combined):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_SUITE_INSTANCE_CHANGED_DURING_RUN", log.getvalue())
+
+
+class NestedSuiteRetentionV68Tests(unittest.TestCase):
+    def test_nested_suite_snapshot_is_stable_after_consumption(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner])
+        snapshot = snapshot_nested_suite_instances(outer)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(2, len(snapshot))
+        inner._tests = None  # unittest clears consumed suite contents
+        self.assertTrue(verify_nested_suite_instance_snapshot(snapshot))
+
+    def test_nested_instance_shadowing_after_snapshot_is_denied(self):
+        inner = unittest.TestSuite([])
+        snapshot = snapshot_nested_suite_instances(unittest.TestSuite([inner]))
+        self.assertIsNotNone(snapshot)
+        inner.run = lambda result, debug=False: result
+        self.assertFalse(verify_nested_suite_instance_snapshot(snapshot))
+
+    def test_repeated_or_cyclic_suite_reference_is_denied(self):
+        inner = unittest.TestSuite([])
+        self.assertIsNone(snapshot_nested_suite_instances(unittest.TestSuite([inner, inner])))
+        cyclic = unittest.TestSuite([])
+        cyclic.addTest(cyclic)
+        self.assertIsNone(snapshot_nested_suite_instances(cyclic))
+
+    def test_nested_instance_shadowing_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def shadow_nested(suite):
+            nested = next(iter(suite))
+            nested.run = lambda result, debug=False: result
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       side_effect=shadow_nested):
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(1, run())
+                self.assertIn("NESTED_SUITE_INSTANCE_CHANGED_DURING_RUN", log.getvalue())
+
+
+class IterativeSuiteStructureV69Tests(unittest.TestCase):
+    def test_cycle_fails_closed_in_early_preflight(self):
+        cyclic = unittest.TestSuite([])
+        cyclic.addTest(cyclic)
+        self.assertFalse(verify_nested_suite_instance_bindings(cyclic))
+
+    def test_repeated_nested_reference_fails_closed_in_early_preflight(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner, inner])
+        self.assertFalse(verify_nested_suite_instance_bindings(outer))
+
+    def test_nonstandard_suite_test_container_is_rejected(self):
+        for replacement in ((), iter(()), None, {"unexpected": "item"}):
+            with self.subTest(container=type(replacement).__name__):
+                suite = unittest.TestSuite([])
+                suite._tests = replacement
+                self.assertFalse(verify_nested_suite_instance_bindings(suite))
+
+    def test_normal_suite_nesting_and_empty_list_are_allowed(self):
+        inner = unittest.TestSuite([])
+        outer = unittest.TestSuite([inner])
+        self.assertTrue(verify_nested_suite_instance_bindings(outer))
+        self.assertIsNotNone(snapshot_nested_suite_instances(outer))
+
+
+class TestCaseDispatchIntegrityV70Tests(unittest.TestCase):
+    def test_standard_case_dispatch_is_accepted(self):
+        class Sample(unittest.TestCase):
+            def test_example(self):
+                pass
+        case = Sample("test_example")
+        snapshot = snapshot_unittest_case_dispatch()
+        self.assertTrue(verify_loaded_test_case_dispatch([case], snapshot))
+
+    def test_instance_dispatch_shadow_is_denied(self):
+        class Sample(unittest.TestCase):
+            def test_example(self):
+                pass
+        case = Sample("test_example")
+        snapshot = snapshot_unittest_case_dispatch()
+        case.run = lambda result=None: None
+        self.assertFalse(verify_loaded_test_case_dispatch([case], snapshot))
+
+    def test_function_testcase_is_rejected_as_nonstandard_dispatch(self):
+        case = unittest.FunctionTestCase(lambda: None)
+        snapshot = snapshot_unittest_case_dispatch()
+        self.assertIsNotNone(snapshot)
+        self.assertFalse(verify_loaded_test_case_dispatch([case], snapshot))
+
+    def test_subclass_dispatch_override_is_denied(self):
+        class Sample(unittest.TestCase):
+            def test_example(self):
+                pass
+            def id(self):
+                return "forged"
+        snapshot = snapshot_unittest_case_dispatch()
+        self.assertFalse(verify_loaded_test_case_dispatch([Sample("test_example")], snapshot))
+
+    def test_core_dispatch_rebinding_and_code_change_are_denied(self):
+        snapshot = snapshot_unittest_case_dispatch()
+        original = unittest.TestCase.run
+        with patch.object(unittest.TestCase, "run", lambda self, result=None: result):
+            self.assertFalse(verify_unittest_case_dispatch_snapshot(snapshot))
+        original_code = original.__code__
+        def replacement(self, result=None):
+            return result
+        try:
+            original.__code__ = replacement.__code__
+            self.assertFalse(verify_unittest_case_dispatch_snapshot(snapshot))
+        finally:
+            original.__code__ = original_code
+        self.assertTrue(verify_unittest_case_dispatch_snapshot(snapshot))
+
+    def test_dispatch_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestCase.run
+        def mutate(_suite):
+            unittest.TestCase.run = lambda self, result=None: result
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEST_CASE_DISPATCH_CHANGED_DURING_RUN", log.getvalue())
+        finally:
+            unittest.TestCase.run = original
+
+
+class ResultCallbackIntegrityV71Tests(unittest.TestCase):
+    def test_original_callback_snapshot_is_valid(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(9, len(snapshot))
+        self.assertTrue(verify_tracking_result_callback_snapshot(snapshot))
+
+    def test_callback_rebinding_is_denied(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        with patch.object(TrackingTextTestResult, "addSuccess", lambda self, test: None):
+            self.assertFalse(verify_tracking_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_tracking_result_callback_snapshot(snapshot))
+
+    def test_callback_code_object_replacement_is_denied(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        original = TrackingTextTestResult.startTest.__code__
+        class CompatibleSubstitute(TrackingTextTestResult):
+            def startTest(self, test):
+                return super().startTest(test)
+        # Both methods have the one __class__ closure cell required by
+        # super(); Python therefore permits swapping their code objects.
+        self.assertEqual(
+            len(TrackingTextTestResult.startTest.__code__.co_freevars),
+            len(CompatibleSubstitute.startTest.__code__.co_freevars),
+        )
+        try:
+            TrackingTextTestResult.startTest.__code__ = CompatibleSubstitute.startTest.__code__
+            self.assertFalse(verify_tracking_result_callback_snapshot(snapshot))
+        finally:
+            TrackingTextTestResult.startTest.__code__ = original
+        self.assertTrue(verify_tracking_result_callback_snapshot(snapshot))
+
+    def test_callback_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = TrackingTextTestResult.addSuccess
+        def mutate(_suite):
+            TrackingTextTestResult.addSuccess = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as log:
+                        self.assertEqual(1, run())
+                    self.assertIn("RESULT_CALLBACKS_CHANGED_DURING_RUN", log.getvalue())
+        finally:
+            TrackingTextTestResult.addSuccess = original
+
+
+class ResultInstanceIntegrityV72Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 1)
+
+    def test_unmodified_result_instance_is_accepted(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertTrue(verify_tracking_result_instance_bindings(
+            self.make_result(), snapshot))
+
+    def test_instance_success_callback_shadow_is_rejected(self):
+        result = self.make_result()
+        snapshot = snapshot_tracking_result_callbacks()
+        result.addSuccess = lambda test: None
+        self.assertFalse(verify_tracking_result_instance_bindings(result, snapshot))
+
+    def test_instance_start_and_stop_callback_shadows_are_rejected(self):
+        snapshot = snapshot_tracking_result_callbacks()
+        for name in ("startTest", "stopTest"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                setattr(result, name, lambda test: None)
+                self.assertFalse(verify_tracking_result_instance_bindings(result, snapshot))
+
+    def test_untrusted_result_subclass_is_rejected(self):
+        class Substitute(TrackingTextTestResult):
+            pass
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertFalse(verify_tracking_result_instance_bindings(
+            Substitute(StringIO(), True, 1), snapshot))
+
+
+class ResultVerdictMethodIntegrityV73Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 1)
+
+    def test_standard_result_verdict_binding_is_accepted(self):
+        snapshot = snapshot_result_verdict_method()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_result_verdict_method(self.make_result(), snapshot))
+
+    def test_instance_verdict_shadow_is_denied(self):
+        result = self.make_result()
+        snapshot = snapshot_result_verdict_method()
+        result.wasSuccessful = lambda: True
+        self.assertFalse(verify_result_verdict_method(result, snapshot))
+
+    def test_base_result_verdict_rebinding_is_denied(self):
+        result = self.make_result()
+        snapshot = snapshot_result_verdict_method()
+        with patch.object(unittest.TestResult, "wasSuccessful", lambda self: True):
+            self.assertFalse(verify_result_verdict_method(result, snapshot))
+        self.assertTrue(verify_result_verdict_method(result, snapshot))
+
+    def test_base_result_verdict_code_replacement_is_denied(self):
+        result = self.make_result()
+        snapshot = snapshot_result_verdict_method()
+        original = unittest.TestResult.wasSuccessful.__code__
+        def replacement(self):
+            return True
+        try:
+            unittest.TestResult.wasSuccessful.__code__ = replacement.__code__
+            self.assertFalse(verify_result_verdict_method(result, snapshot))
+        finally:
+            unittest.TestResult.wasSuccessful.__code__ = original
+        self.assertTrue(verify_result_verdict_method(result, snapshot))
+
+
+class TestRunnerConfigurationIntegrityV74Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_standard_runner_configuration_is_accepted(self):
+        self.assertTrue(verify_text_test_runner_configuration(self.make_runner()))
+
+    def test_alternate_result_collector_is_denied(self):
+        runner = self.make_runner()
+        runner.resultclass = unittest.TextTestResult
+        self.assertFalse(verify_text_test_runner_configuration(runner))
+
+    def test_unsafe_runner_execution_flags_are_denied(self):
+        for name, value in (("verbosity", 1), ("failfast", True),
+                            ("buffer", True), ("tb_locals", True)):
+            with self.subTest(name=name):
+                runner = self.make_runner()
+                setattr(runner, name, value)
+                self.assertFalse(verify_text_test_runner_configuration(runner))
+
+    def test_subclass_runner_is_denied(self):
+        class UnreviewedRunner(unittest.TextTestRunner):
+            pass
+        runner = UnreviewedRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+        self.assertFalse(verify_text_test_runner_configuration(runner))
+
+    def test_runner_resultclass_mutated_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def alter_runner(runner_self, suite):
+            runner_self.resultclass = unittest.TextTestResult
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       autospec=True, side_effect=alter_runner):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_RUNNER_CONFIGURATION_CHANGED", output.getvalue())
+
+
+class RunnerInstanceMethodIntegrityV75Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_standard_runner_instance_is_accepted(self):
+        self.assertTrue(verify_runner_instance_method_bindings(self.make_runner()))
+
+    def test_instance_run_method_shadow_is_denied(self):
+        runner = self.make_runner()
+        runner.run = lambda suite: unittest.TestResult()
+        self.assertFalse(verify_runner_instance_method_bindings(runner))
+
+    def test_instance_result_factory_shadow_is_denied(self):
+        runner = self.make_runner()
+        runner._makeResult = lambda: unittest.TestResult()
+        self.assertFalse(verify_runner_instance_method_bindings(runner))
+
+    def test_runner_method_shadow_during_execution_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def alter_runner(runner_self, suite):
+            runner_self._makeResult = lambda: unittest.TestResult()
+            return unittest.TestResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                       autospec=True, side_effect=alter_runner):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("TEST_RUNNER_INSTANCE_METHOD_CHANGED", output.getvalue())
+
+
+class RunnerResultFactoryClassIntegrityV76Tests(unittest.TestCase):
+    def test_standard_class_result_factory_is_accepted(self):
+        snapshot = snapshot_runner_result_factory()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+
+    def test_class_factory_rebinding_is_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        with patch.object(unittest.TextTestRunner, "_makeResult", lambda self: None):
+            self.assertFalse(verify_runner_result_factory_snapshot(snapshot))
+        self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+
+    def test_class_factory_code_replacement_is_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        original = unittest.TextTestRunner._makeResult.__code__
+        def replacement(self):
+            return None
+        try:
+            unittest.TextTestRunner._makeResult.__code__ = replacement.__code__
+            self.assertFalse(verify_runner_result_factory_snapshot(snapshot))
+        finally:
+            unittest.TextTestRunner._makeResult.__code__ = original
+        self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+
+    def test_result_factory_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TextTestRunner._makeResult
+        def mutate(_suite):
+            unittest.TextTestRunner._makeResult = lambda self: unittest.TestResult()
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RUNNER_RESULT_FACTORY_CHANGED_DURING_RUN", output.getvalue())
+        finally:
+            unittest.TextTestRunner._makeResult = original
+
+
+class RunnerFactoryParameterIntegrityV77Tests(unittest.TestCase):
+    def test_standard_factory_parameters_are_accepted(self):
+        snapshot = snapshot_runner_result_factory()
+        self.assertTrue(verify_runner_result_factory_execution_parameters(snapshot))
+
+    def test_factory_positional_defaults_are_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        fn = unittest.TextTestRunner._makeResult
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_runner_result_factory_snapshot(snapshot))
+            self.assertFalse(verify_runner_result_factory_execution_parameters(snapshot))
+
+    def test_factory_keyword_defaults_are_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        fn = unittest.TextTestRunner._makeResult
+        with patch.object(fn, "__kwdefaults__", {"resultclass": None}):
+            self.assertFalse(verify_runner_result_factory_execution_parameters(snapshot))
+
+    def test_factory_metadata_is_denied(self):
+        snapshot = snapshot_runner_result_factory()
+        fn = unittest.TextTestRunner._makeResult
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_runner_result_factory_execution_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_runner_result_factory_execution_parameters(snapshot))
+
+    def test_factory_default_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TextTestRunner._makeResult
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RUNNER_RESULT_FACTORY_PARAMETERS_CHANGED", output.getvalue())
+        finally:
+            fn.__defaults__ = original
+
+
+class ResultFactoryOutputContractV78Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_normal_result_factory_output_is_accepted(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertTrue(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_untracked_result_factory_output_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        with patch.object(unittest.TextTestRunner, "_makeResult",
+                          lambda self: unittest.TestResult()):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_probe_rejects_nonempty_evidence(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        def poisoned(self):
+            result = original(self)
+            result.test_event_trace.append(("success", "forged"))
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", poisoned):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_probe_rejects_nonlist_evidence(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        def poisoned(self):
+            result = original(self)
+            result.started_test_ids = ()
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", poisoned):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_output_poisoning_blocks_ci_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch.object(unittest.TextTestRunner, "_makeResult",
+                              lambda self: unittest.TestResult()):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class ResultFactoryStandardStateV79Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_standard_result_starts_clean(self):
+        self.assertTrue(verify_result_initial_standard_state(self.make_result()))
+
+    def test_prepopulated_unittest_journals_are_denied(self):
+        for name in ("errors", "failures", "skipped",
+                     "expectedFailures", "unexpectedSuccesses"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                getattr(result, name).append(("forged", "entry"))
+                self.assertFalse(verify_result_initial_standard_state(result))
+
+    def test_retyped_unittest_journals_are_denied(self):
+        for name in ("errors", "failures", "skipped",
+                     "expectedFailures", "unexpectedSuccesses"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                setattr(result, name, ())
+                self.assertFalse(verify_result_initial_standard_state(result))
+
+    def test_stop_and_execution_flags_are_denied(self):
+        for name in ("shouldStop", "failfast", "buffer", "tb_locals"):
+            with self.subTest(name=name):
+                result = self.make_result()
+                setattr(result, name, True)
+                self.assertFalse(verify_result_initial_standard_state(result))
+
+    def test_pre_stopped_factory_output_blocks_strict_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        def poisoned(self):
+            result = self.resultclass(self.stream, self.descriptions, self.verbosity)
+            result.shouldStop = True
+            return result
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch.object(unittest.TextTestRunner, "_makeResult", poisoned):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class DualResultFactoryProbeV80Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_two_independent_clean_factory_results_are_accepted(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        self.assertTrue(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_reusing_same_collector_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        shared = runner._makeResult()
+        with patch.object(unittest.TextTestRunner, "_makeResult",
+                          lambda self: shared):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+    def test_factory_second_result_prepopulated_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        calls = [0]
+        def alternate(self):
+            calls[0] += 1
+            result = original(self)
+            if calls[0] == 2:
+                result.test_event_trace.append(("success", "forged"))
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", alternate):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+        self.assertEqual(2, calls[0])
+
+    def test_factory_second_result_wrong_class_is_rejected(self):
+        runner = self.make_runner()
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        calls = [0]
+        def alternate(self):
+            calls[0] += 1
+            return (original(self) if calls[0] == 1
+                    else unittest.TestResult())
+        with patch.object(unittest.TextTestRunner, "_makeResult", alternate):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+        self.assertEqual(2, calls[0])
+
+    def test_reused_factory_result_blocks_strict_runner(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        shared = self.make_runner()._makeResult()
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            # Isolate v80's output contract from v77's earlier class-level
+            # function parameter guard in this deliberately mocked scenario.
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_execution_parameters",
+                       return_value=True):
+                with patch.object(unittest.TextTestRunner, "_makeResult",
+                                  lambda self: shared):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class ResultJournalIndependenceV81Tests(unittest.TestCase):
+    def make_pair(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def test_independent_journal_lists_are_accepted(self):
+        first, second = self.make_pair()
+        self.assertTrue(verify_result_probe_journal_independence(first, second))
+
+    def test_shared_custom_journal_between_results_is_denied(self):
+        first, second = self.make_pair()
+        second.test_event_trace = first.test_event_trace
+        self.assertFalse(verify_result_probe_journal_independence(first, second))
+
+    def test_shared_standard_journal_between_results_is_denied(self):
+        first, second = self.make_pair()
+        second.errors = first.errors
+        self.assertFalse(verify_result_probe_journal_independence(first, second))
+
+    def test_alias_between_different_journals_within_result_is_denied(self):
+        first, second = self.make_pair()
+        first.stopped_test_ids = first.started_test_ids
+        self.assertFalse(verify_result_probe_journal_independence(first, second))
+
+    def test_factory_probe_denies_distinct_results_with_aliased_journals(self):
+        runner = unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+        snapshot = snapshot_tracking_result_callbacks()
+        original = unittest.TextTestRunner._makeResult
+        shared = []
+        def aliased(self):
+            result = original(self)
+            result.test_event_trace = shared
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", aliased):
+            self.assertFalse(verify_runner_result_factory_output(runner, snapshot))
+
+
+class ExecutedResultJournalSeparationV82Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_independent_execution_journals_are_accepted(self):
+        result = self.make_result()
+        result.started_test_ids.append("sample.test")
+        result.test_outcome_events.append(("success", "sample.test"))
+        self.assertTrue(verify_executed_result_journal_separation(result))
+
+    def test_alias_between_executed_custom_journals_is_denied(self):
+        result = self.make_result()
+        result.stopped_test_ids = result.started_test_ids
+        self.assertFalse(verify_executed_result_journal_separation(result))
+
+    def test_alias_between_standard_and_custom_journals_is_denied(self):
+        result = self.make_result()
+        result.errors = result.test_event_trace
+        self.assertFalse(verify_executed_result_journal_separation(result))
+
+    def test_nonlist_executed_journal_is_denied(self):
+        result = self.make_result()
+        result.test_lifecycle_events = ()
+        self.assertFalse(verify_executed_result_journal_separation(result))
+
+    def test_untracked_executed_result_type_is_denied(self):
+        self.assertFalse(verify_executed_result_journal_separation(unittest.TestResult()))
+
+
+class BaseResultCallbackIntegrityV83Tests(unittest.TestCase):
+    def test_base_result_callback_snapshot_is_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(8, len(snapshot))
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_base_result_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        with patch.object(unittest.TestResult, "startTest", lambda self, test: None):
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_base_result_callback_code_swap_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        original = unittest.TestResult.addSuccess.__code__
+        def replacement(self, test):
+            return None
+        try:
+            unittest.TestResult.addSuccess.__code__ = replacement.__code__
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        finally:
+            unittest.TestResult.addSuccess.__code__ = original
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_base_result_callback_mutation_during_run_is_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.startTest
+        def mutate(_suite):
+            unittest.TestResult.startTest = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN",
+                                  output.getvalue())
+        finally:
+            unittest.TestResult.startTest = original
+
+
+class ExtendedBaseResultOutcomeIntegrityV84Tests(unittest.TestCase):
+    def test_base_outcome_snapshot_includes_expected_and_unexpected(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertIn("addExpectedFailure", snapshot)
+        self.assertIn("addUnexpectedSuccess", snapshot)
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_expected_failure_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        with patch.object(unittest.TestResult, "addExpectedFailure",
+                          lambda self, test, err: None):
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_unexpected_success_callback_code_mutation_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addUnexpectedSuccess
+        original = fn.__code__
+        class CompatibleReplacement(unittest.TestResult):
+            def addUnexpectedSuccess(self, test):
+                return super().addUnexpectedSuccess(test)
+        try:
+            # Both functions carry the __class__ closure required by super().
+            fn.__code__ = CompatibleReplacement.addUnexpectedSuccess.__code__
+            self.assertFalse(verify_base_result_callback_snapshot(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+
+    def test_unexpected_success_callback_mutation_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.addUnexpectedSuccess
+        def mutate(_suite):
+            unittest.TestResult.addUnexpectedSuccess = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN",
+                                  output.getvalue())
+        finally:
+            unittest.TestResult.addUnexpectedSuccess = original
+
+
+class TextResultCallbackDispatchV85Tests(unittest.TestCase):
+    def test_text_result_callback_dispatch_is_accepted(self):
+        snapshot = snapshot_text_result_callbacks()
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(8, len(snapshot))
+        self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+
+    def test_text_result_method_rebinding_is_rejected(self):
+        snapshot = snapshot_text_result_callbacks()
+        with patch.object(unittest.TextTestResult, "addSuccess",
+                          lambda self, test: None):
+            self.assertFalse(verify_text_result_callback_snapshot(snapshot))
+        self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+
+    def test_text_result_method_code_swap_is_rejected(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addSuccess
+        original = fn.__code__
+        class CompatibleReplacement(unittest.TextTestResult):
+            def addSuccess(self, test):
+                return super().addSuccess(test)
+        self.assertEqual(len(original.co_freevars),
+                         len(CompatibleReplacement.addSuccess.__code__.co_freevars))
+        try:
+            fn.__code__ = CompatibleReplacement.addSuccess.__code__
+            self.assertFalse(verify_text_result_callback_snapshot(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+
+    def test_text_result_mutation_during_run_is_rejected(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TextTestResult.addSuccess
+        def mutate(_suite):
+            unittest.TextTestResult.addSuccess = lambda self, test: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEXT_RESULT_CALLBACKS_CHANGED_DURING_RUN",
+                                  output.getvalue())
+        finally:
+            unittest.TextTestResult.addSuccess = original
+
+
+class TextResultCallbackParameterIntegrityV86Tests(unittest.TestCase):
+    def test_standard_callback_parameters_are_accepted(self):
+        snapshot = snapshot_text_result_callbacks()
+        self.assertTrue(verify_text_result_callback_parameters(snapshot))
+
+    def test_added_positional_defaults_are_denied(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addSuccess
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_text_result_callback_snapshot(snapshot))
+            self.assertFalse(verify_text_result_callback_parameters(snapshot))
+
+    def test_added_keyword_defaults_are_denied(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addFailure
+        with patch.object(fn, "__kwdefaults__", {"test": None}):
+            self.assertFalse(verify_text_result_callback_parameters(snapshot))
+
+    def test_added_function_metadata_is_denied(self):
+        snapshot = snapshot_text_result_callbacks()
+        fn = unittest.TextTestResult.addError
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_text_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_text_result_callback_parameters(snapshot))
+
+    def test_default_mutation_during_run_fails_closed(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TextTestResult.addSuccess
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED",
+                                  output.getvalue())
+        finally:
+            fn.__defaults__ = original
+
+
+class BaseResultCallbackParameterIntegrityV87Tests(unittest.TestCase):
+    def test_base_callback_parameters_are_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_positional_defaults_are_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addSuccess
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_keyword_defaults_are_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addFailure
+        with patch.object(fn, "__kwdefaults__", {"test": None}):
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_function_metadata_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addError
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_base_callback_default_mutation_during_run_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TestResult.addSuccess
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACK_PARAMETERS_CHANGED",
+                                  output.getvalue())
+        finally:
+            fn.__defaults__ = original
+
+
+class BaseResultWrappedMetadataV88Tests(unittest.TestCase):
+    def test_legitimate_unittest_wrapped_callbacks_are_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        for name in ("addFailure", "addError", "addUnexpectedSuccess"):
+            self.assertIn("__wrapped__", vars(unittest.TestResult.__dict__[name]))
+            self.assertIsNotNone(snapshot[name][2])
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_existing_wrapped_target_rebinding_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addFailure
+        original = fn.__wrapped__
+        try:
+            fn.__wrapped__ = unittest.TestResult.addSuccess
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__wrapped__ = original
+
+    def test_wrapped_original_code_mutation_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        wrapped = unittest.TestResult.addError.__wrapped__
+        original = wrapped.__code__
+        def replacement(self, test, err):
+            return None
+        try:
+            wrapped.__code__ = replacement.__code__
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            wrapped.__code__ = original
+
+    def test_additional_metadata_on_wrapped_callback_is_denied(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addError
+        fn.__dict__["untrusted"] = object()
+        try:
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+
+class WrappedOriginalParameterIntegrityV89Tests(unittest.TestCase):
+    def test_unmodified_wrapped_original_parameters_are_accepted(self):
+        snapshot = snapshot_base_result_callbacks()
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_positional_default_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addFailure.__wrapped__
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertTrue(verify_base_result_callback_snapshot(snapshot))
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_keyword_default_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addError.__wrapped__
+        with patch.object(fn, "__kwdefaults__", {"test": None}):
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_dynamic_metadata_is_rejected(self):
+        snapshot = snapshot_base_result_callbacks()
+        fn = unittest.TestResult.addUnexpectedSuccess.__wrapped__
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_base_result_callback_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_base_result_callback_parameters(snapshot))
+
+    def test_wrapped_original_default_mutation_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        fn = unittest.TestResult.addFailure.__wrapped__
+        original = fn.__defaults__
+        def mutate(_suite):
+            fn.__defaults__ = (None,)
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("BASE_RESULT_CALLBACK_PARAMETERS_CHANGED",
+                                  output.getvalue())
+        finally:
+            fn.__defaults__ = original
+
+
+class ResultRunLifecycleIntegrityV90Tests(unittest.TestCase):
+    def test_unmodified_run_lifecycle_is_accepted(self):
+        snapshot = snapshot_result_run_lifecycle()
+        self.assertEqual({"startTestRun", "stopTestRun", "stop"}, set(snapshot))
+        self.assertTrue(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_method_rebinding_is_rejected(self):
+        snapshot = snapshot_result_run_lifecycle()
+        with patch.object(unittest.TestResult, "stop", lambda self: None):
+            self.assertFalse(verify_result_run_lifecycle(snapshot))
+        self.assertTrue(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_method_code_mutation_is_rejected(self):
+        snapshot = snapshot_result_run_lifecycle()
+        fn = unittest.TestResult.stopTestRun
+        original = fn.__code__
+        def replacement(self):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_result_run_lifecycle(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_default_mutation_is_rejected(self):
+        snapshot = snapshot_result_run_lifecycle()
+        fn = unittest.TestResult.startTestRun
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_result_run_lifecycle(snapshot))
+
+    def test_run_lifecycle_mutation_during_runner_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.stopTestRun
+        def mutate(_suite):
+            unittest.TestResult.stopTestRun = lambda self: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("RESULT_RUN_LIFECYCLE_CHANGED", output.getvalue())
+        finally:
+            unittest.TestResult.stopTestRun = original
+
+
+class ResultInstanceRunLifecycleV91Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_unmodified_result_lifecycle_bindings_are_accepted(self):
+        self.assertTrue(verify_result_instance_run_lifecycle(
+            self.make_result(), snapshot_result_run_lifecycle()))
+
+    def test_instance_start_run_override_is_rejected(self):
+        result = self.make_result()
+        result.startTestRun = lambda: None
+        self.assertFalse(verify_result_instance_run_lifecycle(
+            result, snapshot_result_run_lifecycle()))
+
+    def test_instance_stop_run_override_is_rejected(self):
+        result = self.make_result()
+        result.stopTestRun = lambda: None
+        self.assertFalse(verify_result_instance_run_lifecycle(
+            result, snapshot_result_run_lifecycle()))
+
+    def test_instance_stop_override_is_rejected(self):
+        result = self.make_result()
+        result.stop = lambda: None
+        self.assertFalse(verify_result_instance_run_lifecycle(
+            result, snapshot_result_run_lifecycle()))
+
+    def test_intermediate_lifecycle_dispatch_override_is_rejected(self):
+        result = self.make_result()
+        snapshot = snapshot_result_run_lifecycle()
+        with patch.object(unittest.TextTestResult, "stop", lambda self: None):
+            self.assertFalse(verify_result_instance_run_lifecycle(result, snapshot))
+        self.assertTrue(verify_result_instance_run_lifecycle(result, snapshot))
+
+
+class VerdictExecutionParametersV92Tests(unittest.TestCase):
+    def test_unmodified_success_verdict_parameters_are_accepted(self):
+        snapshot = snapshot_result_verdict_method()
+        self.assertTrue(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_success_verdict_positional_defaults_are_denied(self):
+        snapshot = snapshot_result_verdict_method()
+        fn = unittest.TestResult.wasSuccessful
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_success_verdict_keyword_defaults_are_denied(self):
+        snapshot = snapshot_result_verdict_method()
+        fn = unittest.TestResult.wasSuccessful
+        with patch.object(fn, "__kwdefaults__", {"flag": False}):
+            self.assertFalse(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_success_verdict_dynamic_metadata_is_denied(self):
+        snapshot = snapshot_result_verdict_method()
+        fn = unittest.TestResult.wasSuccessful
+        fn.__dict__["untrusted"] = True
+        try:
+            self.assertFalse(verify_result_verdict_execution_parameters(snapshot))
+        finally:
+            fn.__dict__.pop("untrusted", None)
+        self.assertTrue(verify_result_verdict_execution_parameters(snapshot))
+
+    def test_preflight_refuses_modified_verdict_defaults(self):
+        fn = unittest.TestResult.wasSuccessful
+        with patch.object(fn, "__defaults__", (None,)):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(1, run())
+            self.assertIn("RESULT_VERDICT_PARAMETERS_INVALID", output.getvalue())
+
+
+class ExecutedVerdictConsistencyV93Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_clean_result_has_consistent_true_verdict(self):
+        result = self.make_result()
+        self.assertTrue(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_failure_journal_has_consistent_false_verdict(self):
+        result = self.make_result()
+        result.failures.append((object(), "synthetic failure"))
+        self.assertTrue(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_unexpected_success_has_consistent_false_verdict(self):
+        result = self.make_result()
+        result.unexpectedSuccesses.append(object())
+        self.assertTrue(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_non_list_standard_journal_is_rejected(self):
+        result = self.make_result()
+        result.errors = ()
+        self.assertFalse(verify_executed_result_verdict_consistency(
+            result, snapshot_result_verdict_method()))
+
+    def test_runner_fails_closed_when_consistency_guard_denies(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_factory_probe_verdict_execution",
+                       return_value=True):
+                with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                           return_value=False):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("EXECUTED_RESULT_VERDICT_INCONSISTENT",
+                                  output.getvalue())
+
+
+class SubTestResultCallbackIntegrityV94Tests(unittest.TestCase):
+    def test_unmodified_subtest_callback_is_accepted(self):
+        snapshot = snapshot_subtest_result_callback()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_base_subtest_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(unittest.TestResult, "addSubTest",
+                          lambda self, test, subtest, err: None):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_subtest_callback_code_change_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TestResult.addSubTest
+        original = fn.__code__
+        def replacement(self, test, subtest, err):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_subtest_callback_defaults_are_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TestResult.addSubTest
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+
+    def test_subtest_callback_changed_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TestResult.addSubTest
+        def mutate(_suite):
+            unittest.TestResult.addSubTest = lambda self, test, subtest, err: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("SUBTEST_CALLBACK_CHANGED", output.getvalue())
+        finally:
+            unittest.TestResult.addSubTest = original
+
+
+class SubTestIntermediateDispatchV95Tests(unittest.TestCase):
+    def test_base_and_intermediate_subtest_callbacks_are_independently_pinned(self):
+        snapshot = snapshot_subtest_result_callback()
+        self.assertIsNot(snapshot[0], snapshot[2])
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_rebinding_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(unittest.TextTestResult, "addSubTest",
+                          lambda self, test, subtest, err: None):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_code_swap_is_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TextTestResult.addSubTest
+        original = fn.__code__
+        class Replacement(unittest.TextTestResult):
+            def addSubTest(self, test, subtest, err):
+                return super().addSubTest(test, subtest, err)
+        try:
+            fn.__code__ = Replacement.addSubTest.__code__
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+        finally:
+            fn.__code__ = original
+        self.assertTrue(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_defaults_are_rejected(self):
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TextTestResult.addSubTest
+        with patch.object(fn, "__defaults__", (None,)):
+            self.assertFalse(verify_subtest_result_callback(snapshot))
+
+    def test_intermediate_callback_mutation_during_run_is_denied(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        original = unittest.TextTestResult.addSubTest
+        def mutate(_suite):
+            unittest.TextTestResult.addSubTest = lambda self, test, subtest, err: None
+            return unittest.TestResult()
+        try:
+            with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                       return_value=inventory):
+                with patch("pp_recovery_strict_ci_runner.unittest.TextTestRunner.run",
+                           side_effect=mutate):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("SUBTEST_CALLBACK_CHANGED", output.getvalue())
+        finally:
+            unittest.TextTestResult.addSubTest = original
+
+
+class ExecutedSubtestCallbackBindingV96Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_clean_executed_subtest_binding_is_accepted(self):
+        result = self.make_result()
+        self.assertTrue(verify_executed_subtest_callback_binding(
+            result, snapshot_subtest_result_callback()))
+
+    def test_instance_subtest_override_is_rejected(self):
+        result = self.make_result()
+        result.addSubTest = lambda test, subtest, err: None
+        self.assertFalse(verify_executed_subtest_callback_binding(
+            result, snapshot_subtest_result_callback()))
+
+    def test_foreign_instance_subtest_binding_is_rejected(self):
+        result = self.make_result()
+        other = self.make_result()
+        result.addSubTest = other.addSubTest
+        self.assertFalse(verify_executed_subtest_callback_binding(
+            result, snapshot_subtest_result_callback()))
+
+    def test_tracker_class_subtest_override_is_rejected(self):
+        result = self.make_result()
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(TrackingTextTestResult, "addSubTest",
+                          lambda self, test, subtest, err: None, create=True):
+            self.assertFalse(verify_executed_subtest_callback_binding(result, snapshot))
+        self.assertTrue(verify_executed_subtest_callback_binding(result, snapshot))
+
+    def test_runner_fails_closed_when_executed_subtest_gate_denies(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_factory_probe_subtest_bindings",
+                       return_value=True):
+                with patch("pp_recovery_strict_ci_runner.verify_executed_subtest_callback_binding",
+                           return_value=False):
+                    with redirect_stdout(StringIO()) as output:
+                        self.assertEqual(1, run())
+                    self.assertIn("EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID",
+                                  output.getvalue())
+
+
+class FactoryProbeSubtestBindingsV97Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_factory_probe_subtest_bindings_are_accepted(self):
+        self.assertTrue(verify_factory_probe_subtest_bindings(
+            self.make_result(), self.make_result(), snapshot_subtest_result_callback()))
+
+    def test_reused_probe_object_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_subtest_bindings(
+            result, result, snapshot_subtest_result_callback()))
+
+    def test_first_probe_local_callback_shadow_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.addSubTest = lambda test, subtest, err: None
+        self.assertFalse(verify_factory_probe_subtest_bindings(
+            first, second, snapshot_subtest_result_callback()))
+
+    def test_second_probe_foreign_bound_callback_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.addSubTest = first.addSubTest
+        self.assertFalse(verify_factory_probe_subtest_bindings(
+            first, second, snapshot_subtest_result_callback()))
+
+    def test_strict_runner_rejects_bad_factory_probe_subtest_binding(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_factory_probe_subtest_bindings",
+                       return_value=False):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(1, run())
+                self.assertIn("RUNNER_RESULT_FACTORY_OUTPUT_INVALID", output.getvalue())
+
+
+class AnchoredSubtestFactorySnapshotV98Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_explicit_preflight_snapshot_is_accepted(self):
+        runner = self.make_runner()
+        self.assertTrue(verify_runner_result_factory_output(
+            runner, snapshot_tracking_result_callbacks(),
+            snapshot_subtest_result_callback()))
+
+    def test_stale_preflight_snapshot_rejects_rebound_intermediate_method(self):
+        runner = self.make_runner()
+        snapshot = snapshot_subtest_result_callback()
+        with patch.object(unittest.TextTestResult, "addSubTest",
+                          lambda self, test, subtest, err: None):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(), snapshot))
+
+    def test_preflight_snapshot_rejects_bad_base_code(self):
+        runner = self.make_runner()
+        snapshot = snapshot_subtest_result_callback()
+        fn = unittest.TestResult.addSubTest
+        original = fn.__code__
+        def replacement(self, test, subtest, err):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(), snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_invalid_preflight_snapshot_is_rejected(self):
+        self.assertFalse(verify_runner_result_factory_output(
+            self.make_runner(), snapshot_tracking_result_callbacks(),
+            ("invalid",)))
+
+    def test_strict_runner_passes_preflight_snapshot_to_factory_guard(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
+            seen.append(subtests)
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertEqual(4, len(seen[0]))
+
+
+class FactoryProbeRunLifecycleBindingsV99Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probe_lifecycle_bindings_are_accepted(self):
+        self.assertTrue(verify_factory_probe_run_lifecycle_bindings(
+            self.make_result(), self.make_result(), snapshot_result_run_lifecycle()))
+
+    def test_reused_probe_result_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_run_lifecycle_bindings(
+            result, result, snapshot_result_run_lifecycle()))
+
+    def test_first_probe_run_start_shadow_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.startTestRun = lambda: None
+        self.assertFalse(verify_factory_probe_run_lifecycle_bindings(
+            first, second, snapshot_result_run_lifecycle()))
+
+    def test_second_probe_foreign_stop_binding_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.stop = first.stop
+        self.assertFalse(verify_factory_probe_run_lifecycle_bindings(
+            first, second, snapshot_result_run_lifecycle()))
+
+    def test_factory_rejects_lifecycle_binding_poisoning_before_execution(self):
+        runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+        with patch("pp_recovery_strict_ci_runner.verify_factory_probe_run_lifecycle_bindings",
+                   return_value=False):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(),
+                snapshot_subtest_result_callback()))
+
+
+class AnchoredLifecycleFactorySnapshotV100Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+
+    def verify_with(self, snapshot):
+        return verify_runner_result_factory_output(
+            self.make_runner(), snapshot_tracking_result_callbacks(),
+            snapshot_subtest_result_callback(), snapshot)
+
+    def test_explicit_run_lifecycle_preflight_snapshot_is_accepted(self):
+        self.assertTrue(self.verify_with(snapshot_result_run_lifecycle()))
+
+    def test_preflight_snapshot_rejects_rebound_base_method(self):
+        snapshot = snapshot_result_run_lifecycle()
+        with patch.object(unittest.TestResult, "stop", lambda self: None):
+            self.assertFalse(self.verify_with(snapshot))
+
+    def test_preflight_snapshot_rejects_inplace_code_change(self):
+        snapshot = snapshot_result_run_lifecycle()
+        fn = unittest.TestResult.stopTestRun
+        original = fn.__code__
+        def replacement(self):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(self.verify_with(snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_malformed_lifecycle_snapshot_fails_closed(self):
+        self.assertFalse(self.verify_with({"stop": ("invalid",)}))
+
+    def test_strict_runner_reuses_original_lifecycle_preflight_snapshot(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
+            seen.append(lifecycle)
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertEqual({"startTestRun", "stopTestRun", "stop"}, set(seen[0]))
+
+
+class AnchoredFactoryVerdictBindingV101Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probe_verdict_bindings_are_accepted(self):
+        self.assertTrue(verify_factory_probe_verdict_bindings(
+            self.make_result(), self.make_result(), snapshot_result_verdict_method()))
+
+    def test_reused_probe_result_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_verdict_bindings(
+            result, result, snapshot_result_verdict_method()))
+
+    def test_first_probe_local_success_verdict_override_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.wasSuccessful = lambda: True
+        self.assertFalse(verify_factory_probe_verdict_bindings(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_second_probe_foreign_bound_success_verdict_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.wasSuccessful = first.wasSuccessful
+        self.assertFalse(verify_factory_probe_verdict_bindings(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_runner_supplies_original_success_verdict_snapshot_to_factory(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
+            seen.append(verdict)
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertIs(seen[0][0], unittest.TestResult.wasSuccessful)
+
+
+class FactoryProbeVerdictExecutionV102Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probe_verdict_executions_are_accepted(self):
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            self.make_result(), self.make_result(), snapshot_result_verdict_method()))
+
+    def test_reused_probe_is_rejected(self):
+        result = self.make_result()
+        self.assertFalse(verify_factory_probe_verdict_execution(
+            result, result, snapshot_result_verdict_method()))
+
+    def test_first_probe_with_error_journal_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        first.errors.append((object(), "synthetic error"))
+        self.assertFalse(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_second_probe_with_unexpected_success_is_rejected(self):
+        first, second = self.make_result(), self.make_result()
+        second.unexpectedSuccesses.append(object())
+        self.assertFalse(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_factory_rejects_failed_probe_verdict_execution(self):
+        runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+        with patch("pp_recovery_strict_ci_runner.verify_factory_probe_verdict_execution",
+                   return_value=False):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_result_verdict_method()))
+
+
+class SingleInvocationFactoryVerdictV103Tests(unittest.TestCase):
+    def make_result(self):
+        return TrackingTextTestResult(StringIO(), True, 2)
+
+    def test_two_clean_probes_invoke_consistency_once_each(self):
+        first, second = self.make_result(), self.make_result()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            return original(result, snapshot)
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            self.assertTrue(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+        self.assertEqual([first, second], observed)
+
+    def test_first_probe_with_failure_is_rejected_without_verdict_call(self):
+        first, second = self.make_result(), self.make_result()
+        first.failures.append((object(), "synthetic failure"))
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency") as check:
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+            check.assert_not_called()
+
+    def test_second_probe_with_error_is_rejected_before_its_verdict_call(self):
+        first, second = self.make_result(), self.make_result()
+        second.errors.append((object(), "synthetic error"))
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            return original(result, snapshot)
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+        self.assertEqual([], observed)  # v104 rejects any dirty probe at initial preflight
+
+    def test_first_failed_verdict_short_circuits_second(self):
+        first, second = self.make_result(), self.make_result()
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   return_value=False) as check:
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+            self.assertEqual(1, check.call_count)
+
+    def test_dirty_standard_journal_created_during_verdict_is_denied(self):
+        first, second = self.make_result(), self.make_result()
+        def mutate(result, _snapshot):
+            result.errors.append((object(), "modified during probe"))
+            return True
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=mutate):
+            self.assertFalse(verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method()))
+
+
+class FactoryVerdictEvidenceImmutabilityV104Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        def observe(result, snapshot):
+            verdict = original(result, snapshot)
+            if result is first:
+                mutate(result)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            return verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method())
+
+    def test_clean_probes_preserve_all_evidence(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_custom_audit_journal_append_during_verdict_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: result.test_event_trace.append("injected")))
+
+    def test_empty_standard_journal_replacement_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: setattr(result, "skipped", [])))
+
+    def test_standard_flag_mutation_during_verdict_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: setattr(result, "shouldStop", True)))
+
+    def test_test_count_mutation_during_verdict_is_denied(self):
+        self.assertFalse(self.verify_with_mutation(
+            lambda result: setattr(result, "testsRun", 1)))
+
+
+class DualProbeCrossMutationV105Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def run_with_second_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            if result is second:
+                mutate(first)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method())
+        self.assertEqual([first, second], observed)
+        return outcome
+
+    def test_clean_dual_verdict_preserves_both_probe_evidence(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_second_verdict_replacing_first_empty_journal_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: setattr(first, "skipped", [])))
+
+    def test_second_verdict_appending_first_custom_journal_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: first.test_event_trace.append("injected")))
+
+    def test_second_verdict_changing_first_flag_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: setattr(first, "shouldStop", True)))
+
+    def test_second_verdict_changing_first_test_count_is_denied(self):
+        self.assertFalse(self.run_with_second_mutation(
+            lambda first: setattr(first, "testsRun", 1)))
+
+
+class DualProbeVerdictMethodContinuityV106Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method())
+        return outcome, observed, first, second
+
+    def test_clean_verdicts_keep_both_original_method_bindings(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method()))
+
+    def test_first_verdict_cannot_shadow_its_own_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "wasSuccessful", lambda: True)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_shadow_other_probe_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "wasSuccessful", lambda: True)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_shadow_first_probe_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "wasSuccessful", lambda: True)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_install_foreign_bound_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "wasSuccessful", first.wasSuccessful)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
+class DualProbeControlMethodContinuityV107Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle())
+        return outcome, observed, first, second
+
+    def test_clean_dual_probes_preserve_all_control_bindings(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle()))
+
+    def test_first_verdict_cannot_shadow_own_subtest_callback(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "addSubTest", lambda *args: None)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_shadow_other_stop_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "stop", lambda: None)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_replace_first_start_method(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "startTestRun", lambda: None)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_install_foreign_stop_run_binding(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "stopTestRun", first.stopTestRun)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
+class DualProbeTrackingCallbackContinuityV108Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_dual_tracking_callback_bindings_are_accepted(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_shadow_own_tracking_callback(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "addSuccess", lambda test: None)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_shadow_other_tracking_callback(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "addFailure", lambda test, err: None)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_shadow_first_tracking_callback(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "startTest", lambda test: None)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_install_foreign_tracking_callback(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "stopTest", first.stopTest)
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
+class DualProbeUpstreamCallbackContinuityV109Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_upstream_base_and_text_callbacks_remain_valid(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_replace_base_add_success(self):
+        original = unittest.TestResult.addSuccess
+        def mutate(result, first, second):
+            if result is first:
+                unittest.TestResult.addSuccess = lambda self, test: None
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first], observed)
+        finally:
+            unittest.TestResult.addSuccess = original
+
+    def test_first_verdict_cannot_replace_text_add_failure(self):
+        original = unittest.TextTestResult.addFailure
+        def mutate(result, first, second):
+            if result is first:
+                unittest.TextTestResult.addFailure = lambda self, test, err: None
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first], observed)
+        finally:
+            unittest.TextTestResult.addFailure = original
+
+    def test_second_verdict_cannot_change_base_callback_defaults(self):
+        original = unittest.TestResult.addSuccess.__defaults__
+        def mutate(result, first, second):
+            if result is second:
+                unittest.TestResult.addSuccess.__defaults__ = (None,)
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first, second], observed)
+        finally:
+            unittest.TestResult.addSuccess.__defaults__ = original
+
+    def test_second_verdict_cannot_change_text_callback_metadata(self):
+        fn = unittest.TextTestResult.addFailure
+        original = dict(fn.__dict__)
+        def mutate(result, first, second):
+            if result is second:
+                fn.__dict__["pp_probe_override"] = "denied"
+        try:
+            outcome, observed, first, second = self.verify_with_mutation(mutate)
+            self.assertFalse(outcome)
+            self.assertEqual([first, second], observed)
+        finally:
+            fn.__dict__.clear()
+            fn.__dict__.update(original)
+
+
+class AnchoredUpstreamFactorySnapshotV110Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+
+    def verify_with(self, base, text):
+        return verify_runner_result_factory_output(
+            self.make_runner(), snapshot_tracking_result_callbacks(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_result_verdict_method(), base, text)
+
+    def test_original_upstream_snapshots_are_accepted(self):
+        self.assertTrue(self.verify_with(
+            snapshot_base_result_callbacks(), snapshot_text_result_callbacks()))
+
+    def test_base_callback_rebinding_after_preflight_is_rejected(self):
+        base, text = snapshot_base_result_callbacks(), snapshot_text_result_callbacks()
+        with patch.object(unittest.TestResult, "addSuccess", lambda self, test: None):
+            self.assertFalse(self.verify_with(base, text))
+
+    def test_text_callback_rebinding_after_preflight_is_rejected(self):
+        base, text = snapshot_base_result_callbacks(), snapshot_text_result_callbacks()
+        with patch.object(unittest.TextTestResult, "addFailure",
+                          lambda self, test, err: None):
+            self.assertFalse(self.verify_with(base, text))
+
+    def test_invalid_supplied_base_snapshot_is_denied(self):
+        self.assertFalse(self.verify_with(
+            {"invalid": ("unexpected",)}, snapshot_text_result_callbacks()))
+
+    def test_runner_forwards_both_original_upstream_snapshots(self):
+        from pp_recovery_ci_inventory import audit_security_inventory
+        inventory = audit_security_inventory(SUITES)
+        seen = []
+        original = verify_runner_result_factory_output
+        def observe(runner, callbacks, subtests, lifecycle, verdict, base, text):
+            seen.append((base, text))
+            return original(runner, callbacks, subtests, lifecycle, verdict, base, text)
+        with patch("pp_recovery_strict_ci_runner.audit_security_inventory",
+                   return_value=inventory):
+            with patch("pp_recovery_strict_ci_runner.verify_runner_result_factory_output",
+                       side_effect=observe):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(0, run())
+        self.assertEqual(1, len(seen))
+        self.assertEqual(set(seen[0][0]), set(snapshot_base_result_callbacks()))
+        self.assertEqual(set(seen[0][1]), set(snapshot_text_result_callbacks()))
+        self.assertTrue(verify_base_result_callback_parameters(seen[0][0]))
+        self.assertTrue(verify_text_result_callback_parameters(seen[0][1]))
+
+
+class DualProbeNamespaceContinuityV111Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_probe_namespaces_remain_stable(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_add_own_hidden_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "pp_hidden", "injected")
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_add_other_hidden_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "pp_hidden", "injected")
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_add_first_hidden_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "pp_hidden", "injected")
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_delete_existing_first_attribute(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: delattr(first, "testsRun")
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
+class DualProbeAttributeValueContinuityV112Tests(unittest.TestCase):
+    def make_results(self):
+        return (TrackingTextTestResult(StringIO(), True, 2),
+                TrackingTextTestResult(StringIO(), True, 2))
+
+    def verify_with_mutation(self, mutate):
+        first, second = self.make_results()
+        original = verify_executed_result_verdict_consistency
+        observed = []
+        def observe(result, snapshot):
+            observed.append(result)
+            verdict = original(result, snapshot)
+            mutate(result, first, second)
+            return verdict
+        with patch("pp_recovery_strict_ci_runner.verify_executed_result_verdict_consistency",
+                   side_effect=observe):
+            outcome = verify_factory_probe_verdict_execution(
+                first, second, snapshot_result_verdict_method(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_tracking_result_callbacks())
+        return outcome, observed, first, second
+
+    def test_clean_probe_attribute_values_remain_stable(self):
+        first, second = self.make_results()
+        self.assertTrue(verify_factory_probe_verdict_execution(
+            first, second, snapshot_result_verdict_method(),
+            snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+            snapshot_tracking_result_callbacks()))
+
+    def test_first_verdict_cannot_change_own_verbosity(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "verbosity", 99)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_first_verdict_cannot_change_other_descriptions(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "descriptions", False)
+            if result is first else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first], observed)
+
+    def test_second_verdict_cannot_replace_first_stream(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(first, "stream", StringIO())
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+    def test_second_verdict_cannot_change_own_verbosity_type(self):
+        outcome, observed, first, second = self.verify_with_mutation(
+            lambda result, first, second: setattr(second, "verbosity", "2")
+            if result is second else None)
+        self.assertFalse(outcome)
+        self.assertEqual([first, second], observed)
+
+
+class FactoryProbeRunnerConfigurationBindingV113Tests(unittest.TestCase):
+    def make_probe_triplet(self):
+        runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+        return runner, runner._makeResult(), runner._makeResult()
+
+    def test_both_probes_match_runner_settings(self):
+        runner, first, second = self.make_probe_triplet()
+        self.assertTrue(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_first_probe_cannot_redirect_output_stream(self):
+        runner, first, second = self.make_probe_triplet()
+        first.stream = StringIO()
+        self.assertFalse(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_second_probe_cannot_change_descriptions(self):
+        runner, first, second = self.make_probe_triplet()
+        second.descriptions = not runner.descriptions
+        self.assertFalse(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_second_probe_cannot_change_verbosity_derived_show_all(self):
+        runner, first, second = self.make_probe_triplet()
+        second.showAll = False
+        self.assertFalse(verify_factory_probe_runner_configuration_binding(
+            runner, first, second))
+
+    def test_factory_fails_closed_when_runner_configuration_binding_denies(self):
+        runner, first, second = self.make_probe_triplet()
+        with patch("pp_recovery_strict_ci_runner.verify_factory_probe_runner_configuration_binding",
+                   return_value=False):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks(),
+                snapshot_subtest_result_callback(), snapshot_result_run_lifecycle(),
+                snapshot_result_verdict_method()))
+
+
+class FactoryRunnerStreamDelegateV114Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_authentic_stream_wrapper_delegate_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            verify_factory_runner_stream_delegate,
+        )
+        runner = self.make_runner()
+        snapshot = snapshot_factory_runner_stream_delegate(runner)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_runner_stream_delegate(runner, snapshot))
+
+    def test_delegate_swap_with_unchanged_wrapper_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            verify_factory_runner_stream_delegate,
+        )
+        runner = self.make_runner()
+        wrapper = runner.stream
+        snapshot = snapshot_factory_runner_stream_delegate(runner)
+        wrapper.stream = StringIO()
+        self.assertIs(runner.stream, wrapper)
+        self.assertFalse(verify_factory_runner_stream_delegate(runner, snapshot))
+
+    def test_instance_writer_shadow_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            verify_factory_runner_stream_delegate,
+        )
+        runner = self.make_runner()
+        snapshot = snapshot_factory_runner_stream_delegate(runner)
+        runner.stream.write = lambda text: None
+        self.assertFalse(verify_factory_runner_stream_delegate(runner, snapshot))
+        self.assertIsNone(snapshot_factory_runner_stream_delegate(runner))
+
+    def test_first_factory_call_delegate_redirect_fails_closed(self):
+        runner = self.make_runner()
+        original = unittest.TextTestRunner._makeResult
+        def redirected(self):
+            self.stream.stream = StringIO()
+            return original(self)
+        with patch.object(unittest.TextTestRunner, "_makeResult", redirected):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks()))
+
+    def test_second_factory_call_delegate_redirect_fails_closed(self):
+        runner = self.make_runner()
+        original = unittest.TextTestRunner._makeResult
+        calls = [0]
+        def redirected(self):
+            calls[0] += 1
+            if calls[0] == 2:
+                self.stream.stream = StringIO()
+            return original(self)
+        with patch.object(unittest.TextTestRunner, "_makeResult", redirected):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks()))
+        self.assertEqual(2, calls[0])
+
+
+class NestedStreamDispatchIntegrityV115Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def verify_pair(self, runner, delegate, dispatch):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_dispatch
+        return verify_factory_stream_dispatch(runner, delegate, dispatch)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            snapshot_factory_stream_dispatch,
+        )
+        return (snapshot_factory_runner_stream_delegate(runner),
+                snapshot_factory_stream_dispatch(runner))
+
+    def test_normal_nested_writer_dispatch_is_accepted(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        self.assertIsNotNone(dispatch)
+        self.assertTrue(self.verify_pair(runner, delegate, dispatch))
+
+    def test_delegate_instance_write_shadow_is_denied(self):
+        class WritableSink:
+            def write(self, text):
+                return len(text)
+            def flush(self):
+                return None
+        runner = unittest.TextTestRunner(
+            stream=WritableSink(), verbosity=2, resultclass=TrackingTextTestResult)
+        delegate, dispatch = self.snapshots(runner)
+        runner.stream.stream.write = lambda text: None
+        self.assertFalse(self.verify_pair(runner, delegate, dispatch))
+
+    def test_delegate_class_write_rebinding_is_denied(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        # Use an editable sink type for a safe class-method mutation fixture.
+        class WritableSink:
+            def write(self, text):
+                return len(text)
+            def flush(self):
+                return None
+        runner = unittest.TextTestRunner(
+            stream=WritableSink(), verbosity=2,
+            resultclass=TrackingTextTestResult)
+        delegate, dispatch = self.snapshots(runner)
+        saved = WritableSink.write
+        try:
+            WritableSink.write = lambda self, text: 0
+            self.assertFalse(self.verify_pair(runner, delegate, dispatch))
+        finally:
+            WritableSink.write = saved
+
+    def test_wrapper_class_writeln_rebinding_is_denied(self):
+        runner = self.make_runner()
+        delegate, dispatch = self.snapshots(runner)
+        wrapper_type = type(runner.stream)
+        original = wrapper_type.writeln
+        try:
+            wrapper_type.writeln = lambda self, value="": None
+            self.assertFalse(self.verify_pair(runner, delegate, dispatch))
+        finally:
+            wrapper_type.writeln = original
+
+    def test_factory_rejects_delegate_writer_shadow_after_first_call(self):
+        class WritableSink:
+            def write(self, text):
+                return len(text)
+            def flush(self):
+                return None
+        runner = unittest.TextTestRunner(
+            stream=WritableSink(), verbosity=2, resultclass=TrackingTextTestResult)
+        original = unittest.TextTestRunner._makeResult
+        def redirected(self):
+            result = original(self)
+            self.stream.stream.write = lambda text: None
+            return result
+        with patch.object(unittest.TextTestRunner, "_makeResult", redirected):
+            self.assertFalse(verify_runner_result_factory_output(
+                runner, snapshot_tracking_result_callbacks()))
+
+
+class NestedStreamMethodCodeV116Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_runner_stream_delegate,
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+        )
+        delegate = snapshot_factory_runner_stream_delegate(runner)
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        return delegate, dispatch, code
+
+    def verify(self, runner, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_method_code
+        return verify_factory_stream_method_code(runner, *snapshots)
+
+    def test_authentic_wrapper_method_code_is_accepted(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        self.assertIsNotNone(snapshot[-1])
+        self.assertTrue(self.verify(runner, snapshot))
+
+    def test_in_place_writeln_code_mutation_is_denied(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        fn = snapshot[1][2]
+        original = fn.__code__
+        def replacement(self, value=""):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(self.verify(runner, snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_in_place_getattr_code_mutation_is_denied(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        fn = snapshot[1][1]
+        original = fn.__code__
+        def replacement(self, name):
+            return None
+        try:
+            fn.__code__ = replacement.__code__
+            self.assertFalse(self.verify(runner, snapshot))
+        finally:
+            fn.__code__ = original
+
+    def test_writeln_default_parameter_swap_is_denied(self):
+        runner = self.make_runner()
+        snapshot = self.snapshots(runner)
+        fn = snapshot[1][2]
+        original = fn.__defaults__
+        try:
+            fn.__defaults__ = ("forged",)
+            self.assertFalse(self.verify(runner, snapshot))
+        finally:
+            fn.__defaults__ = original
+
+    def test_factory_rejects_method_code_mutation_during_first_call(self):
+        runner = self.make_runner()
+        original_factory = unittest.TextTestRunner._makeResult
+        fn = type(runner.stream).writeln
+        original_code = fn.__code__
+        def replacement(self, value=""):
+            return None
+        def tampered_factory(self):
+            result = original_factory(self)
+            fn.__code__ = replacement.__code__
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult",
+                              tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            fn.__code__ = original_code
+
+
+class StreamMethodMetadataV117Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+        )
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        return code, snapshot_factory_stream_method_metadata(code)
+
+    def verify(self, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_method_metadata
+        return verify_factory_stream_method_metadata(*snapshots)
+
+    def test_authentic_metadata_is_accepted(self):
+        snapshot = self.snapshots(self.make_runner())
+        self.assertIsNotNone(snapshot[1])
+        self.assertTrue(self.verify(snapshot))
+
+    def test_writeln_function_attribute_injection_is_denied(self):
+        snapshot = self.snapshots(self.make_runner())
+        fn = snapshot[0][1][0]
+        try:
+            fn.pp_v117_marker = object()
+            self.assertFalse(self.verify(snapshot))
+        finally:
+            del fn.pp_v117_marker
+
+    def test_getattr_annotation_injection_is_denied(self):
+        snapshot = self.snapshots(self.make_runner())
+        fn = snapshot[0][0][0]
+        original = dict(fn.__annotations__)
+        try:
+            fn.__annotations__["pp_v117_marker"] = "str"
+            self.assertFalse(self.verify(snapshot))
+        finally:
+            fn.__annotations__.clear()
+            fn.__annotations__.update(original)
+
+    def test_writeln_qualname_replacement_is_denied(self):
+        snapshot = self.snapshots(self.make_runner())
+        fn = snapshot[0][1][0]
+        original = fn.__qualname__
+        try:
+            fn.__qualname__ = "forged_writeln"
+            self.assertFalse(self.verify(snapshot))
+        finally:
+            fn.__qualname__ = original
+
+    def test_first_factory_call_metadata_mutation_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original_factory = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original_factory(self)
+            fn.pp_v117_marker = object()
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v117_marker"):
+                del fn.pp_v117_marker
+
+
+class NestedMethodMetadataV118Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+            snapshot_factory_nested_method_metadata,
+        )
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        metadata = snapshot_factory_stream_method_metadata(code)
+        return metadata, snapshot_factory_nested_method_metadata(metadata)
+
+    def verify(self, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_nested_method_metadata
+        return verify_factory_nested_method_metadata(*snapshots)
+
+    def test_authentic_nested_method_metadata_is_accepted(self):
+        snapshots = self.snapshots(self.make_runner())
+        self.assertIsNotNone(snapshots[1])
+        self.assertTrue(self.verify(snapshots))
+
+    def test_nested_function_attribute_list_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        fn.pp_v118_nested = {"items": ["clean"]}
+        try:
+            snapshots = self.snapshots(self.make_runner())
+            fn.pp_v118_nested["items"].append("forged")
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            del fn.pp_v118_nested
+
+    def test_nested_annotation_dictionary_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        original = dict(fn.__annotations__)
+        try:
+            fn.__annotations__["pp_v118_nested"] = {"rules": ["safe"]}
+            snapshots = self.snapshots(self.make_runner())
+            fn.__annotations__["pp_v118_nested"]["rules"][0] = "forged"
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            fn.__annotations__.clear()
+            fn.__annotations__.update(original)
+
+    def test_cyclic_metadata_is_denied_without_recursing(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        cycle = []
+        cycle.append(cycle)
+        self.assertIsNone(freeze_factory_metadata_tree(cycle))
+
+    def test_first_factory_call_nested_metadata_mutation_is_denied(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v118_nested = {"items": ["clean"]}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v118_nested["items"].append("forged")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v118_nested
+
+
+class StreamParameterStateV119Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def snapshots(self, runner):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch,
+            snapshot_factory_stream_method_code,
+            snapshot_factory_stream_parameter_state,
+        )
+        dispatch = snapshot_factory_stream_dispatch(runner)
+        code = snapshot_factory_stream_method_code(dispatch)
+        return code, snapshot_factory_stream_parameter_state(code)
+
+    def verify(self, snapshots):
+        from pp_recovery_strict_ci_runner import verify_factory_stream_parameter_state
+        return verify_factory_stream_parameter_state(*snapshots)
+
+    def test_authentic_parameter_state_is_accepted(self):
+        snapshots = self.snapshots(self.make_runner())
+        self.assertIsNotNone(snapshots[1])
+        self.assertTrue(self.verify(snapshots))
+
+    def test_nested_positional_default_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        original = fn.__defaults__
+        try:
+            fn.__defaults__ = (["clean"],)
+            snapshots = self.snapshots(self.make_runner())
+            fn.__defaults__[0].append("forged")
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            fn.__defaults__ = original
+
+    def test_nested_keyword_default_mutation_is_denied(self):
+        fn = type(self.make_runner().stream).writeln
+        original = fn.__kwdefaults__
+        try:
+            fn.__kwdefaults__ = {"options": {"rules": ["clean"]}}
+            snapshots = self.snapshots(self.make_runner())
+            fn.__kwdefaults__["options"]["rules"].append("forged")
+            self.assertFalse(self.verify(snapshots))
+        finally:
+            fn.__kwdefaults__ = original
+
+    def test_cyclic_keyword_default_is_rejected(self):
+        fn = type(self.make_runner().stream).writeln
+        original = fn.__kwdefaults__
+        cycle = []
+        cycle.append(cycle)
+        try:
+            fn.__kwdefaults__ = {"cycle": cycle}
+            snapshots = self.snapshots(self.make_runner())
+            self.assertIsNone(snapshots[1])
+        finally:
+            fn.__kwdefaults__ = original
+
+    def test_first_factory_call_changes_nested_default_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original_defaults = fn.__defaults__
+        original_factory = unittest.TextTestRunner._makeResult
+        try:
+            fn.__defaults__ = (["clean"],)
+            def tampered_factory(self):
+                result = original_factory(self)
+                fn.__defaults__[0].append("forged")
+                return result
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            fn.__defaults__ = original_defaults
+
+
+class OrderedMetadataIntegrityV120Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_unchanged_dictionary_order_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"first": {"a": 1, "b": 2}, "second": ["clean"]}
+        original = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(original)
+        self.assertTrue(verify_factory_metadata_tree(value, original))
+
+    def test_reinsertion_changes_order_and_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"first": 1, "second": 2}
+        original = freeze_factory_metadata_tree(value)
+        saved = value.pop("first")
+        value["first"] = saved
+        self.assertEqual({"first": 1, "second": 2}, value)
+        self.assertFalse(verify_factory_metadata_tree(value, original))
+
+    def test_nested_function_attribute_reorder_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+            snapshot_factory_nested_method_metadata,
+            verify_factory_nested_method_metadata,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v120_order = {"alpha": 1, "beta": 2}
+        try:
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            metadata = snapshot_factory_stream_method_metadata(code)
+            nested = snapshot_factory_nested_method_metadata(metadata)
+            assert nested is not None
+            value = fn.pp_v120_order.pop("alpha")
+            fn.pp_v120_order["alpha"] = value
+            self.assertFalse(verify_factory_nested_method_metadata(metadata, nested))
+        finally:
+            del fn.pp_v120_order
+
+    def test_keyword_default_order_mutation_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_parameter_state, verify_factory_stream_parameter_state,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        previous = fn.__kwdefaults__
+        try:
+            fn.__kwdefaults__ = {"options": {"alpha": 1, "beta": 2}}
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            parameters = snapshot_factory_stream_parameter_state(code)
+            self.assertIsNotNone(parameters)
+            value = fn.__kwdefaults__["options"].pop("alpha")
+            fn.__kwdefaults__["options"]["alpha"] = value
+            self.assertFalse(verify_factory_stream_parameter_state(code, parameters))
+        finally:
+            fn.__kwdefaults__ = previous
+
+    def test_factory_probe_reordering_metadata_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v120_order = {"alpha": 1, "beta": 2}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            value = fn.pp_v120_order.pop("alpha")
+            fn.pp_v120_order["alpha"] = value
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v120_order
+
+
+class NestedContainerIdentityV121Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_unchanged_shared_containers_are_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        shared = ["clean"]
+        root = {"left": shared, "right": shared}
+        saved = snapshot_factory_container_identity(root)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_container_identity(root, saved))
+
+    def test_equal_content_nested_list_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_container_identity, verify_factory_container_identity,
+            verify_factory_metadata_tree, freeze_factory_metadata_tree,
+        )
+        root = {"nested": ["same"]}
+        saved = snapshot_factory_container_identity(root)
+        structural = freeze_factory_metadata_tree(root)
+        root["nested"] = ["same"]
+        self.assertTrue(verify_factory_metadata_tree(root, structural))
+        self.assertFalse(verify_factory_container_identity(root, saved))
+
+    def test_split_shared_alias_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        shared = ["equal"]
+        root = {"a": shared, "b": shared}
+        saved = snapshot_factory_container_identity(root)
+        root["b"] = ["equal"]
+        self.assertFalse(verify_factory_container_identity(root, saved))
+
+    def test_replaced_keyword_default_nested_container_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_container_identities,
+            verify_factory_stream_container_identities,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = fn.__kwdefaults__
+        try:
+            fn.__kwdefaults__ = {"options": {"rules": ["safe"]}}
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            saved = snapshot_factory_stream_container_identities(code)
+            self.assertIsNotNone(saved)
+            fn.__kwdefaults__["options"]["rules"] = ["safe"]
+            self.assertFalse(verify_factory_stream_container_identities(code, saved))
+        finally:
+            fn.__kwdefaults__ = original
+
+    def test_factory_probe_equal_content_container_swap_denied(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v121_nested = {"items": ["safe"]}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v121_nested["items"] = ["safe"]
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v121_nested
+
+
+class ExactFloatMetadataV122Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_finite_float_snapshot_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"numbers": [1.25, -0.0, 0.0]}
+        saved = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_metadata_tree(value, saved))
+
+    def test_signed_zero_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        values = {"zero": -0.0}
+        saved = freeze_factory_metadata_tree(values)
+        values["zero"] = 0.0
+        self.assertEqual(-0.0, values["zero"])
+        self.assertFalse(verify_factory_metadata_tree(values, saved))
+
+    def test_nonfinite_float_metadata_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for invalid in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=str(invalid)):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": invalid}))
+
+    def test_nested_function_annotation_float_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_factory_stream_dispatch, snapshot_factory_stream_method_code,
+            snapshot_factory_stream_method_metadata,
+            snapshot_factory_nested_method_metadata,
+            verify_factory_nested_method_metadata,
+        )
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = dict(fn.__annotations__)
+        try:
+            fn.__annotations__["pp_v122_float"] = {"zero": -0.0}
+            code = snapshot_factory_stream_method_code(
+                snapshot_factory_stream_dispatch(runner))
+            metadata = snapshot_factory_stream_method_metadata(code)
+            nested = snapshot_factory_nested_method_metadata(metadata)
+            self.assertIsNotNone(nested)
+            fn.__annotations__["pp_v122_float"]["zero"] = 0.0
+            self.assertFalse(verify_factory_nested_method_metadata(metadata, nested))
+        finally:
+            fn.__annotations__.clear()
+            fn.__annotations__.update(original)
+
+    def test_factory_probe_signed_zero_change_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v122_float = {"zero": -0.0}
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v122_float["zero"] = 0.0
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v122_float
+
+
+class MutableByteBufferContinuityV123Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_authentic_mutable_buffer_is_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        value = {"buffer": bytearray(b"safe")}
+        snapshot = freeze_factory_metadata_tree(value)
+        identity = snapshot_factory_container_identity(value)
+        self.assertIsNotNone(snapshot)
+        self.assertIsNotNone(identity)
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+        self.assertTrue(verify_factory_container_identity(value, identity))
+
+    def test_in_place_bytearray_write_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"buffer": bytearray(b"safe")}
+        snapshot = freeze_factory_metadata_tree(value)
+        value["buffer"][0] = ord("f")
+        self.assertFalse(verify_factory_metadata_tree(value, snapshot))
+
+    def test_equal_content_bytearray_replacement_is_denied(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_factory_container_identity, verify_factory_container_identity,
+        )
+        value = {"buffer": bytearray(b"safe")}
+        snapshot = freeze_factory_metadata_tree(value)
+        identity = snapshot_factory_container_identity(value)
+        value["buffer"] = bytearray(b"safe")
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+        self.assertFalse(verify_factory_container_identity(value, identity))
+
+    def test_large_buffers_and_memoryviews_fail_closed(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"buffer": bytearray(65537)}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"buffer": memoryview(bytearray(b"safe"))}))
+
+    def test_factory_probe_bytearray_mutation_is_denied(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        fn.pp_v123_buffer = bytearray(b"safe")
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v123_buffer[0] = ord("f")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            del fn.pp_v123_buffer
+
+
+class UnorderedCollectionQuarantineV124Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_authentic_supported_containers_remain_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"ordered": ["safe", {"key": "value"}]}
+        frozen = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(frozen)
+        self.assertTrue(verify_factory_metadata_tree(metadata, frozen))
+
+    def test_mutable_set_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree({"set": {"safe"}}))
+
+    def test_frozenset_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"unordered": frozenset(("safe", "fixed"))}))
+
+    def test_nested_unordered_containers_are_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        metadata = {"layers": [{"hidden": {7}}]}
+        self.assertIsNone(freeze_factory_metadata_tree(metadata))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"layers": [{"hidden": frozenset({7})}]}))
+
+    def test_factory_probe_injecting_set_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v124_unordered = {1, 2}
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v124_unordered"):
+                del fn.pp_v124_unordered
+
+
+class MutableStdlibContainerQuarantineV125Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_builtin_metadata_remains_supported(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"history": ["safe", {"revision": 125}]}
+        snapshot = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+
+    def test_mutable_deque_and_array_are_quarantined(self):
+        import array
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"deque": collections.deque(("safe",))}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"array": array.array("B", [1, 2, 3])}))
+
+    def test_mapping_proxy_and_mapping_subclasses_are_quarantined(self):
+        import collections
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (
+            types.MappingProxyType({"safe": True}),
+            collections.defaultdict(list, {"safe": [1]}),
+            collections.OrderedDict((("safe", 1),)),
+            collections.Counter({"safe": 1}),
+        )
+        for value in candidates:
+            with self.subTest(container=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_user_collections_nested_in_metadata_are_quarantined(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": collections.UserDict({"safe": 1})}]}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": collections.UserList(["safe"])}]}))
+
+    def test_first_factory_call_injecting_deque_fails_closed(self):
+        import collections
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v125_deque = collections.deque(["forged"])
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v125_deque"):
+                del fn.pp_v125_deque
+
+
+class MutableObjectAndStreamQuarantineV126Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_supported_exact_builtin_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        value = {"ordered": [{"state": "safe"}, bytearray(b"verified")]}
+        saved = freeze_factory_metadata_tree(value)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_metadata_tree(value, saved))
+
+    def test_bytesio_and_stringio_metadata_are_quarantined(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for stream in (io.BytesIO(b"safe"), io.StringIO("safe")):
+            with self.subTest(stream_type=type(stream).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+                stream.close()
+
+    def test_simple_namespace_and_chainmap_are_quarantined(self):
+        import collections
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for holder in (types.SimpleNamespace(state="safe"),
+                       collections.ChainMap({"state": "safe"})):
+            with self.subTest(holder_type=type(holder).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"holder": holder}))
+
+    def test_nested_userstring_is_quarantined(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        metadata = {"nested": [{"value": collections.UserString("safe")}]}
+        self.assertIsNone(freeze_factory_metadata_tree(metadata))
+
+    def test_first_factory_call_injecting_stream_fails_closed(self):
+        import io
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v126_stream = io.StringIO("redirected")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v126_stream"):
+                fn.pp_v126_stream.close()
+                del fn.pp_v126_stream
+
+
+class MutableRuntimeReferenceQuarantineV127Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_supported_exact_builtin_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"nested": [{"value": "safe"}, bytearray(b"safe")]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_module_and_closure_cell_metadata_are_quarantined(self):
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        module = types.ModuleType("pp_v127_sample")
+        def capture(value):
+            return lambda: value
+        cell = capture("safe").__closure__[0]
+        self.assertIs(type(cell), types.CellType)
+        self.assertIsNone(freeze_factory_metadata_tree({"module": module}))
+        self.assertIsNone(freeze_factory_metadata_tree({"cell": cell}))
+
+    def test_live_weak_reference_and_proxy_are_quarantined(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            pass
+        target = Target()
+        candidates = (weakref.ref(target), weakref.proxy(target))
+        for value in candidates:
+            with self.subTest(reference_type=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"ref": value}))
+
+    def test_nested_callable_weak_proxy_is_quarantined(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class CallableTarget:
+            def __call__(self):
+                return "safe"
+        target = CallableTarget()
+        value = weakref.proxy(target)
+        self.assertIs(type(value), weakref.CallableProxyType)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"callable_proxy": value}]}))
+
+    def test_first_factory_call_injecting_module_fails_closed(self):
+        import types
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v127_module = types.ModuleType("forged_runtime")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v127_module"):
+                del fn.pp_v127_module
+
+
+class ExecutionStateRuntimeQuarantineV128Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_builtin_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"nested": [{"value": "safe"}, bytearray(b"safe")]}
+        frozen = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(frozen)
+        self.assertTrue(verify_factory_metadata_tree(metadata, frozen))
+
+    def test_active_frame_is_quarantined(self):
+        import inspect
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        frame = inspect.currentframe()
+        try:
+            self.assertIsNotNone(frame)
+            self.assertIsNone(freeze_factory_metadata_tree({"frame": frame}))
+        finally:
+            del frame
+
+    def test_traceback_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        try:
+            raise ValueError("synthetic-v128")
+        except ValueError as exc:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"traceback": exc.__traceback__}]}))
+
+    def test_generator_and_coroutine_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        def generator():
+            yield "safe"
+        async def coroutine():
+            return "safe"
+        gen = generator()
+        coro = coroutine()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"generator": gen}))
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"coroutine": coro}]}))
+        finally:
+            gen.close()
+            coro.close()
+
+    def test_async_generator_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        async def generator():
+            yield "safe"
+        gen = generator()
+        self.assertIsNone(freeze_factory_metadata_tree({"async_generator": gen}))
+
+    def test_factory_probe_injecting_generator_fails_closed(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def generator():
+            yield "unsafe"
+        gen = generator()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v128_generator = gen
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v128_generator"):
+                del fn.pp_v128_generator
+            gen.close()
+
+
+class BuiltinContainerSubclassQuarantineV129Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_container_metadata_remains_supported(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"nested": [("safe", 129), bytearray(b"safe")]}
+        frozen = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(frozen)
+        self.assertTrue(verify_factory_metadata_tree(metadata, frozen))
+
+    def test_dict_and_list_subclasses_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowDict(dict):
+            pass
+        class ShadowList(list):
+            pass
+        for value in (ShadowDict(state="safe"), ShadowList(["safe"])):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_tuple_and_bytearray_subclasses_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowTuple(tuple):
+            pass
+        class ShadowBuffer(bytearray):
+            pass
+        for value in (ShadowTuple(("safe",)), ShadowBuffer(b"safe")):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"value": value}]}))
+
+    def test_unordered_collection_subclasses_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowSet(set):
+            pass
+        class ShadowFrozenSet(frozenset):
+            pass
+        for value in (ShadowSet(["safe"]), ShadowFrozenSet(["safe"])):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_deque_array_and_stream_subclasses_are_quarantined(self):
+        import array
+        import collections
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowDeque(collections.deque):
+            pass
+        class ShadowArray(array.array):
+            pass
+        class ShadowStream(io.StringIO):
+            pass
+        values = (ShadowDeque(["safe"]), ShadowArray("B", [1]),
+                  ShadowStream("safe"))
+        try:
+            for value in values:
+                with self.subTest(kind=type(value).__name__):
+                    self.assertIsNone(freeze_factory_metadata_tree(
+                        {"nested": [{"value": value}]}))
+        finally:
+            values[-1].close()
+
+    def test_container_subclass_hooks_not_executed(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileList(list):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __eq__(self, other):
+                raise AssertionError("equality hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"value": HostileList(["safe"])}))
+
+    def test_factory_probe_injecting_dict_subclass_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        class ShadowDict(dict):
+            pass
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v129_subclass = ShadowDict(state="forged")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v129_subclass"):
+                del fn.pp_v129_subclass
+
+
+class ExceptionAndBoundMethodQuarantineV130Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_is_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [("safe", 130), {"result": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_exception_instance_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        exc = ValueError("before")
+        self.assertIsNone(freeze_factory_metadata_tree({"error": exc}))
+        exc.args = ("after",)
+        self.assertIsNone(freeze_factory_metadata_tree({"error": exc}))
+
+    def test_nested_exception_with_traceback_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        try:
+            raise RuntimeError("v130")
+        except RuntimeError as exc:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"error": exc}]}))
+
+    def test_custom_exception_subclass_rejected_without_hooks(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileError(Exception):
+            def __getattribute__(self, key):
+                raise AssertionError("exception attribute hook executed")
+            def __str__(self):
+                raise AssertionError("exception conversion executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"exception": HostileError("safe")}))
+
+    def test_python_bound_method_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class MutableReceiver:
+            def __init__(self):
+                self.state = "before"
+            def check(self):
+                return self.state
+        receiver = MutableReceiver()
+        bound = receiver.check
+        self.assertIsNone(freeze_factory_metadata_tree({"bound": bound}))
+        receiver.state = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"bound": bound}))
+
+    def test_builtin_bound_method_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        holder = []
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"method": holder.append}]}))
+
+    def test_factory_probe_injecting_exception_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v130_exception = RuntimeError("forged")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v130_exception"):
+                del fn.pp_v130_exception
+
+
+class ScalarSubclassMetadataQuarantineV131Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_scalar_metadata_remains_supported(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"values": ["safe", b"safe", 131, 0.125, True, None]}
+        saved = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_metadata_tree(metadata, saved))
+
+    def test_string_subclass_with_mutable_state_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowString(str):
+            pass
+        value = ShadowString("safe")
+        value.audit_state = "before"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+        value.audit_state = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_bytes_subclass_is_rejected_when_nested(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowBytes(bytes):
+            pass
+        value = ShadowBytes(b"safe")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": value}]}))
+
+    def test_integer_subclass_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowInt(int):
+            pass
+        value = ShadowInt(131)
+        value.flag = "mutable"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_float_subclass_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowFloat(float):
+            pass
+        value = ShadowFloat(1.25)
+        value.flag = "mutable"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_hostile_scalar_subclass_hooks_are_not_invoked(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileString(str):
+            def __eq__(self, other):
+                raise AssertionError("comparison hook executed")
+            def __str__(self):
+                raise AssertionError("conversion hook executed")
+            def __hash__(self):
+                raise AssertionError("hash hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [HostileString("safe")]}))
+
+    def test_factory_probe_injecting_scalar_subclass_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        class ShadowInt(int):
+            pass
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v131_scalar = ShadowInt(131)
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v131_scalar"):
+                del fn.pp_v131_scalar
+
+
+class CallableAndContextQuarantineV132Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [132, "safe", {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_partial_keyword_mutation_is_quarantined(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        def target(*, state):
+            return state
+        wrapped = functools.partial(target, state="before")
+        self.assertIsNone(freeze_factory_metadata_tree({"partial": wrapped}))
+        wrapped.keywords["state"] = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"partial": wrapped}))
+
+    def test_partial_subclass_is_quarantined(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowPartial(functools.partial):
+            pass
+        value = ShadowPartial(str, 132)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": value}]}))
+
+    def test_partialmethod_is_quarantined(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        value = functools.partialmethod(str.replace, "a", "b")
+        self.assertIsNone(freeze_factory_metadata_tree({"partialmethod": value}))
+
+    def test_context_and_contextvar_are_quarantined(self):
+        import contextvars
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = contextvars.copy_context()
+        variable = contextvars.ContextVar("v132_state")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"variable": variable}))
+
+    def test_live_context_token_is_quarantined(self):
+        import contextvars
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        variable = contextvars.ContextVar("v132_token")
+        token = variable.set("safe")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"token": token}))
+        finally:
+            variable.reset(token)
+
+    def test_factory_probe_injecting_partial_fails_closed(self):
+        import functools
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v132_partial = functools.partial(str, 132)
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v132_partial"):
+                del fn.pp_v132_partial
+
+
+class IteratorStateQuarantineV133Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"history": [("safe", 133), {"verified": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_list_and_tuple_iterator_rejected_before_and_after_next(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for source in ([1, 2], (1, 2)):
+            iterator = iter(source)
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+            self.assertEqual(next(iterator), 1)
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+
+    def test_dictionary_keys_values_and_set_iterators_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        values = (iter({"a": 1}), iter({"a": 1}.keys()),
+                  iter({"a": 1}.values()), iter({1, 2}),
+                  iter(frozenset((1, 2))))
+        for iterator in values:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"iterator": iterator}]}))
+
+    def test_text_bytes_range_and_buffer_iterators_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        values = (iter("a"), iter(b"a"), iter(bytearray(b"a")),
+                  iter(range(3)), iter(memoryview(b"a")))
+        for iterator in values:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"iterator": iterator}))
+
+    def test_adaptor_iterators_rejected_without_consumption(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        touched = []
+        def conversion(value):
+            touched.append(value)
+            return str(value)
+        values = (enumerate(("a",)), zip(("a",), ("b",)),
+                  map(conversion, ("a",)), filter(conversion, ("a",)),
+                  reversed(("a",)))
+        for iterator in values:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [iterator]}))
+        self.assertEqual(touched, [])
+
+    def test_deque_and_callable_sentinel_iterators_rejected(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        calls = []
+        def producer():
+            calls.append("called")
+            return "value"
+        values = (iter(collections.deque(("a",))),
+                  iter(producer, "stop"))
+        for iterator in values:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"iterator": iterator}))
+        self.assertEqual(calls, [])
+
+    def test_first_factory_probe_injecting_iterator_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        iterator = iter([1, 2])
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v133_iterator = iterator
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v133_iterator"):
+                del fn.pp_v133_iterator
+
+
+class ItertoolsExecutionStateQuarantineV134Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(134, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_counter_and_cycle_are_rejected_after_advancement(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for iterator in (itertools.count(), itertools.cycle((1, 2))):
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+            next(iterator)
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+
+    def test_chain_islice_and_repeat_rejected_nested(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (itertools.chain((1,), (2,)),
+                      itertools.islice((1, 2), 1),
+                      itertools.repeat("safe", 2))
+        for iterator in candidates:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"iterator": iterator}]}))
+
+    def test_callback_iterators_are_rejected_without_invocation(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        called = []
+        def predicate(value):
+            called.append(value)
+            return True
+        def combine(left, right):
+            called.append((left, right))
+            return left + right
+        candidates = (
+            itertools.dropwhile(predicate, (1, 2)),
+            itertools.takewhile(predicate, (1, 2)),
+            itertools.filterfalse(predicate, (1, 2)),
+            itertools.accumulate((1, 2), combine),
+            itertools.starmap(combine, ((1, 2),)),
+            itertools.groupby((1, 2), key=predicate),
+        )
+        for iterator in candidates:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"iterator": iterator}))
+        self.assertEqual(called, [])
+
+    def test_combinatoric_iterators_are_rejected(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (
+            itertools.product((1, 2), repeat=2),
+            itertools.permutations((1, 2)),
+            itertools.combinations((1, 2), 1),
+            itertools.combinations_with_replacement((1, 2), 1),
+            itertools.zip_longest((1,), (2,)),
+            itertools.pairwise((1, 2)),
+            itertools.compress((1, 2), (1, 0)),
+        )
+        for iterator in candidates:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [iterator]}))
+
+    def test_tee_cursor_is_rejected_without_consumption(self):
+        import itertools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        called = []
+        def producer():
+            called.append("consumed")
+            yield 1
+        left, right = itertools.tee(producer())
+        self.assertIsNone(freeze_factory_metadata_tree({"left": left}))
+        self.assertIsNone(freeze_factory_metadata_tree({"right": right}))
+        self.assertEqual(called, [])
+
+    def test_factory_probe_injecting_count_fails_closed(self):
+        import itertools
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        iterator = itertools.count()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v134_iterator = iterator
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v134_iterator"):
+                del fn.pp_v134_iterator
+
+
+class DescriptorMetadataQuarantineV135Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(135, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_property_and_property_subclass_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowProperty(property):
+            pass
+        def getter(obj):
+            return "safe"
+        for descriptor in (property(getter), ShadowProperty(getter)):
+            with self.subTest(kind=type(descriptor).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"descriptor": descriptor}]}))
+
+    def test_staticmethod_and_classmethod_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        def target(*args):
+            return args
+        for descriptor in (staticmethod(target), classmethod(target)):
+            with self.subTest(kind=type(descriptor).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"descriptor": descriptor}))
+
+    def test_cached_property_rejected_without_getter_execution(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        calls = []
+        def getter(obj):
+            calls.append("called")
+            return 135
+        descriptor = functools.cached_property(getter)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [descriptor]}))
+        self.assertEqual(calls, [])
+
+    def test_singledispatchmethod_rejected_without_dispatch(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        calls = []
+        def target(self, arg):
+            calls.append(arg)
+            return arg
+        descriptor = functools.singledispatchmethod(target)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"descriptor": descriptor}))
+        self.assertEqual(calls, [])
+
+    def test_builtin_descriptors_quarantined(self):
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Slotted:
+            __slots__ = ("value",)
+        candidates = (
+            (str.upper, types.MethodDescriptorType),
+            (object.__str__, types.WrapperDescriptorType),
+            (Slotted.value, types.MemberDescriptorType),
+            (int.real, types.GetSetDescriptorType),
+        )
+        for descriptor, expected_type in candidates:
+            with self.subTest(kind=expected_type.__name__):
+                self.assertIs(type(descriptor), expected_type)
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"descriptor": descriptor}]}))
+
+    def test_factory_probe_injecting_property_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        descriptor = property(lambda obj: "forged")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v135_descriptor = descriptor
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v135_descriptor"):
+                del fn.pp_v135_descriptor
+
+
+class WeakLifecycleMetadataQuarantineV136Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(136, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_weak_key_dictionary_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        holder = weakref.WeakKeyDictionary()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"weak_keys": holder}]}))
+
+    def test_weak_value_dictionary_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        holder = weakref.WeakValueDictionary()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"weak_values": holder}))
+
+    def test_weak_set_and_subclass_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowWeakSet(weakref.WeakSet):
+            pass
+        for holder in (weakref.WeakSet(), ShadowWeakSet()):
+            with self.subTest(kind=type(holder).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [holder]}))
+
+    def test_weak_method_rejected_before_target_collection(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            def check(self):
+                return "safe"
+        target = Target()
+        bound = weakref.WeakMethod(target.check)
+        self.assertIsNone(freeze_factory_metadata_tree({"weak_method": bound}))
+        self.assertIsNotNone(bound())
+
+    def test_finalizer_rejected_without_callback_execution(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            pass
+        callback_calls = []
+        target = Target()
+        finalizer = weakref.finalize(target, callback_calls.append, "called")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"finalizer": finalizer}]}))
+            self.assertEqual(callback_calls, [])
+        finally:
+            finalizer.detach()
+
+    def test_factory_probe_injecting_weak_collection_fails_closed(self):
+        import weakref
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        holder = weakref.WeakValueDictionary()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v136_weak_values = holder
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v136_weak_values"):
+                del fn.pp_v136_weak_values
+
+
+class IOResourceMetadataQuarantineV137Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(137, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_raw_file_io_is_rejected(self):
+        import io
+        from tempfile import TemporaryFile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        with TemporaryFile(mode="w+b") as handle:
+            self.assertIs(type(handle), io.BufferedRandom)
+            self.assertIsNone(freeze_factory_metadata_tree({"handle": handle}))
+
+    def test_text_file_io_is_rejected_when_nested(self):
+        from tempfile import TemporaryFile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        with TemporaryFile(mode="w+t", encoding="utf-8") as handle:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"text_stream": handle}]}))
+
+    def test_buffered_reader_and_writer_are_rejected(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        reader = io.BufferedReader(io.BytesIO(b"safe"))
+        writer = io.BufferedWriter(io.BytesIO())
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
+            self.assertIsNone(freeze_factory_metadata_tree({"writer": writer}))
+        finally:
+            reader.close()
+            writer.close()
+
+    def test_custom_iobase_subclass_rejected_without_hooks(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileIO(io.IOBase):
+            def readable(self):
+                raise AssertionError("readable hook executed")
+            def read(self, *args):
+                raise AssertionError("read hook executed")
+            def __iter__(self):
+                raise AssertionError("iterator hook executed")
+        stream = HostileIO()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [stream]}))
+        finally:
+            stream.close()
+
+    def test_io_state_changes_do_not_bypass_quarantine(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stream = io.BytesIO(b"before")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+            stream.seek(0)
+            stream.write(b"after!")
+            self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+        finally:
+            stream.close()
+        self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+
+    def test_factory_probe_injecting_buffered_io_fails_closed(self):
+        import io
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        handle = io.BufferedReader(io.BytesIO(b"forged"))
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v137_io = handle
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v137_io"):
+                del fn.pp_v137_io
+            handle.close()
+
+
+class SynchronizationStateQuarantineV138Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(138, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_lock_rejected_before_and_during_acquisition(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        lock = threading.Lock()
+        self.assertIsNone(freeze_factory_metadata_tree({"lock": lock}))
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"lock": lock}))
+        finally:
+            lock.release()
+
+    def test_rlock_rejected_when_nested(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        lock = threading.RLock()
+        with lock:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"rlock": lock}]}))
+
+    def test_event_rejected_before_and_after_signal(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        event = threading.Event()
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+        event.set()
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+
+    def test_condition_and_semaphores_rejected(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (threading.Condition(), threading.Semaphore(2),
+                      threading.BoundedSemaphore(2))
+        for value in candidates:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"primitive": value}]}))
+
+    def test_barrier_and_subclass_rejected_without_wait(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowEvent(threading.Event):
+            def wait(self, *args, **kwargs):
+                raise AssertionError("wait invoked")
+            def is_set(self):
+                raise AssertionError("is_set invoked")
+        barrier = threading.Barrier(2)
+        event = ShadowEvent()
+        self.assertIsNone(freeze_factory_metadata_tree({"barrier": barrier}))
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+
+    def test_factory_probe_injecting_event_fails_closed(self):
+        import threading
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        event = threading.Event()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v138_event = event
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v138_event"):
+                del fn.pp_v138_event
+
+
+class AsyncSynchronizationStateQuarantineV139Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(139, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_async_lock_is_quarantined_without_acquisition(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        lock = asyncio.Lock()
+        self.assertFalse(lock.locked())
+        self.assertIsNone(freeze_factory_metadata_tree({"lock": lock}))
+        self.assertFalse(lock.locked())
+
+    def test_async_event_rejected_before_and_after_set(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        event = asyncio.Event()
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+        event.set()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"event": event}]}))
+
+    def test_async_condition_semaphores_and_barrier_rejected(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (asyncio.Condition(), asyncio.Semaphore(2),
+                      asyncio.BoundedSemaphore(2), asyncio.Barrier(2))
+        for value in candidates:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"primitive": value}]}))
+
+    def test_async_queue_variants_rejected_before_and_after_put(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for queue_type in (asyncio.Queue, asyncio.PriorityQueue,
+                           asyncio.LifoQueue):
+            queue = queue_type()
+            with self.subTest(kind=queue_type.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"queue": queue}))
+                queue.put_nowait(139)
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"queue": queue}))
+                self.assertEqual(queue.qsize(), 1)
+
+    def test_subclasses_are_quarantined_without_custom_hooks(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileQueue(asyncio.Queue):
+            def get_nowait(self):
+                raise AssertionError("queue hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        queue = HostileQueue()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [queue]}))
+
+    def test_factory_probe_injecting_async_event_fails_closed(self):
+        import asyncio
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        event = asyncio.Event()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v139_async_event = event
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v139_async_event"):
+                del fn.pp_v139_async_event
+
+
+class FutureAndTaskStateQuarantineV140Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(140, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_async_future_rejected_before_and_after_completion(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        async def verify():
+            future = asyncio.get_running_loop().create_future()
+            self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+            self.assertFalse(future.done())
+            future.set_result("complete")
+            self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+        asyncio.run(verify())
+
+    def test_async_task_rejected_without_execution_by_snapshot(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        executed = []
+        async def worker():
+            executed.append("executed")
+            return "complete"
+        async def verify():
+            task = asyncio.create_task(worker())
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"task": task}]}))
+            self.assertEqual(executed, [])
+            self.assertEqual(await task, "complete")
+            self.assertIsNone(freeze_factory_metadata_tree({"task": task}))
+        asyncio.run(verify())
+
+    def test_concurrent_future_rejected_before_and_after_result(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        future = concurrent.futures.Future()
+        self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+        self.assertFalse(future.done())
+        future.set_result("complete")
+        self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+
+    def test_cancelled_future_and_future_subclass_rejected(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowFuture(concurrent.futures.Future):
+            pass
+        for future in (concurrent.futures.Future(), ShadowFuture()):
+            self.assertTrue(future.cancel())
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [future]}))
+
+    def test_hostile_future_hooks_are_not_invoked(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileFuture(concurrent.futures.Future):
+            def done(self):
+                raise AssertionError("done hook executed")
+            def result(self, *args, **kwargs):
+                raise AssertionError("result hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        future = HostileFuture()
+        self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+
+    def test_factory_probe_injecting_future_fails_closed(self):
+        import concurrent.futures
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        future = concurrent.futures.Future()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v140_future = future
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v140_future"):
+                del fn.pp_v140_future
+
+
+class MutableStdlibSubclassClosureV141Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(141, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_defaultdict_ordereddict_and_counter_subclasses_rejected(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowDefaultDict(collections.defaultdict):
+            pass
+        class ShadowOrderedDict(collections.OrderedDict):
+            pass
+        class ShadowCounter(collections.Counter):
+            pass
+        values = (ShadowDefaultDict(list), ShadowOrderedDict(), ShadowCounter())
+        for value in values:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"value": value}]}))
+
+    def test_user_collection_subclasses_rejected(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowUserDict(collections.UserDict):
+            pass
+        class ShadowUserList(collections.UserList):
+            pass
+        class ShadowChainMap(collections.ChainMap):
+            pass
+        class ShadowUserString(collections.UserString):
+            pass
+        values = (ShadowUserDict(), ShadowUserList(),
+                  ShadowChainMap({}), ShadowUserString("safe"))
+        for value in values:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"value": value}))
+
+    def test_module_and_namespace_subclasses_rejected(self):
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowModule(types.ModuleType):
+            pass
+        class ShadowNamespace(types.SimpleNamespace):
+            pass
+        for value in (ShadowModule("v141"), ShadowNamespace(state="safe")):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [value]}))
+
+    def test_weak_reference_subclass_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            pass
+        class ShadowRef(weakref.ref):
+            pass
+        target = Target()
+        value = ShadowRef(target)
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+        self.assertIs(value(), target)
+
+    def test_hostile_userlist_hooks_are_not_invoked(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileList(collections.UserList):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __eq__(self, other):
+                raise AssertionError("equality hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [HostileList(["safe"])]}))
+
+    def test_factory_probe_injecting_module_subclass_fails_closed(self):
+        import types
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        class ShadowModule(types.ModuleType):
+            pass
+        payload = ShadowModule("v141_forged")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v141_module = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v141_module"):
+                del fn.pp_v141_module
+
+
+class ThreadExecutorRuntimeQuarantineV142Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(142, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_thread_rejected_without_starting(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        worker = threading.Thread(target=lambda: None)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(freeze_factory_metadata_tree({"thread": worker}))
+        self.assertFalse(worker.is_alive())
+
+    def test_timer_and_thread_subclasses_are_rejected(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowThread(threading.Thread):
+            pass
+        for worker in (threading.Timer(60, lambda: None), ShadowThread()):
+            with self.subTest(kind=type(worker).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"thread": worker}]}))
+
+    def test_thread_local_mutation_and_subclass_rejected(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowLocal(threading.local):
+            pass
+        for value in (threading.local(), ShadowLocal()):
+            value.state = "before"
+            self.assertIsNone(freeze_factory_metadata_tree({"local": value}))
+            value.state = "after"
+            self.assertIsNone(freeze_factory_metadata_tree({"local": value}))
+
+    def test_executor_and_subclass_rejected_without_submitting_work(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowExecutor(concurrent.futures.Executor):
+            pass
+        for value in (concurrent.futures.Executor(), ShadowExecutor()):
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [value]}))
+
+    def test_thread_pool_executor_rejected_before_and_after_shutdown(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"executor": executor}))
+        finally:
+            executor.shutdown(wait=True)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"executor": executor}))
+
+    def test_factory_probe_injecting_thread_local_fails_closed(self):
+        import threading
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = threading.local()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v142_local = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v142_local"):
+                del fn.pp_v142_local
+
+
+class ThreadSafeQueueStateQuarantineV143Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(143, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_queue_rejected_before_and_after_enqueue(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        pending = queue.Queue()
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        pending.put_nowait(143)
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        self.assertEqual(pending.get_nowait(), 143)
+        pending.task_done()
+
+    def test_simple_queue_rejected_before_and_after_enqueue(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        pending = queue.SimpleQueue()
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        pending.put(143)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"queue": pending}]}))
+        self.assertEqual(pending.get_nowait(), 143)
+
+    def test_priority_and_lifo_queue_rejected(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for kind in (queue.PriorityQueue, queue.LifoQueue):
+            pending = kind()
+            with self.subTest(kind=kind.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+                pending.put_nowait(143)
+                self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+                self.assertEqual(pending.get_nowait(), 143)
+                pending.task_done()
+
+    def test_queue_subclasses_rejected_without_overridden_hooks(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileQueue(queue.Queue):
+            def qsize(self):
+                raise AssertionError("qsize invoked")
+            def get(self, *args, **kwargs):
+                raise AssertionError("get invoked")
+            def __repr__(self):
+                raise AssertionError("repr invoked")
+        pending = HostileQueue()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"queue": pending}]}))
+
+    def test_queue_quarantine_does_not_change_item_or_task_state(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        pending = queue.Queue()
+        pending.put_nowait("safe")
+        before_items = pending.qsize()
+        before_tasks = pending.unfinished_tasks
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        self.assertEqual(pending.qsize(), before_items)
+        self.assertEqual(pending.unfinished_tasks, before_tasks)
+        pending.get_nowait()
+        pending.task_done()
+
+    def test_factory_probe_injecting_queue_fails_closed(self):
+        import queue
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = queue.SimpleQueue()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v143_queue = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v143_queue"):
+                del fn.pp_v143_queue
+
+
+class LoggingRuntimeStateQuarantineV144Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(144, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_logger_rejected_before_and_after_level_change(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        logger = logging.Logger("v144", level=logging.WARNING)
+        self.assertIsNone(freeze_factory_metadata_tree({"logger": logger}))
+        logger.setLevel(logging.DEBUG)
+        self.assertIsNone(freeze_factory_metadata_tree({"logger": logger}))
+
+    def test_handler_rejected_without_emitting_logs(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileHandler(logging.Handler):
+            def emit(self, record):
+                raise AssertionError("emit hook executed")
+        handler = HostileHandler()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"handler": handler}]}))
+        finally:
+            handler.close()
+
+    def test_filter_and_filter_subclass_rejected(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileFilter(logging.Filter):
+            def filter(self, record):
+                raise AssertionError("filter hook executed")
+        for value in (logging.Filter("v144"), HostileFilter("v144")):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_record_rejected_before_and_after_message_mutation(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        record = logging.LogRecord("v144", logging.INFO, "safe.py", 1,
+                                   "before", (), None)
+        self.assertIsNone(freeze_factory_metadata_tree({"record": record}))
+        record.msg = "after"
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"record": record}]}))
+
+    def test_formatter_subclass_rejected_without_formatting(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileFormatter(logging.Formatter):
+            def format(self, record):
+                raise AssertionError("format hook executed")
+        for value in (logging.Formatter("%(message)s"), HostileFormatter()):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"formatter": value}))
+
+    def test_factory_probe_injecting_logger_fails_closed(self):
+        import logging
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = logging.Logger("v144_injected")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v144_logger = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v144_logger"):
+                del fn.pp_v144_logger
+
+
+class NetworkRuntimeStateQuarantineV145Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(145, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_unconnected_socket_rejected_before_and_after_close(self):
+        import socket
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        resource = socket.socket()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"socket": resource}))
+        finally:
+            resource.close()
+        self.assertIsNone(freeze_factory_metadata_tree({"socket": resource}))
+
+    def test_socket_subclass_rejected_without_network_hooks(self):
+        import socket
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileSocket(socket.socket):
+            def connect(self, *args, **kwargs):
+                raise AssertionError("connect hook executed")
+            def send(self, *args, **kwargs):
+                raise AssertionError("send hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        resource = HostileSocket()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"socket": resource}]}))
+        finally:
+            resource.close()
+
+    def test_default_selector_rejected_without_select(self):
+        import selectors
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        selector = selectors.DefaultSelector()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"selector": selector}]}))
+        finally:
+            selector.close()
+
+    def test_selector_subclass_rejected_without_registration_hooks(self):
+        import selectors
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileSelector(selectors.SelectSelector):
+            def select(self, *args, **kwargs):
+                raise AssertionError("select hook executed")
+            def register(self, *args, **kwargs):
+                raise AssertionError("register hook executed")
+        selector = HostileSelector()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"selector": selector}))
+        finally:
+            selector.close()
+
+    def test_tls_context_and_subclass_rejected_without_handshake(self):
+        import ssl
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowTLS(ssl.SSLContext):
+            pass
+        for context_type in (ssl.SSLContext, ShadowTLS):
+            context = context_type(ssl.PROTOCOL_TLS_CLIENT)
+            with self.subTest(kind=context_type.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"tls": context}]}))
+                context.check_hostname = False
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"tls": context}))
+
+    def test_factory_probe_injecting_socket_fails_closed(self):
+        import socket
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        resource = socket.socket()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v145_socket = resource
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v145_socket"):
+                del fn.pp_v145_socket
+            resource.close()
+
+
+class ProcessLifecycleStateQuarantineV146Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(146, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_unstarted_multiprocessing_process_rejected(self):
+        import multiprocessing
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        process = multiprocessing.Process(target=lambda: None)
+        self.assertIsNone(process.pid)
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+        self.assertIsNone(process.pid)
+
+    def test_process_subclass_rejected_without_lifecycle_hooks(self):
+        import multiprocessing
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileProcess(multiprocessing.Process):
+            def start(self):
+                raise AssertionError("start hook executed")
+            def join(self, *args, **kwargs):
+                raise AssertionError("join hook executed")
+            def is_alive(self):
+                raise AssertionError("status hook executed")
+        process = HostileProcess()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"process": process}]}))
+
+    def test_spawn_context_process_rejected_without_spawn(self):
+        import multiprocessing
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        process = multiprocessing.get_context("spawn").Process()
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+        self.assertIsNone(process.pid)
+
+    def test_inert_subprocess_subclass_rejected_without_launch(self):
+        import subprocess
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class InertPopen(subprocess.Popen):
+            def __init__(self):
+                self.returncode = None
+            def __del__(self):
+                pass
+            def poll(self):
+                raise AssertionError("poll hook executed")
+            def wait(self, *args, **kwargs):
+                raise AssertionError("wait hook executed")
+        process = InertPopen()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"subprocess": process}]}))
+
+    def test_subprocess_exit_state_mutation_still_rejected(self):
+        import subprocess
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class InertPopen(subprocess.Popen):
+            def __init__(self):
+                self.returncode = None
+            def __del__(self):
+                pass
+        process = InertPopen()
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+        process.returncode = 0
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+
+    def test_factory_probe_injecting_process_fails_closed(self):
+        import multiprocessing
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = multiprocessing.Process()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v146_process = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v146_process"):
+                del fn.pp_v146_process
+
+
+class MockObjectStateQuarantineV147Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(147, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_mock_rejected_before_and_after_call_history_change(self):
+        from unittest.mock import Mock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = Mock()
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+        payload("invoked")
+        self.assertEqual(payload.call_count, 1)
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+        self.assertEqual(payload.call_count, 1)
+
+    def test_magic_and_noncallable_mock_subclasses_rejected(self):
+        from unittest.mock import MagicMock, NonCallableMock, NonCallableMagicMock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for kind in (MagicMock, NonCallableMock, NonCallableMagicMock):
+            with self.subTest(kind=kind.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"mock": kind()}]}))
+
+    def test_async_mock_rejected_without_running_a_coroutine(self):
+        from unittest.mock import AsyncMock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = AsyncMock()
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+        self.assertEqual(payload.await_count, 0)
+        self.assertEqual(payload.call_count, 0)
+
+    def test_property_mock_rejected_without_descriptor_access(self):
+        from unittest.mock import PropertyMock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = PropertyMock(side_effect=AssertionError("descriptor executed"))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"property": payload}]}))
+        self.assertEqual(payload.call_count, 0)
+
+    def test_hostile_mock_subclass_hooks_not_executed(self):
+        from unittest.mock import Mock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileMock(Mock):
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+            def __call__(self, *args, **kwargs):
+                raise AssertionError("call hook executed")
+        payload = HostileMock()
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+
+    def test_factory_probe_injecting_mock_fails_closed(self):
+        from unittest.mock import Mock
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = Mock()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v147_mock = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v147_mock"):
+                del fn.pp_v147_mock
+
+
+class RandomGeneratorStateQuarantineV148Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(148, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_random_rejected_before_and_after_state_advance(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        rng = random.Random(148)
+        self.assertIsNone(freeze_factory_metadata_tree({"random": rng}))
+        before = rng.getstate()
+        rng.random()
+        self.assertNotEqual(before, rng.getstate())
+        self.assertIsNone(freeze_factory_metadata_tree({"random": rng}))
+
+    def test_nested_random_rejected_without_state_advance(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        rng = random.Random(148)
+        before = rng.getstate()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"rng": rng}]}))
+        self.assertEqual(before, rng.getstate())
+
+    def test_random_subclass_rejected_after_attribute_mutation(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowRandom(random.Random):
+            pass
+        rng = ShadowRandom(148)
+        rng.metadata = "before"
+        self.assertIsNone(freeze_factory_metadata_tree({"rng": rng}))
+        rng.metadata = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"rng": rng}))
+
+    def test_system_random_rejected_without_entropy_use(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        rng = random.SystemRandom()
+        self.assertIsNone(freeze_factory_metadata_tree({"random": rng}))
+
+    def test_hostile_random_hooks_are_not_invoked(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileRandom(random.Random):
+            def getstate(self):
+                raise AssertionError("state inspection hook executed")
+            def random(self):
+                raise AssertionError("random hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        rng = HostileRandom(148)
+        self.assertIsNone(freeze_factory_metadata_tree({"rng": rng}))
+
+    def test_factory_probe_injecting_random_fails_closed(self):
+        import random
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = random.Random(148)
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v148_random = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v148_random"):
+                del fn.pp_v148_random
+
+
+class DatabaseResourceStateQuarantineV149Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(149, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_connection_rejected_before_and_after_transaction(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = sqlite3.connect(":memory:")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+            connection.execute("CREATE TABLE sample (value TEXT)")
+            connection.execute("INSERT INTO sample VALUES ('safe')")
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+            connection.rollback()
+        finally:
+            connection.close()
+        self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+
+    def test_cursor_rejected_before_and_after_fetch(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = sqlite3.connect(":memory:")
+        try:
+            cursor = connection.execute("SELECT 149")
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"cursor": cursor}]}))
+            self.assertEqual(cursor.fetchone(), (149,))
+            self.assertIsNone(freeze_factory_metadata_tree({"cursor": cursor}))
+            cursor.close()
+        finally:
+            connection.close()
+
+    def test_connection_subclass_rejected_without_overridden_hooks(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileConnection(sqlite3.Connection):
+            def execute(self, *args, **kwargs):
+                raise AssertionError("execute hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr hook invoked")
+        connection = sqlite3.connect(":memory:", factory=HostileConnection)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"connection": connection}]}))
+        finally:
+            connection.close()
+
+    def test_cursor_subclass_rejected_without_fetching(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileCursor(sqlite3.Cursor):
+            def fetchone(self):
+                raise AssertionError("fetch hook invoked")
+            def execute(self, *args, **kwargs):
+                raise AssertionError("execute hook invoked")
+        connection = sqlite3.connect(":memory:")
+        try:
+            cursor = connection.cursor(factory=HostileCursor)
+            self.assertIsNone(freeze_factory_metadata_tree({"cursor": cursor}))
+            cursor.close()
+        finally:
+            connection.close()
+
+    def test_blob_handle_rejected_without_reading(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("CREATE TABLE sample (value BLOB)")
+            rowid = connection.execute(
+                "INSERT INTO sample VALUES (zeroblob(4))").lastrowid
+            with connection.blobopen("sample", "value", rowid) as blob:
+                before = blob.tell()
+                self.assertIsNone(freeze_factory_metadata_tree({"blob": blob}))
+                self.assertEqual(blob.tell(), before)
+        finally:
+            connection.close()
+
+    def test_factory_probe_injecting_sqlite_connection_fails_closed(self):
+        import sqlite3
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = sqlite3.connect(":memory:")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v149_connection = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v149_connection"):
+                del fn.pp_v149_connection
+            payload.close()
+
+
+class ArchiveHandleStateQuarantineV150Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(150, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_zipfile_rejected_before_and_after_member_write(self):
+        import io
+        import zipfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+            archive.writestr("safe.txt", "safe")
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"zip": archive}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+
+    def test_tarfile_rejected_before_and_after_member_write(self):
+        import io
+        import tarfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree({"tar": archive}))
+            item = tarfile.TarInfo(name="safe.txt")
+            item.size = 4
+            archive.addfile(item, io.BytesIO(b"safe"))
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"tar": archive}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"tar": archive}))
+
+    def test_zipfile_subclass_rejected_without_member_hooks(self):
+        import io
+        import zipfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileZip(zipfile.ZipFile):
+            def namelist(self):
+                raise AssertionError("namelist hook invoked")
+            def read(self, *args, **kwargs):
+                raise AssertionError("read hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr hook invoked")
+        with HostileZip(io.BytesIO(), mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+
+    def test_tarfile_subclass_rejected_without_member_hooks(self):
+        import io
+        import tarfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileTar(tarfile.TarFile):
+            def getmembers(self):
+                raise AssertionError("getmembers hook invoked")
+            def extractall(self, *args, **kwargs):
+                raise AssertionError("extract hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr hook invoked")
+        with HostileTar(fileobj=io.BytesIO(), mode="w") as archive:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"tar": archive}]}))
+
+    def test_archive_quarantine_does_not_change_archive_index(self):
+        import io
+        import zipfile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        with zipfile.ZipFile(io.BytesIO(), mode="w") as archive:
+            archive.writestr("safe.txt", "safe")
+            before = len(archive.filelist)
+            self.assertIsNone(freeze_factory_metadata_tree({"zip": archive}))
+            self.assertEqual(len(archive.filelist), before)
+
+    def test_factory_probe_injecting_zipfile_fails_closed(self):
+        import io
+        import zipfile
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = zipfile.ZipFile(io.BytesIO(), mode="w")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v150_zip = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v150_zip"):
+                del fn.pp_v150_zip
+            payload.close()
+
+
+class MIMEMessageStateQuarantineV151Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(151, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_message_rejected_before_and_after_header_mutation(self):
+        from email.message import Message
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        message = Message()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+        message["X-Status"] = "changed"
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+
+    def test_email_message_rejected_before_and_after_payload_change(self):
+        from email.message import EmailMessage
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        message = EmailMessage()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+        message.set_content("Changed payload")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"message": message}]}))
+
+    def test_mime_multipart_and_mime_text_rejected(self):
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for message in (MIMEMultipart(), MIMEText("safe")):
+            with self.subTest(kind=type(message).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"message": message}]}))
+
+    def test_message_subclass_rejected_without_instance_hooks(self):
+        from email.message import Message
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileMessage(Message):
+            def __getitem__(self, key):
+                raise AssertionError("header access hook executed")
+            def as_string(self, *args, **kwargs):
+                raise AssertionError("serialization hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        message = HostileMessage()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+
+    def test_quarantine_does_not_change_headers_or_payload(self):
+        from email.message import EmailMessage
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        message = EmailMessage()
+        message["X-Status"] = "safe"
+        message.set_content("safe content")
+        before_headers = list(message.items())
+        before_payload = message.get_payload()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+        self.assertEqual(list(message.items()), before_headers)
+        self.assertEqual(message.get_payload(), before_payload)
+
+    def test_factory_probe_injecting_email_message_fails_closed(self):
+        from email.message import EmailMessage
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = EmailMessage()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v151_email_message = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v151_email_message"):
+                del fn.pp_v151_email_message
+
+
+class ConfigurationStateQuarantineV152Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(152, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_config_parser_rejected_before_and_after_change(self):
+        import configparser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = configparser.ConfigParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser["security"] = {"mode": "hold"}
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser["security"]["mode"] = "deny"
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+
+    def test_raw_parser_and_subclass_rejected(self):
+        import configparser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowParser(configparser.RawConfigParser):
+            pass
+        for parser in (configparser.RawConfigParser(), ShadowParser()):
+            with self.subTest(kind=type(parser).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"parser": parser}]}))
+
+    def test_section_proxy_rejected_without_getting_values(self):
+        import configparser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = configparser.ConfigParser()
+        parser["security"] = {"mode": "deny"}
+        section = parser["security"]
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"section": section}]}))
+        self.assertEqual(section["mode"], "deny")
+
+    def test_argparse_namespace_rejected_before_and_after_mutation(self):
+        import argparse
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        namespace = argparse.Namespace(mode="hold")
+        self.assertIsNone(freeze_factory_metadata_tree({"args": namespace}))
+        namespace.mode = "deny"
+        self.assertIsNone(freeze_factory_metadata_tree({"args": namespace}))
+
+    def test_parser_subclass_rejected_without_parse_hooks(self):
+        import argparse
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileParser(argparse.ArgumentParser):
+            def parse_args(self, *args, **kwargs):
+                raise AssertionError("parse_args executed")
+            def parse_known_args(self, *args, **kwargs):
+                raise AssertionError("parse_known_args executed")
+            def __repr__(self):
+                raise AssertionError("repr executed")
+        parser = HostileParser(add_help=False)
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+
+    def test_factory_probe_injecting_namespace_fails_closed(self):
+        import argparse
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = argparse.Namespace(mode="deny")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v152_namespace = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v152_namespace"):
+                del fn.pp_v152_namespace
+
+
+class HTTPClientSessionQuarantineV153Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(153, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_http_connection_rejected_without_connecting(self):
+        import http.client
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = http.client.HTTPConnection("invalid.example", timeout=1)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+            self.assertIsNone(connection.sock)
+            connection._HTTPConnection__state = "synthetic-changed"
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+        finally:
+            connection.close()
+
+    def test_https_connection_rejected_without_network_access(self):
+        import http.client
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = http.client.HTTPSConnection("invalid.example", timeout=1)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"connection": connection}]}))
+            self.assertIsNone(connection.sock)
+        finally:
+            connection.close()
+
+    def test_request_rejected_before_and_after_header_mutation(self):
+        import urllib.request
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        request = urllib.request.Request("https://invalid.example/")
+        self.assertIsNone(freeze_factory_metadata_tree({"request": request}))
+        request.add_header("X-Test", "changed")
+        self.assertIsNone(freeze_factory_metadata_tree({"request": request}))
+
+    def test_cookie_jar_and_file_backed_subclasses_rejected(self):
+        import http.cookiejar
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for jar in (http.cookiejar.CookieJar(),
+                    http.cookiejar.MozillaCookieJar(),
+                    http.cookiejar.LWPCookieJar()):
+            with self.subTest(kind=type(jar).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"cookies": jar}]}))
+
+    def test_hostile_request_subclass_rejected_without_hooks(self):
+        import urllib.request
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileRequest(urllib.request.Request):
+            def get_header(self, *args, **kwargs):
+                raise AssertionError("header hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        request = HostileRequest("https://invalid.example/")
+        self.assertIsNone(freeze_factory_metadata_tree({"request": request}))
+
+    def test_factory_probe_injecting_cookie_jar_fails_closed(self):
+        import http.cookiejar
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = http.cookiejar.CookieJar()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v153_cookiejar = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v153_cookiejar"):
+                del fn.pp_v153_cookiejar
+
+
+class ContextManagerStateQuarantineV154Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(154, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_exit_stack_rejected_before_and_after_callback_registration(self):
+        import contextlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        callbacks = []
+        stack = contextlib.ExitStack()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"stack": stack}))
+            stack.callback(lambda: callbacks.append("closed"))
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"stack": stack}]}))
+            self.assertEqual(callbacks, [])
+        finally:
+            stack.close()
+        self.assertEqual(callbacks, ["closed"])
+
+    def test_async_exit_stack_rejected_without_running_callbacks(self):
+        import contextlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stack = contextlib.AsyncExitStack()
+        self.assertIsNone(freeze_factory_metadata_tree({"stack": stack}))
+        self.assertEqual(len(stack._exit_callbacks), 0)
+
+    def test_stdout_redirector_rejected_without_entering(self):
+        import contextlib
+        import io
+        import sys
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        target = io.StringIO()
+        redirector = contextlib.redirect_stdout(target)
+        current = sys.stdout
+        self.assertIsNone(freeze_factory_metadata_tree({"redirect": redirector}))
+        self.assertIs(sys.stdout, current)
+
+    def test_stderr_redirector_and_subclasses_rejected(self):
+        import contextlib
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowRedirect(contextlib.redirect_stderr):
+            pass
+        for manager in (contextlib.redirect_stderr(io.StringIO()),
+                        ShadowRedirect(io.StringIO())):
+            with self.subTest(kind=type(manager).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"manager": manager}]}))
+
+    def test_hostile_stack_hooks_are_never_invoked(self):
+        import contextlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileStack(contextlib.ExitStack):
+            def __enter__(self):
+                raise AssertionError("enter executed")
+            def __exit__(self, *args):
+                raise AssertionError("exit executed")
+            def close(self):
+                raise AssertionError("close executed")
+            def __repr__(self):
+                raise AssertionError("repr executed")
+        manager = HostileStack()
+        self.assertIsNone(freeze_factory_metadata_tree({"stack": manager}))
+
+    def test_factory_probe_injecting_exit_stack_fails_closed(self):
+        import contextlib
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = contextlib.ExitStack()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v154_exit_stack = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v154_exit_stack"):
+                del fn.pp_v154_exit_stack
+            payload.close()
+
+
+class XMLTreeStateQuarantineV155Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(155, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_element_rejected_before_and_after_attribute_change(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        element = ET.Element("security", {"decision": "hold"})
+        self.assertIsNone(freeze_factory_metadata_tree({"element": element}))
+        element.set("decision", "deny")
+        self.assertIsNone(freeze_factory_metadata_tree({"element": element}))
+
+    def test_nested_element_rejected_before_and_after_child_mutation(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        element = ET.Element("parent")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"element": element}]}))
+        ET.SubElement(element, "child").text = "changed"
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"element": element}]}))
+
+    def test_element_tree_rejected_before_and_after_root_change(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        tree = ET.ElementTree(ET.Element("original"))
+        self.assertIsNone(freeze_factory_metadata_tree({"tree": tree}))
+        tree._setroot(ET.Element("replacement"))
+        self.assertIsNone(freeze_factory_metadata_tree({"tree": tree}))
+
+    def test_element_subclass_rejected_without_instance_hooks(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileElement(ET.Element):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        element = HostileElement("safe")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"element": element}]}))
+
+    def test_element_tree_subclass_rejected_without_root_hooks(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileTree(ET.ElementTree):
+            def getroot(self):
+                raise AssertionError("root hook executed")
+            def iter(self, *args, **kwargs):
+                raise AssertionError("iter hook executed")
+        tree = HostileTree(ET.Element("safe"))
+        self.assertIsNone(freeze_factory_metadata_tree({"tree": tree}))
+
+    def test_factory_probe_injecting_xml_element_fails_closed(self):
+        import xml.etree.ElementTree as ET
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = ET.Element("synthetic")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v155_xml_element = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v155_xml_element"):
+                del fn.pp_v155_xml_element
+
+
+class DecimalContextStateQuarantineV156Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(156, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_decimal_context_rejected_before_and_after_precision_change(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context(prec=28)
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+        context.prec = 12
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+
+    def test_decimal_context_rejected_before_and_after_rounding_change(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context(prec=28)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+        context.rounding = decimal.ROUND_DOWN
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+
+    def test_decimal_context_traps_mutation_does_not_escape(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context()
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+        context.traps[decimal.Inexact] = True
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+
+    def test_decimal_context_signal_flags_mutation_does_not_escape(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context()
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+        context.flags[decimal.Inexact] = True
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+
+    def test_decimal_context_subclass_rejected_without_instance_hooks(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileContext(decimal.Context):
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+            def create_decimal(self, *args, **kwargs):
+                raise AssertionError("arithmetic hook executed")
+        context = HostileContext(prec=28)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+
+    def test_factory_probe_injecting_decimal_context_fails_closed(self):
+        import decimal
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = decimal.Context(prec=28)
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v156_decimal_context = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v156_decimal_context"):
+                del fn.pp_v156_decimal_context
+
+
+class SerializationRuntimeStateQuarantineV157Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(157, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_pickle_writer_rejected_before_and_after_dump(self):
+        import io
+        import pickle
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        buffer = io.BytesIO()
+        pickler = pickle.Pickler(buffer)
+        self.assertIsNone(freeze_factory_metadata_tree({"writer": pickler}))
+        pickler.dump({"synthetic": 157})
+        self.assertGreater(len(buffer.getvalue()), 0)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"writer": pickler}]}))
+
+    def test_pickle_reader_rejected_before_and_after_load(self):
+        import io
+        import pickle
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        data = pickle.dumps(("synthetic", 157))
+        unpickler = pickle.Unpickler(io.BytesIO(data))
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": unpickler}))
+        self.assertEqual(unpickler.load(), ("synthetic", 157))
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": unpickler}))
+
+    def test_json_encoder_rejected_before_and_after_setting_change(self):
+        import json
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        encoder = json.JSONEncoder(sort_keys=False)
+        self.assertIsNone(freeze_factory_metadata_tree({"encoder": encoder}))
+        encoder.sort_keys = True
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"encoder": encoder}]}))
+
+    def test_json_decoder_rejected_before_and_after_setting_change(self):
+        import json
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        decoder = json.JSONDecoder()
+        self.assertIsNone(freeze_factory_metadata_tree({"decoder": decoder}))
+        decoder.synthetic_state = {"count": 157}
+        self.assertIsNone(freeze_factory_metadata_tree({"decoder": decoder}))
+
+    def test_hostile_json_subclasses_rejected_without_serializing(self):
+        import json
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileEncoder(json.JSONEncoder):
+            def encode(self, *args, **kwargs):
+                raise AssertionError("encode hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        class HostileDecoder(json.JSONDecoder):
+            def decode(self, *args, **kwargs):
+                raise AssertionError("decode hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"encoder": HostileEncoder()}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"decoder": HostileDecoder()}))
+
+    def test_factory_probe_injecting_pickler_fails_closed(self):
+        import io
+        import pickle
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = pickle.Pickler(io.BytesIO())
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v157_pickler = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v157_pickler"):
+                del fn.pp_v157_pickler
+
+
+class HashHMACStateQuarantineV158Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(158, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_sha256_rejected_before_and_after_update(self):
+        import hashlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = hashlib.sha256()
+        self.assertIsNone(freeze_factory_metadata_tree({"digest": payload}))
+        before = payload.copy().digest()
+        payload.update(b"synthetic-change")
+        self.assertNotEqual(before, payload.copy().digest())
+        self.assertIsNone(freeze_factory_metadata_tree({"digest": payload}))
+
+    def test_sha3_and_shake_rejected_without_state_change(self):
+        import hashlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for payload in (hashlib.sha3_256(), hashlib.shake_128()):
+            with self.subTest(algorithm=payload.name):
+                before = payload.copy().digest(
+                    16) if payload.name.startswith("shake") else payload.copy().digest()
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"digest": payload}]}))
+                after = payload.copy().digest(
+                    16) if payload.name.startswith("shake") else payload.copy().digest()
+                self.assertEqual(before, after)
+
+    def test_blake2_sha512_and_md5_types_rejected(self):
+        import hashlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for payload in (hashlib.blake2b(), hashlib.blake2s(),
+                        hashlib.sha512(), hashlib.md5(), hashlib.sha1()):
+            with self.subTest(algorithm=payload.name):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"digest": payload}))
+
+    def test_hmac_rejected_before_and_after_update(self):
+        import hashlib
+        import hmac
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = hmac.new(b"local-test-key", digestmod=hashlib.sha256)
+        self.assertIsNone(freeze_factory_metadata_tree({"mac": payload}))
+        before = payload.copy().digest()
+        payload.update(b"synthetic-change")
+        self.assertNotEqual(before, payload.copy().digest())
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"mac": payload}]}))
+
+    def test_hmac_subclass_rejected_without_hooks(self):
+        import hashlib
+        import hmac
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileHMAC(hmac.HMAC):
+            def update(self, *args, **kwargs):
+                raise AssertionError("update hook executed")
+            def digest(self):
+                raise AssertionError("digest hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        payload = HostileHMAC(b"local-test-key", digestmod=hashlib.sha256)
+        self.assertIsNone(freeze_factory_metadata_tree({"mac": payload}))
+
+    def test_factory_probe_injecting_digest_fails_closed(self):
+        import hashlib
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = hashlib.sha256()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v158_digest = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v158_digest"):
+                del fn.pp_v158_digest
+
+
+if __name__ == "__main__":
+    unittest.main()

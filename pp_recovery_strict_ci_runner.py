@@ -1,0 +1,2753 @@
+"""Strict, synthetic-only PP recovery security test runner.
+
+Missing suites, skipped tests, unexpected success, failures and errors all
+produce nonzero exit status. Intended for CI; no production operations.
+"""
+from __future__ import annotations
+
+import _thread
+import asyncio
+import argparse
+import ast
+import array
+import collections
+import concurrent.futures
+import configparser
+import contextlib
+import contextvars
+import decimal
+import email.message
+import functools
+import hashlib
+import hmac
+import http.client
+import http.cookiejar
+import inspect
+import io
+import itertools
+import json
+import logging
+import multiprocessing.process
+import pickle
+import queue
+import random
+import re
+import selectors
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tarfile
+import threading
+import types
+import unittest
+import unittest.mock
+import urllib.request
+import weakref
+import zipfile
+import xml.etree.ElementTree
+from pathlib import Path
+
+from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT, audit_security_inventory
+
+class TrackingTextTestResult(unittest.TextTestResult):
+    """Record each test actually started by unittest, including repeats."""
+
+    def __init__(self, stream, descriptions, verbosity):
+        super().__init__(stream, descriptions, verbosity)
+        self.started_test_ids: list[str] = []
+        self.started_test_object_ids: list[int] = []
+        self.stopped_test_object_ids: list[int] = []
+        self.stopped_test_ids: list[str] = []
+        self.test_lifecycle_events: list[tuple[str, str]] = []
+        self.test_outcome_events: list[tuple[str, str]] = []
+        self.test_event_trace: list[tuple[str, str]] = []
+
+    def addSuccess(self, test):
+        self.test_outcome_events.append(("success", test.id()))
+        self.test_event_trace.append(("success", test.id()))
+        super().addSuccess(test)
+
+    def addFailure(self, test, err):
+        self.test_outcome_events.append(("failure", test.id()))
+        self.test_event_trace.append(("failure", test.id()))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.test_outcome_events.append(("error", test.id()))
+        self.test_event_trace.append(("error", test.id()))
+        super().addError(test, err)
+
+    def addSkip(self, test, reason):
+        self.test_outcome_events.append(("skip", test.id()))
+        self.test_event_trace.append(("skip", test.id()))
+        super().addSkip(test, reason)
+
+    def addExpectedFailure(self, test, err):
+        self.test_outcome_events.append(("expected_failure", test.id()))
+        self.test_event_trace.append(("expected_failure", test.id()))
+        super().addExpectedFailure(test, err)
+
+    def addUnexpectedSuccess(self, test):
+        self.test_outcome_events.append(("unexpected_success", test.id()))
+        self.test_event_trace.append(("unexpected_success", test.id()))
+        super().addUnexpectedSuccess(test)
+
+    def startTest(self, test):
+        test_id = test.id()
+        self.started_test_ids.append(test_id)
+        self.started_test_object_ids.append(id(test))
+        self.test_lifecycle_events.append(("start", test_id))
+        self.test_event_trace.append(("start", test_id))
+        super().startTest(test)
+
+    def stopTest(self, test):
+        test_id = test.id()
+        self.stopped_test_ids.append(test_id)
+        self.stopped_test_object_ids.append(id(test))
+        self.test_lifecycle_events.append(("stop", test_id))
+        self.test_event_trace.append(("stop", test_id))
+        super().stopTest(test)
+
+
+RESULT_CALLBACK_METHODS = (
+    "__init__", "addSuccess", "addFailure", "addError", "addSkip",
+    "addExpectedFailure", "addUnexpectedSuccess", "startTest", "stopTest",
+)
+
+
+def snapshot_tracking_result_callbacks() -> dict | None:
+    """Pin the methods producing the runner's lifecycle/outcome evidence."""
+    snapshot = {}
+    for name in RESULT_CALLBACK_METHODS:
+        fn = vars(TrackingTextTestResult).get(name)
+        if type(fn) is not type(snapshot_tracking_result_callbacks):
+            return None
+        snapshot[name] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_tracking_result_callback_snapshot(snapshot: object) -> bool:
+    """Reject modified callback functions or replaced executable code."""
+    if type(snapshot) is not dict or set(snapshot) != set(RESULT_CALLBACK_METHODS):
+        return False
+    for name, entry in snapshot.items():
+        if (type(entry) is not tuple or len(entry) != 2
+                or type(entry[0]) is not type(snapshot_tracking_result_callbacks)
+                or type(entry[1]) is not type(snapshot_tracking_result_callbacks.__code__)
+                or vars(TrackingTextTestResult).get(name) is not entry[0]
+                or entry[0].__code__ is not entry[1]):
+            return False
+    return True
+
+
+def verify_tracking_result_instance_bindings(result: object, snapshot: object) -> bool:
+    """Reject per-object overrides of audited result callbacks.
+
+    Require the concrete evidence collector and original bound methods.
+    Class-method code integrity remains covered by the v71 snapshot.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_tracking_result_callback_snapshot(snapshot)):
+        return False
+    try:
+        attributes = vars(result)
+        for name, entry in snapshot.items():
+            if name in attributes:
+                return False
+            resolved = getattr(result, name)
+            if (getattr(resolved, "__self__", None) is not result
+                    or getattr(resolved, "__func__", None) is not entry[0]):
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def snapshot_result_verdict_method() -> tuple | None:
+    """Pin the base unittest result verdict method and its code object."""
+    fn = vars(unittest.TestResult).get("wasSuccessful")
+    if type(fn) is not type(snapshot_result_verdict_method):
+        return None
+    return (fn, fn.__code__)
+
+
+def verify_result_verdict_method(result: object, snapshot: object) -> bool:
+    """Reject swapped code, subclass overrides and instance verdict shadowing."""
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or type(snapshot[0]) is not type(snapshot_result_verdict_method)
+            or type(snapshot[1]) is not type(snapshot_result_verdict_method.__code__)
+            or type(result) is not TrackingTextTestResult):
+        return False
+    try:
+        if ("wasSuccessful" in vars(result)
+                or vars(unittest.TestResult).get("wasSuccessful") is not snapshot[0]
+                or snapshot[0].__code__ is not snapshot[1]
+                or inspect.getattr_static(type(result), "wasSuccessful") is not snapshot[0]):
+            return False
+        bound = getattr(result, "wasSuccessful")
+        return (getattr(bound, "__self__", None) is result
+                and getattr(bound, "__func__", None) is snapshot[0])
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_result_verdict_execution_parameters(snapshot: object) -> bool:
+    """Deny unreviewed changes to unittest's success-verdict call contract.
+
+    This complements the function/code snapshots and instance binding checks
+    without invoking wasSuccessful on an unverified method.
+    """
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or type(snapshot[0]) is not type(verify_result_verdict_execution_parameters)
+            or type(snapshot[1]) is not type(verify_result_verdict_execution_parameters.__code__)):
+        return False
+    try:
+        function = snapshot[0]
+        return (
+            vars(unittest.TestResult).get("wasSuccessful") is function
+            and function.__code__ is snapshot[1]
+            and function.__defaults__ is None
+            and function.__kwdefaults__ is None
+            and function.__closure__ is None
+            and type(vars(function)) is dict
+            and not vars(function)
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_executed_result_verdict_consistency(result: object, snapshot: object) -> bool:
+    """Require the executed result's verdict to match its standard journals.
+
+    This is a separate consistency check, not an authority grant: a boolean
+    success must be exactly consistent with errors, failures and unexpected
+    successes, under the pinned and verified unittest verdict method.
+    """
+    if (not verify_result_verdict_method(result, snapshot)
+            or not verify_result_verdict_execution_parameters(snapshot)):
+        return False
+    try:
+        state = vars(result)
+        names = ("errors", "failures", "unexpectedSuccesses")
+        if any(type(state.get(name)) is not list for name in names):
+            return False
+        expected_success = not any(state[name] for name in names)
+        verdict = result.wasSuccessful()
+        return type(verdict) is bool and verdict is expected_success
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def verify_text_test_runner_configuration(runner: object) -> bool:
+    """Reject unreviewed result collectors and changed runner execution flags.
+
+    Accept only the standard TextTestRunner with the pinned evidence-result
+    class and exact fail-closed execution settings used by this CI runner.
+    """
+    if type(runner) is not unittest.TextTestRunner:
+        return False
+    try:
+        state = vars(runner)
+        return (
+            state.get("resultclass") is TrackingTextTestResult
+            and type(state.get("verbosity")) is int
+            and state["verbosity"] == 2
+            and state.get("failfast") is False
+            and state.get("buffer") is False
+            and state.get("tb_locals") is False
+        )
+    except (TypeError, AttributeError):
+        return False
+
+
+RUNNER_INSTANCE_METHODS = ("run", "_makeResult")
+
+
+def verify_runner_instance_method_bindings(runner: object) -> bool:
+    """Deny per-instance method shadows on the concrete TextTestRunner.
+
+    Unittest's runner uses both methods during execution. This check is
+    intentionally instance-scoped so existing synthetic unit mocks of the
+    class method can exercise unrelated negative paths in isolation.
+    """
+    if type(runner) is not unittest.TextTestRunner:
+        return False
+    try:
+        state = vars(runner)
+        for name in RUNNER_INSTANCE_METHODS:
+            if name in state:
+                return False
+        return True
+    except (TypeError, AttributeError):
+        return False
+
+
+def snapshot_runner_result_factory() -> tuple | None:
+    """Pin the TextTestRunner class-level result factory and Python code."""
+    fn = vars(unittest.TextTestRunner).get("_makeResult")
+    if type(fn) is not type(snapshot_runner_result_factory):
+        return None
+    return (fn, fn.__code__)
+
+
+def verify_runner_result_factory_snapshot(snapshot: object) -> bool:
+    """Fail closed on class factory replacement or in-place code mutation."""
+    return (
+        type(snapshot) is tuple and len(snapshot) == 2
+        and type(snapshot[0]) is type(snapshot_runner_result_factory)
+        and type(snapshot[1]) is type(snapshot_runner_result_factory.__code__)
+        and vars(unittest.TextTestRunner).get("_makeResult") is snapshot[0]
+        and snapshot[0].__code__ is snapshot[1]
+    )
+
+
+def verify_runner_result_factory_execution_parameters(snapshot: object) -> bool:
+    """Require the result factory to retain its parameter-free Python contract.
+
+    Function identity and code-object identity alone do not rule out changes
+    to function defaults, keyword defaults, closure or attached metadata.
+    The standard _makeResult factory takes only self and has none of these.
+    """
+    if not verify_runner_result_factory_snapshot(snapshot):
+        return False
+    fn = snapshot[0]
+    try:
+        return (
+            fn.__defaults__ is None
+            and fn.__kwdefaults__ is None
+            and fn.__closure__ is None
+            and type(fn.__dict__) is dict
+            and not fn.__dict__
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
+RESULT_INITIAL_LIST_FIELDS = (
+    "started_test_ids", "started_test_object_ids", "stopped_test_object_ids",
+    "stopped_test_ids", "test_lifecycle_events", "test_outcome_events",
+    "test_event_trace",
+)
+
+
+RESULT_STANDARD_LIST_FIELDS = (
+    "errors", "failures", "skipped", "expectedFailures",
+    "unexpectedSuccesses",
+)
+RESULT_STANDARD_FLAG_FIELDS = ("shouldStop", "failfast", "buffer", "tb_locals")
+
+
+def verify_result_initial_standard_state(result: object) -> bool:
+    """Require the base unittest result journals and flags to start clean.
+
+    This complements the custom tracker journals: a factory must not create
+    a pre-stopped result or seed hidden failure/skip/success state.
+    """
+    if type(result) is not TrackingTextTestResult:
+        return False
+    try:
+        state = vars(result)
+        return (
+            all(type(state.get(name)) is list and not state[name]
+                for name in RESULT_STANDARD_LIST_FIELDS)
+            and all(state.get(name) is False for name in RESULT_STANDARD_FLAG_FIELDS)
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_executed_result_journal_separation(result: object) -> bool:
+    """Require independent concrete evidence lists on the executed collector.
+
+    Unlike the preflight probe, these journals can legitimately contain test
+    events. Rejecting aliased journals prevents one event append from silently
+    modifying multiple audit channels after a real run.
+    """
+    if type(result) is not TrackingTextTestResult:
+        return False
+    try:
+        state = vars(result)
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        journals = [state.get(name) for name in fields]
+        return (all(type(journal) is list for journal in journals)
+                and len({id(journal) for journal in journals}) == len(fields))
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_result_probe_journal_independence(first: object, second: object) -> bool:
+    """Prevent two clean-looking results from sharing mutable evidence lists.
+
+    Also reject aliases between distinct journal names within a single result.
+    Reusing a journal allows a subsequent result to mutate the earlier
+    probe's evidence despite distinct result-object identities.
+    """
+    if (type(first) is not TrackingTextTestResult
+            or type(second) is not TrackingTextTestResult or first is second):
+        return False
+    try:
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        journals = []
+        for result in (first, second):
+            state = vars(result)
+            for name in fields:
+                value = state.get(name)
+                if type(value) is not list or value:
+                    return False
+                journals.append(value)
+        return len({id(journal) for journal in journals}) == len(journals)
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_factory_runner_stream_delegate(runner: object) -> tuple | None:
+    """Retain the wrapper and its underlying stream before inert probes."""
+    if not verify_text_test_runner_configuration(runner):
+        return None
+    try:
+        wrapper = vars(runner).get("stream")
+        state = vars(wrapper)
+        if (type(state) is not dict or "stream" not in state
+                or state["stream"] is None
+                or any(name in state for name in ("write", "writeln", "flush"))):
+            return None
+        return (wrapper, state["stream"])
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_runner_stream_delegate(runner: object, snapshot: object) -> bool:
+    """Fail closed if the stream wrapper redirects its mutable delegate."""
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or not verify_text_test_runner_configuration(runner)):
+        return False
+    try:
+        wrapper = vars(runner).get("stream")
+        if wrapper is not snapshot[0]:
+            return False
+        state = vars(wrapper)
+        return (type(state) is dict and "stream" in state
+                and state["stream"] is snapshot[1]
+                and not any(name in state
+                            for name in ("write", "writeln", "flush")))
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_factory_stream_dispatch(runner: object) -> tuple | None:
+    """Pin genuine wrapper delegation and delegate writer dispatch.
+
+    unittest's _WritelnDecorator exposes no class-level write method: its
+    __getattr__ forwards write/flush to its underlying stream.
+    """
+    delegate_snapshot = snapshot_factory_runner_stream_delegate(runner)
+    if delegate_snapshot is None:
+        return None
+    wrapper, delegate = delegate_snapshot
+    try:
+        if type(wrapper) is not unittest.runner._WritelnDecorator:
+            return None
+        wrapper_state = vars(wrapper)
+        if any(name in wrapper_state for name in
+               ("write", "writeln", "flush", "__getattr__")):
+            return None
+        try:
+            delegate_state = vars(delegate)
+        except TypeError:
+            delegate_state = {}
+        if any(name in delegate_state for name in ("write", "flush")):
+            return None
+        wrapper_getattr = inspect.getattr_static(type(wrapper), "__getattr__", None)
+        wrapper_writeln = inspect.getattr_static(type(wrapper), "writeln", None)
+        delegate_write = inspect.getattr_static(type(delegate), "write", None)
+        delegate_flush = inspect.getattr_static(type(delegate), "flush", None)
+        descriptors = (wrapper_getattr, wrapper_writeln,
+                       delegate_write, delegate_flush)
+        if any(item is None for item in descriptors):
+            return None
+        return (type(wrapper), wrapper_getattr, wrapper_writeln,
+                type(delegate), delegate_write, delegate_flush)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_dispatch(runner: object, delegate_snapshot: object,
+                                   dispatch_snapshot: object) -> bool:
+    """Deny writer monkeypatching with unchanged wrapper/delegate identities."""
+    if (type(dispatch_snapshot) is not tuple or len(dispatch_snapshot) != 6
+            or not verify_factory_runner_stream_delegate(runner, delegate_snapshot)):
+        return False
+    current = snapshot_factory_stream_dispatch(runner)
+    return (current is not None
+            and all(a is b for a, b in zip(current, dispatch_snapshot)))
+
+
+def snapshot_factory_stream_method_code(dispatch_snapshot: object) -> tuple | None:
+    """Retain Python wrapper method code/parameters, not just descriptors."""
+    if type(dispatch_snapshot) is not tuple or len(dispatch_snapshot) != 6:
+        return None
+    getattribute, writeln = dispatch_snapshot[1:3]
+    fn_type = type(snapshot_factory_stream_method_code)
+    if type(getattribute) is not fn_type or type(writeln) is not fn_type:
+        return None
+    try:
+        return tuple((fn, fn.__code__, fn.__defaults__, fn.__kwdefaults__,
+                      fn.__closure__) for fn in (getattribute, writeln))
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_method_code(runner: object, delegate_snapshot: object,
+                                      dispatch_snapshot: object,
+                                      code_snapshot: object) -> bool:
+    """Reject in-place Python wrapper writer code and parameter changes."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or not verify_factory_stream_dispatch(
+                runner, delegate_snapshot, dispatch_snapshot)):
+        return False
+    try:
+        for index, entry in enumerate(code_snapshot):
+            if type(entry) is not tuple or len(entry) != 5:
+                return False
+            fn, code, defaults, kwdefaults, closure = entry
+            if (fn is not dispatch_snapshot[index + 1]
+                    or type(fn) is not type(snapshot_factory_stream_method_code)
+                    or fn.__code__ is not code
+                    or fn.__defaults__ is not defaults
+                    or fn.__kwdefaults__ is not kwdefaults
+                    or fn.__closure__ is not closure):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_factory_stream_method_metadata(code_snapshot: object) -> tuple | None:
+    """Freeze wrapper function metadata values without invoking descriptors."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    snapshots = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            if type(fn) is not type(snapshot_factory_stream_method_metadata):
+                return None
+            attributes = vars(fn)
+            annotations = fn.__annotations__
+            if type(attributes) is not dict or type(annotations) is not dict:
+                return None
+            # Retain exact object references for any non-scalar metadata.
+            # Scalars are immutable and may be compared without equality hooks.
+            attributes_copy = {key: value for key, value in attributes.items()}
+            annotations_copy = {key: value for key, value in annotations.items()}
+            scalar_fields = (fn.__name__, fn.__qualname__, fn.__module__, fn.__doc__)
+            if any(type(value) not in (str, type(None)) for value in scalar_fields):
+                return None
+            snapshots.append((fn, attributes_copy, annotations_copy, scalar_fields))
+        return tuple(snapshots)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_method_metadata(code_snapshot: object,
+                                          metadata_snapshot: object) -> bool:
+    """Reject attribute injection and mutated annotations on pinned methods."""
+    if type(metadata_snapshot) is not tuple or len(metadata_snapshot) != 2:
+        return False
+    try:
+        for original_code, entry in zip(code_snapshot, metadata_snapshot):
+            if type(entry) is not tuple or len(entry) != 4:
+                return False
+            fn, original_dict, original_annotations, original_scalars = entry
+            if (fn is not original_code[0]
+                    or type(original_dict) is not dict
+                    or type(original_annotations) is not dict
+                    or type(original_scalars) is not tuple):
+                return False
+            current_dict = vars(fn)
+            current_annotations = fn.__annotations__
+            if (type(current_dict) is not dict
+                    or type(current_annotations) is not dict
+                    or set(current_dict) != set(original_dict)
+                    or set(current_annotations) != set(original_annotations)):
+                return False
+            if any(current_dict[key] is not value
+                   for key, value in original_dict.items()):
+                return False
+            if any(current_annotations[key] is not value
+                   for key, value in original_annotations.items()):
+                return False
+            if (fn.__name__, fn.__qualname__, fn.__module__, fn.__doc__) != original_scalars:
+                return False
+        return True
+    except (AttributeError, TypeError, KeyError):
+        return False
+
+
+# Exact built-in iterator classes: capture *types* only, not iterator
+# instances, so verification never consumes an untrusted iterator.
+_STATEFUL_METADATA_ITERATOR_TYPES = (
+    type(iter([])), type(iter(())), type(iter({})),
+    type(iter({}.keys())), type(iter({}.values())),
+    type(iter(set())), type(iter(frozenset())),
+    type(iter("")), type(iter(b"")), type(iter(bytearray())),
+    type(iter(range(0))), type(enumerate(())),
+    type(zip()), type(map(str, ())), type(filter(None, ())),
+    type(reversed(())), type(iter(collections.deque())),
+    type(iter(memoryview(b""))),
+    type(iter(lambda: None, None)),
+    # itertools iterator factories are themselves stable built-in classes.
+    # This names their types without constructing or advancing any iterator
+    # supplied through security metadata.
+    itertools.count, itertools.cycle, itertools.repeat,
+    itertools.chain, itertools.islice, itertools.accumulate,
+    itertools.compress, itertools.dropwhile, itertools.takewhile,
+    itertools.groupby, itertools.starmap, itertools.product,
+    itertools.permutations, itertools.combinations,
+    itertools.combinations_with_replacement,
+    itertools.zip_longest, itertools.filterfalse, itertools.pairwise,
+    type(itertools.tee(())[0]),
+)
+
+
+# Exact hash implementation types vary by algorithm (SHA-2, SHA-3,
+# SHAKE, BLAKE2). Obtain them exclusively from local empty constructors;
+# no untrusted supplied instance is invoked during type classification.
+_STATEFUL_DIGEST_METADATA_TYPES = frozenset((
+    type(hashlib.sha256()), type(hashlib.sha512()),
+    type(hashlib.sha3_256()), type(hashlib.shake_128()),
+    type(hashlib.blake2b()), type(hashlib.blake2s()),
+    type(hashlib.md5()), type(hashlib.sha1()),
+))
+
+
+def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
+                                 max_nodes: int = 256) -> tuple | None:
+    """Snapshot exact built-in containers without calling custom value hooks.
+
+    Unknown objects remain opaque and are later checked by identity.
+    Cyclic, excessively nested or oversized structures fail closed.
+    """
+    budget = [max_nodes]
+    active = set()
+
+    def freeze(item, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > max_depth:
+            raise ValueError("metadata budget exceeded")
+        kind = type(item)
+        if kind is float:
+            # CPython float.hex preserves signed zero and exact binary value.
+            # NaN and infinities are invalid proof metadata.
+            encoded = item.hex()
+            if encoded in ("nan", "inf", "-inf"):
+                raise ValueError("nonfinite float metadata")
+            return ("float_hex", float, encoded)
+        if kind in (str, bytes, int, bool, type(None)):
+            return ("scalar", kind, item)
+        if kind is bytearray:
+            # Mutable built-in buffers must not remain opaque identity-only
+            # values: a write can change bytes without changing the object.
+            if len(item) > 65536:
+                raise ValueError("metadata byte buffer too large")
+            return ("bytearray", bytearray, bytes(item))
+        if kind is memoryview:
+            # A view may expose writable foreign/native memory; fail closed.
+            raise ValueError("metadata memoryview not supported")
+        if kind in (set, frozenset):
+            # Unordered collections were previously treated as opaque values:
+            # in-place set writes preserved identity while changing metadata.
+            # Do not iterate or hash foreign elements during verification.
+            raise ValueError("unordered metadata collection not supported")
+        if kind in (collections.deque, collections.defaultdict,
+                    collections.OrderedDict, collections.Counter,
+                    collections.UserDict, collections.UserList,
+                    collections.ChainMap, collections.UserString,
+                    types.MappingProxyType, types.SimpleNamespace,
+                    types.ModuleType, types.CellType,
+                    types.FrameType, types.TracebackType,
+                    types.GeneratorType, types.CoroutineType,
+                    types.AsyncGeneratorType,
+                    weakref.ReferenceType, weakref.ProxyType,
+                    weakref.CallableProxyType,
+                    io.BytesIO, io.StringIO, array.array):
+            # Mutable stdlib containers, proxies onto mutable mappings and
+            # binary buffers cannot safely use opaque identity-only checks.
+            # Refuse by exact type without invoking their iteration hooks.
+            raise ValueError("mutable standard-library metadata not supported")
+        # Iteration cursor state advances in place while the iterator keeps
+        # its identity. Never call next(), iter(), repr() or comparison on
+        # metadata-supplied iterators. Exact built-in iterator types only.
+        if kind in _STATEFUL_METADATA_ITERATOR_TYPES:
+            raise ValueError("stateful metadata iterator not supported")
+        # Exception instances can change args, traceback and user fields
+        # while their identity remains unchanged. Bound methods retain a
+        # mutable receiver, so their identity is not proof of receiver state.
+        # Inspect only the concrete type; never call the exception or method.
+        if issubclass(kind, BaseException):
+            raise ValueError("exception instance metadata not supported")
+        if kind in (types.MethodType, types.BuiltinMethodType):
+            raise ValueError("bound method metadata not supported")
+        # A partial callable retains mutable keyword bindings and can
+        # change its target while preserving its own identity. Context
+        # objects expose task-local state that an identity-only snapshot
+        # cannot authenticate. Never execute these objects while checking.
+        if issubclass(kind, (functools.partial, functools.partialmethod,
+                             contextvars.Context, contextvars.ContextVar,
+                             contextvars.Token)):
+            raise ValueError("callable/context metadata not supported")
+        # Descriptors can retain functions, registration maps and mutable
+        # cached state despite an unchanged descriptor object identity.
+        # Classify using its concrete type only: never invoke __get__,
+        # __set__, __set_name__ or a wrapped function in proof metadata.
+        if issubclass(kind, (property, staticmethod, classmethod,
+                             functools.cached_property,
+                             functools.singledispatchmethod)):
+            raise ValueError("stateful metadata descriptor not supported")
+        if kind in (types.GetSetDescriptorType, types.MemberDescriptorType,
+                    types.MethodDescriptorType, types.WrapperDescriptorType):
+            raise ValueError("builtin metadata descriptor not supported")
+        # Weak containers can lose entries when referents disappear. Weak
+        # methods and finalizers also retain lifecycle-dependent state.
+        # Object identity is not evidence that these values are unchanged.
+        # Classify by type only, without looking up referents, invoking
+        # callbacks or traversing metadata-supplied weak collections.
+        if issubclass(kind, (weakref.WeakKeyDictionary,
+                             weakref.WeakValueDictionary,
+                             weakref.WeakSet, weakref.WeakMethod,
+                             weakref.finalize)):
+            raise ValueError("weak lifecycle metadata not supported")
+        # An I/O object can advance, close, flush, seek or mutate its
+        # backing resource without changing its identity. Do not query
+        # metadata-supplied streams or invoke their user-overridden methods.
+        # Only class inheritance is inspected, so this also rejects
+        # custom IOBase implementations and their subclasses.
+        if issubclass(kind, io.IOBase):
+            raise ValueError("stateful I/O resource metadata not supported")
+        # Synchronization primitives change their acquisition, signalled
+        # and waiter state without changing the enclosing Python identity.
+        # Do not call acquire(), release(), wait(), is_set() or locked() on
+        # any metadata-supplied synchronization primitive.
+        if kind in (_thread.LockType, type(threading.RLock())):
+            raise ValueError("synchronization lock metadata not supported")
+        if issubclass(kind, (threading.Event, threading.Condition,
+                             threading.Semaphore, threading.Barrier)):
+            raise ValueError("synchronization state metadata not supported")
+        # Async synchronization objects and queues can change locked,
+        # signalled, waiter, item and task-accounting state without changing
+        # identity. Reject class families without awaiting, acquiring,
+        # fetching or invoking methods on metadata-supplied instances.
+        if issubclass(kind, (asyncio.Lock, asyncio.Event,
+                             asyncio.Condition, asyncio.Semaphore,
+                             asyncio.Barrier, asyncio.Queue)):
+            raise ValueError("async synchronization metadata not supported")
+        # Futures and tasks can resolve, fail, cancel or complete while
+        # retaining object identity; their callbacks and waiter state also
+        # change. Reject the families without polling, awaiting, scheduling
+        # or invoking any metadata-supplied future/task.
+        if issubclass(kind, (asyncio.Future, concurrent.futures.Future)):
+            raise ValueError("future/task metadata not supported")
+        # Threads, executors and thread-local stores keep mutable lifecycle,
+        # work-queue or per-thread state while their Python identity stays
+        # unchanged. Reject their type families without starting, joining,
+        # submitting work or reading thread-local attributes.
+        if issubclass(kind, (threading.Thread, threading.local,
+                             concurrent.futures.Executor)):
+            raise ValueError("thread/executor runtime metadata not supported")
+        # Queue instances retain mutable contents, blocking waiters and
+        # unfinished-task counters without changing identity. Reject queue
+        # types without calling qsize(), put(), get(), join() or locks on
+        # metadata-supplied instances.
+        if issubclass(kind, (queue.Queue, queue.SimpleQueue)):
+            raise ValueError("thread-safe queue metadata not supported")
+        # Logger, handler, filter and log-record objects carry mutable
+        # levels, callbacks, formatters, handlers, messages and metadata.
+        # Their identity cannot attest that runtime state is unchanged.
+        # Never emit logs, format a record or access instance attributes
+        # while classifying metadata-supplied logging objects.
+        if issubclass(kind, (logging.Logger, logging.Handler,
+                             logging.Filter, logging.LogRecord,
+                             logging.Formatter)):
+            raise ValueError("logging runtime metadata not supported")
+        # Socket descriptors, selector registrations and TLS context policy
+        # can mutate independently of their Python object identity.
+        # Reject them on type alone: never connect, select, perform a TLS
+        # handshake or inspect a metadata-supplied resource's attributes.
+        if issubclass(kind, (socket.socket, selectors.BaseSelector,
+                             ssl.SSLContext)):
+            raise ValueError("network runtime metadata not supported")
+        # Process handles retain mutable lifecycle, exit-code, PID and
+        # communication state while keeping object identity. Classify
+        # without calling start(), poll(), communicate(), join() or wait()
+        # on any supplied process object.
+        if issubclass(kind, (subprocess.Popen,
+                             multiprocessing.process.BaseProcess)):
+            raise ValueError("process lifecycle metadata not supported")
+        # Mocks retain mutable call history, child mocks, side effects and
+        # return values while object identity stays constant. Reject the
+        # entire unittest.mock object family without touching instance
+        # attributes or triggering any configured mock behavior.
+        if issubclass(kind, unittest.mock.NonCallableMock):
+            raise ValueError("stateful mock metadata not supported")
+        # Pseudorandom generators advance their internal state while keeping
+        # identity. A subclass can additionally attach arbitrary mutable
+        # fields. Refuse the Random family without getstate(), random(),
+        # seed() or any subclass-defined methods.
+        if issubclass(kind, random.Random):
+            raise ValueError("random generator metadata not supported")
+        # SQLite connections, cursors and incremental BLOB handles retain
+        # transaction, cursor position or writable resource state despite
+        # stable object identity. Refuse by class alone; never execute SQL,
+        # fetch rows, read BLOBs or query metadata-supplied DB attributes.
+        if issubclass(kind, (sqlite3.Connection, sqlite3.Cursor,
+                             sqlite3.Blob)):
+            raise ValueError("database resource metadata not supported")
+        # ZIP and TAR handles retain mutable entry offsets, member indexes,
+        # open streams and write/close state without changing identity.
+        # Reject the archive families and subclasses without reading,
+        # listing or extracting metadata-supplied archive members.
+        if issubclass(kind, (zipfile.ZipFile, tarfile.TarFile)):
+            raise ValueError("archive handle metadata not supported")
+        # MIME message objects retain mutable headers, payloads, boundary
+        # and policy metadata while their identity remains unchanged.
+        # Reject message families and subclasses without parsing,
+        # serializing, accessing headers or invoking custom message hooks.
+        if issubclass(kind, email.message.Message):
+            raise ValueError("stateful email message metadata not supported")
+        # Configuration parsers, section proxies and argument namespaces
+        # can mutate option maps, defaults, actions and fields while
+        # retaining their object identity. Refuse by class alone, without
+        # resolving interpolation, reading options or parsing arguments.
+        if issubclass(kind, (configparser.RawConfigParser,
+                             configparser.SectionProxy,
+                             argparse.Namespace,
+                             argparse.ArgumentParser)):
+            raise ValueError("configuration runtime metadata not supported")
+        # HTTP client connections, request objects and cookie jars retain
+        # mutable transport, headers and session state across calls.
+        # Classify without opening sockets, reading cookies, dispatching
+        # requests or invoking instance-defined hooks.
+        if issubclass(kind, (http.client.HTTPConnection,
+                             http.cookiejar.CookieJar,
+                             urllib.request.Request)):
+            raise ValueError("HTTP client/session metadata not supported")
+        # Exit stacks keep mutable callback stacks and lifecycle state.
+        # Redirectors replace process-wide stream bindings while active.
+        # Never enter, exit, close or invoke metadata-supplied managers.
+        if issubclass(kind, (contextlib.ExitStack, contextlib.AsyncExitStack,
+                             contextlib.redirect_stdout,
+                             contextlib.redirect_stderr)):
+            raise ValueError("stateful context manager metadata not supported")
+        # XML elements and trees retain mutable tags, text, attributes,
+        # child order and root bindings without changing identity.
+        # Classify by type only, without serialization, iteration,
+        # attribute access or calling custom element/tree hooks.
+        if issubclass(kind, (xml.etree.ElementTree.Element,
+                             xml.etree.ElementTree.ElementTree)):
+            raise ValueError("stateful XML tree metadata not supported")
+        # Decimal arithmetic contexts retain mutable precision, rounding,
+        # traps and signal flags while object identity stays unchanged.
+        # Reject the Context family without performing calculations,
+        # reading signal maps or accessing metadata-supplied attributes.
+        if issubclass(kind, decimal.Context):
+            raise ValueError("decimal context metadata not supported")
+        # Pickle readers/writers keep mutable memo and stream state;
+        # JSON codec instances retain configurable behavior and can
+        # accumulate subclass-defined state without changing identity.
+        # Classify only the concrete type, never dump/load, encode/decode,
+        # consult memos or access any metadata-supplied instance hooks.
+        if issubclass(kind, (pickle.Pickler, pickle.Unpickler,
+                             json.JSONEncoder, json.JSONDecoder)):
+            raise ValueError("serialization runtime metadata not supported")
+        # Streaming digests and HMACs change internal compression state on
+        # update() while retaining identity. Reject known native hash
+        # implementation types and HMAC subclasses without calling
+        # update(), digest(), copy() or any supplied instance hooks.
+        if (kind in _STATEFUL_DIGEST_METADATA_TYPES
+                or issubclass(kind, hmac.HMAC)):
+            raise ValueError("stateful digest metadata not supported")
+        # A scalar subclass may carry a mutable instance dictionary despite
+        # its immutable-looking numeric or textual base value. Refuse it
+        # before the opaque identity-only fallback, without invoking any
+        # subclass-defined comparison, formatting or conversion methods.
+        if kind not in (str, bytes, int, float, bool) and issubclass(
+                kind, (str, bytes, int, float)):
+            raise ValueError("metadata scalar subclass not supported")
+        # Exact stdlib mutable classes were already rejected, but their
+        # subclasses could fall through to an opaque identity-only proof.
+        # Reject the entire known mutable class families without accessing
+        # instance attributes, custom iterators or equality methods.
+        if issubclass(kind, (collections.defaultdict,
+                             collections.OrderedDict, collections.Counter,
+                             collections.UserDict, collections.UserList,
+                             collections.ChainMap, collections.UserString,
+                             types.ModuleType, types.SimpleNamespace,
+                             weakref.ReferenceType)):
+            raise ValueError("mutable stdlib metadata subclass not supported")
+        # Subclasses of recognized containers must not escape to the opaque
+        # identity-only branch. Check the type, never inspect user data or
+        # dispatch subclass iteration/equality hooks.
+        if kind not in (dict, list, tuple, bytearray, set, frozenset,
+                        collections.deque, array.array,
+                        io.StringIO, io.BytesIO) and issubclass(
+                kind, (dict, list, tuple, bytearray, set, frozenset,
+                       collections.deque, array.array,
+                       io.StringIO, io.BytesIO)):
+            raise ValueError("metadata container subclass not supported")
+        if kind not in (dict, list, tuple):
+            return ("opaque", kind, item)
+        marker = id(item)
+        if marker in active:
+            raise ValueError("cyclic metadata")
+        active.add(marker)
+        try:
+            if kind is dict:
+                if any(type(key) is not str for key in item):
+                    raise ValueError("unexpected metadata dictionary key")
+                payload = tuple((key, freeze(child, depth + 1))
+                                for key, child in item.items())
+            else:
+                payload = tuple(freeze(child, depth + 1) for child in item)
+            return ("container", kind, payload)
+        finally:
+            active.remove(marker)
+
+    try:
+        return freeze(value, 0)
+    except (ValueError, RecursionError, RuntimeError, TypeError):
+        return None
+
+
+def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
+    """Compare frozen structural metadata without executing custom equality."""
+    if type(snapshot) is not tuple or len(snapshot) != 3:
+        return False
+    tag, expected_type, saved = snapshot
+    if type(value) is not expected_type:
+        return False
+    if tag == "opaque":
+        return value is saved
+    if tag == "bytearray":
+        return (type(value) is bytearray and type(saved) is bytes
+                and len(value) <= 65536 and bytes(value) == saved)
+    if tag == "float_hex":
+        return (type(value) is float and type(saved) is str
+                and value.hex() not in ("nan", "inf", "-inf")
+                and value.hex() == saved)
+    if tag == "scalar":
+        return type(value) in (str, bytes, int, bool, type(None)) and value == saved
+    if tag != "container" or expected_type not in (dict, list, tuple):
+        return False
+    if type(saved) is not tuple:
+        return False
+    if expected_type is dict:
+        # Python dict iteration order is observable execution state. Existing
+        # key/value checks alone permit pop-and-reinsert reordering of the
+        # same dictionary object. Compare the exact insertion-order sequence.
+        if (len(value) != len(saved)
+                or any(type(key) is not str for key in value)
+                or tuple(value) != tuple(key for key, _child in saved)):
+            return False
+        for key, child in saved:
+            if not verify_factory_metadata_tree(value[key], child):
+                return False
+        return True
+    return (len(value) == len(saved)
+            and all(verify_factory_metadata_tree(item, child)
+                    for item, child in zip(value, saved)))
+
+
+def snapshot_factory_nested_method_metadata(metadata_snapshot: object) -> tuple | None:
+    """Freeze nested metadata for both pinned wrapper methods."""
+    if type(metadata_snapshot) is not tuple or len(metadata_snapshot) != 2:
+        return None
+    snapshots = []
+    for entry in metadata_snapshot:
+        if type(entry) is not tuple or len(entry) != 4:
+            return None
+        fn = entry[0]
+        attributes = freeze_factory_metadata_tree(vars(fn))
+        annotations = freeze_factory_metadata_tree(fn.__annotations__)
+        if attributes is None or annotations is None:
+            return None
+        snapshots.append((fn, attributes, annotations))
+    return tuple(snapshots)
+
+
+def verify_factory_nested_method_metadata(metadata_snapshot: object,
+                                          nested_snapshot: object) -> bool:
+    """Refuse in-place nested list/dict edits in function attributes/annotations."""
+    if type(nested_snapshot) is not tuple or len(nested_snapshot) != 2:
+        return False
+    try:
+        for original, frozen in zip(metadata_snapshot, nested_snapshot):
+            if type(original) is not tuple or len(original) != 4:
+                return False
+            if type(frozen) is not tuple or len(frozen) != 3:
+                return False
+            fn, attributes, annotations = frozen
+            if (fn is not original[0]
+                    or not verify_factory_metadata_tree(vars(fn), attributes)
+                    or not verify_factory_metadata_tree(fn.__annotations__, annotations)):
+                return False
+        return True
+    except (AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
+def snapshot_factory_stream_parameter_state(code_snapshot: object) -> tuple | None:
+    """Freeze mutable default/keyword-default values in pinned wrapper methods."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    snapshots = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            if type(fn) is not type(snapshot_factory_stream_parameter_state):
+                return None
+            defaults = freeze_factory_metadata_tree(fn.__defaults__)
+            kwdefaults = freeze_factory_metadata_tree(fn.__kwdefaults__)
+            if defaults is None or kwdefaults is None:
+                return None
+            # The audited unittest methods must not capture closure variables.
+            if fn.__closure__ is not None:
+                return None
+            snapshots.append((fn, defaults, kwdefaults))
+        return tuple(snapshots)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_parameter_state(code_snapshot: object,
+                                          parameter_snapshot: object) -> bool:
+    """Deny in-place parameter-value mutations at each factory checkpoint."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or type(parameter_snapshot) is not tuple or len(parameter_snapshot) != 2):
+        return False
+    try:
+        for code_entry, state in zip(code_snapshot, parameter_snapshot):
+            if (type(code_entry) is not tuple or len(code_entry) != 5
+                    or type(state) is not tuple or len(state) != 3):
+                return False
+            fn, defaults, kwdefaults = state
+            if (fn is not code_entry[0] or fn.__closure__ is not None
+                    or not verify_factory_metadata_tree(fn.__defaults__, defaults)
+                    or not verify_factory_metadata_tree(fn.__kwdefaults__, kwdefaults)):
+                return False
+        return True
+    except (AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
+def snapshot_factory_container_identity(root: object) -> tuple | None:
+    """Retain every reachable built-in container at its structural path.
+
+    Strong references prevent id reuse. Repeated aliases are intentionally
+    recorded at each path. The v118 bounded structural snapshot first rejects
+    cycles, oversized structures, exotic dictionary keys and excess depth.
+    """
+    if freeze_factory_metadata_tree(root) is None:
+        return None
+    nodes = []
+
+    def walk(value, path):
+        if type(value) not in (dict, list, tuple, bytearray):
+            return
+        nodes.append((path, value))
+        if type(value) is bytearray:
+            return
+        if type(value) is dict:
+            for key, child in value.items():
+                walk(child, path + (key,))
+        else:
+            for index, child in enumerate(value):
+                walk(child, path + (index,))
+
+    try:
+        walk(root, ())
+        return tuple(nodes)
+    except (TypeError, RuntimeError, RecursionError):
+        return None
+
+
+def verify_factory_container_identity(root: object, snapshot: object) -> bool:
+    """Refuse swapped equal-content containers or changed alias topology."""
+    if type(snapshot) is not tuple:
+        return False
+    current = snapshot_factory_container_identity(root)
+    if current is None or len(current) != len(snapshot):
+        return False
+    try:
+        for (path, node), saved in zip(current, snapshot):
+            if (type(saved) is not tuple or len(saved) != 2
+                    or type(saved[0]) is not tuple
+                    or path != saved[0] or node is not saved[1]):
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def snapshot_factory_stream_container_identities(
+        code_snapshot: object) -> tuple | None:
+    """Pin nested metadata and default-container identities for both methods."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    records = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            roots = (vars(fn), fn.__annotations__, fn.__defaults__,
+                     fn.__kwdefaults__)
+            frozen = tuple(snapshot_factory_container_identity(root)
+                           for root in roots)
+            if any(record is None for record in frozen):
+                return None
+            records.append((fn, frozen))
+        return tuple(records)
+    except (TypeError, AttributeError):
+        return None
+
+
+def verify_factory_stream_container_identities(code_snapshot: object,
+                                               identity_snapshot: object) -> bool:
+    """Check all four metadata/default roots at each factory checkpoint."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or type(identity_snapshot) is not tuple or len(identity_snapshot) != 2):
+        return False
+    try:
+        for code_entry, record in zip(code_snapshot, identity_snapshot):
+            if (type(record) is not tuple or len(record) != 2
+                    or record[0] is not code_entry[0]
+                    or type(record[1]) is not tuple or len(record[1]) != 4):
+                return False
+            fn = record[0]
+            roots = (vars(fn), fn.__annotations__, fn.__defaults__,
+                     fn.__kwdefaults__)
+            if any(not verify_factory_container_identity(root, saved)
+                   for root, saved in zip(roots, record[1])):
+                return False
+        return True
+    except (AttributeError, TypeError, RuntimeError, RecursionError):
+        return False
+
+
+def verify_factory_probe_runner_configuration_binding(runner: object,
+                                                      first: object,
+                                                      second: object) -> bool:
+    """Require both factory collectors to inherit the exact runner settings.
+
+    This checks the result constructor contract without running tests: both
+    inert collectors must retain the runner-owned output stream and the
+    original descriptions/verbosity values, with no silent redirection.
+    """
+    if (first is second
+            or not verify_text_test_runner_configuration(runner)):
+        return False
+    try:
+        runner_state = vars(runner)
+        for result in (first, second):
+            if type(result) is not TrackingTextTestResult:
+                return False
+            state = vars(result)
+            if (state.get("stream") is not runner_state.get("stream")
+                    or type(state.get("descriptions")) is not bool
+                    or state["descriptions"] is not runner_state.get("descriptions")
+                    or type(runner_state.get("verbosity")) is not int
+                    or state.get("showAll") is not (runner_state["verbosity"] > 1)
+                    or state.get("dots") is not (runner_state["verbosity"] == 1)):
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return False
+
+
+def verify_runner_result_factory_output(runner: object, callback_snapshot: object,
+                                        subtest_snapshot: object = None,
+                                        lifecycle_snapshot: object = None,
+                                        verdict_snapshot: object = None,
+                                        base_snapshot: object = None,
+                                        text_snapshot: object = None) -> bool:
+    """Create one inert probe result and verify its evidence contract.
+
+    This is a pre-execution factory probe: no tests are run or identities
+    issued. A poisoned factory returning an untracked collector fails closed.
+    """
+    if (not verify_text_test_runner_configuration(runner)
+            or not verify_runner_instance_method_bindings(runner)):
+        return False
+    try:
+        stream_snapshot = snapshot_factory_runner_stream_delegate(runner)
+        dispatch_snapshot = snapshot_factory_stream_dispatch(runner)
+        method_snapshot = snapshot_factory_stream_method_code(dispatch_snapshot)
+        metadata_snapshot = snapshot_factory_stream_method_metadata(method_snapshot)
+        nested_snapshot = snapshot_factory_nested_method_metadata(metadata_snapshot)
+        parameter_snapshot = snapshot_factory_stream_parameter_state(method_snapshot)
+        identity_snapshot = snapshot_factory_stream_container_identities(method_snapshot)
+        if (stream_snapshot is None or dispatch_snapshot is None
+                or method_snapshot is None or metadata_snapshot is None
+                or nested_snapshot is None or parameter_snapshot is None
+                or identity_snapshot is None):
+            return False
+        # Two separate retained probe objects expose reused collectors and
+        # factories that alternate between clean and contaminated outputs.
+        first = runner._makeResult()
+        if not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot)):
+            return False
+        second = runner._makeResult()
+        if (not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot))
+                or first is second):
+            return False
+        if not verify_factory_probe_runner_configuration_binding(runner, first, second):
+            return False
+        for result in (first, second):
+            if (not verify_tracking_result_instance_bindings(result, callback_snapshot)
+                    or type(result.testsRun) is not int or result.testsRun != 0):
+                return False
+            state = vars(result)
+            if (not all(type(state.get(name)) is list and not state[name]
+                        for name in RESULT_INITIAL_LIST_FIELDS)
+                    or not verify_result_initial_standard_state(result)):
+                return False
+        if subtest_snapshot is None:
+            subtest_snapshot = snapshot_subtest_result_callback()
+        if lifecycle_snapshot is None:
+            lifecycle_snapshot = snapshot_result_run_lifecycle()
+        if verdict_snapshot is None:
+            verdict_snapshot = snapshot_result_verdict_method()
+        if base_snapshot is None:
+            base_snapshot = snapshot_base_result_callbacks()
+        if text_snapshot is None:
+            text_snapshot = snapshot_text_result_callbacks()
+        return ((verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot))
+                and verify_factory_probe_runner_configuration_binding(runner, first, second)
+                and verify_result_probe_journal_independence(first, second)
+                and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
+                and verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
+                and verify_factory_probe_verdict_execution(first, second,
+                                                           verdict_snapshot,
+                                                           subtest_snapshot,
+                                                           lifecycle_snapshot,
+                                                           callback_snapshot,
+                                                           base_snapshot,
+                                                           text_snapshot))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+BASE_RESULT_CALLBACK_METHODS = (
+    "startTest", "stopTest", "addSuccess", "addFailure", "addError",
+    "addSkip", "addExpectedFailure", "addUnexpectedSuccess",
+)
+
+
+def snapshot_base_result_callbacks() -> dict | None:
+    """Pin upstream unittest.TestResult evidence callbacks and their code."""
+    snapshot = {}
+    for name in BASE_RESULT_CALLBACK_METHODS:
+        function = vars(unittest.TestResult).get(name)
+        if type(function) is not type(snapshot_base_result_callbacks):
+            return None
+        metadata = vars(function)
+        if set(metadata) - {"__wrapped__"}:
+            return None
+        wrapped = metadata.get("__wrapped__")
+        if wrapped is not None and type(wrapped) is not type(snapshot_base_result_callbacks):
+            return None
+        wrapped_snapshot = (wrapped, wrapped.__code__) if wrapped is not None else None
+        snapshot[name] = (function, function.__code__, wrapped_snapshot)
+    return snapshot
+
+
+def verify_base_result_callback_snapshot(snapshot: object) -> bool:
+    """Fail closed if an upstream result callback or its code changed."""
+    if type(snapshot) is not dict or set(snapshot) != set(BASE_RESULT_CALLBACK_METHODS):
+        return False
+    for name, pair in snapshot.items():
+        if (type(pair) is not tuple or len(pair) != 3
+                or type(pair[0]) is not type(snapshot_base_result_callbacks)
+                or type(pair[1]) is not type(snapshot_base_result_callbacks.__code__)
+                or vars(unittest.TestResult).get(name) is not pair[0]
+                or pair[0].__code__ is not pair[1]):
+            return False
+    return True
+
+
+def snapshot_text_result_callbacks() -> dict | None:
+    """Pin resolved TextTestResult methods used by our result subclass.
+
+    This covers intermediate TextTestResult overrides as well as inherited
+    TestResult callbacks. Method objects and code are checked after execution.
+    """
+    snapshot = {}
+    for name in BASE_RESULT_CALLBACK_METHODS:
+        method = inspect.getattr_static(unittest.TextTestResult, name, None)
+        if type(method) is not type(snapshot_text_result_callbacks):
+            return None
+        snapshot[name] = (method, method.__code__)
+    return snapshot
+
+
+def verify_text_result_callback_snapshot(snapshot: object) -> bool:
+    """Fail closed on changed TextTestResult dispatch or executable code."""
+    if type(snapshot) is not dict or set(snapshot) != set(BASE_RESULT_CALLBACK_METHODS):
+        return False
+    try:
+        for name, pair in snapshot.items():
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not type(snapshot_text_result_callbacks)
+                    or type(pair[1]) is not type(snapshot_text_result_callbacks.__code__)
+                    or inspect.getattr_static(unittest.TextTestResult, name, None) is not pair[0]
+                    or pair[0].__code__ is not pair[1]):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_text_result_callback_parameters(snapshot: object) -> bool:
+    """Deny runtime changes to intermediate result callback defaults/metadata.
+
+    The eight standard TextTestResult callback implementations do not use
+    positional defaults, keyword defaults, or dynamic function attributes.
+    Method identity and executable code remain checked separately by v85.
+    """
+    if not verify_text_result_callback_snapshot(snapshot):
+        return False
+    try:
+        for function, _code in snapshot.values():
+            if (function.__defaults__ is not None
+                    or function.__kwdefaults__ is not None
+                    or type(function.__dict__) is not dict
+                    or function.__dict__):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_base_result_callback_parameters(snapshot: object) -> bool:
+    """Require base unittest callback functions to retain clean parameters.
+
+    This complements the identity/code pinning of v83-v84 and prevents
+    persistent defaults or metadata modifications that preserve __code__.
+    """
+    if not verify_base_result_callback_snapshot(snapshot):
+        return False
+    try:
+        for function, _code, wrapped_snapshot in snapshot.values():
+            metadata = vars(function)
+            if (function.__defaults__ is not None
+                    or function.__kwdefaults__ is not None
+                    or type(metadata) is not dict
+                    or set(metadata) - {"__wrapped__"}):
+                return False
+            wrapped = metadata.get("__wrapped__")
+            if wrapped_snapshot is None:
+                if wrapped is not None:
+                    return False
+            elif (type(wrapped_snapshot) is not tuple
+                  or len(wrapped_snapshot) != 2
+                  or wrapped is not wrapped_snapshot[0]
+                  or type(wrapped) is not type(verify_base_result_callback_parameters)
+                  or wrapped.__code__ is not wrapped_snapshot[1]
+                  or wrapped.__defaults__ is not None
+                  or wrapped.__kwdefaults__ is not None
+                  or type(vars(wrapped)) is not dict
+                  or vars(wrapped)):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+RESULT_RUN_LIFECYCLE_METHODS = ("startTestRun", "stopTestRun", "stop")
+
+
+def snapshot_result_run_lifecycle() -> dict | None:
+    """Pin upstream unittest.TestResult run-control methods and their code."""
+    snapshot = {}
+    for name in RESULT_RUN_LIFECYCLE_METHODS:
+        method = vars(unittest.TestResult).get(name)
+        if type(method) is not type(snapshot_result_run_lifecycle):
+            return None
+        snapshot[name] = (method, method.__code__)
+    return snapshot
+
+
+def verify_result_run_lifecycle(snapshot: object) -> bool:
+    """Reject changed run-control methods, executable code and defaults."""
+    if type(snapshot) is not dict or set(snapshot) != set(RESULT_RUN_LIFECYCLE_METHODS):
+        return False
+    try:
+        for name, pair in snapshot.items():
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not type(verify_result_run_lifecycle)
+                    or type(pair[1]) is not type(verify_result_run_lifecycle.__code__)
+                    or vars(unittest.TestResult).get(name) is not pair[0]
+                    or pair[0].__code__ is not pair[1]
+                    or pair[0].__defaults__ is not None
+                    or pair[0].__kwdefaults__ is not None
+                    or type(vars(pair[0])) is not dict
+                    or vars(pair[0])):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_result_instance_run_lifecycle(result: object, snapshot: object) -> bool:
+    """Reject per-result run-control shadows and unexpected class dispatch.
+
+    This checks the actual executed collector, supplementing the v90
+    unittest.TestResult class-level lifecycle snapshot.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_result_run_lifecycle(snapshot)):
+        return False
+    try:
+        state = vars(result)
+        for name in RESULT_RUN_LIFECYCLE_METHODS:
+            if name in state:
+                return False
+            expected = inspect.getattr_static(unittest.TextTestResult, name, None)
+            if (expected is not snapshot[name][0]
+                    or inspect.getattr_static(TrackingTextTestResult, name, None) is not expected):
+                return False
+            bound = getattr(result, name)
+            if (getattr(bound, "__self__", None) is not result
+                    or getattr(bound, "__func__", None) is not expected):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_subtest_result_callback() -> tuple | None:
+    """Pin distinct TestResult and TextTestResult subtest implementations."""
+    base = vars(unittest.TestResult).get("addSubTest")
+    text_method = vars(unittest.TextTestResult).get("addSubTest")
+    if (type(base) is not type(snapshot_subtest_result_callback)
+            or type(text_method) is not type(snapshot_subtest_result_callback)):
+        return None
+    return (base, base.__code__, text_method, text_method.__code__)
+
+
+def verify_subtest_result_callback(snapshot: object) -> bool:
+    """Fail closed on mutation of either legitimate subtest callback layer."""
+    if (type(snapshot) is not tuple or len(snapshot) != 4
+            or type(snapshot[0]) is not type(verify_subtest_result_callback)
+            or type(snapshot[1]) is not type(verify_subtest_result_callback.__code__)
+            or type(snapshot[2]) is not type(verify_subtest_result_callback)
+            or type(snapshot[3]) is not type(verify_subtest_result_callback.__code__)):
+        return False
+    try:
+        base, base_code, text_method, text_code = snapshot
+        closure = text_method.__closure__
+        return (vars(unittest.TestResult).get("addSubTest") is base
+                and base.__code__ is base_code
+                and vars(unittest.TextTestResult).get("addSubTest") is text_method
+                and text_method.__code__ is text_code
+                and inspect.getattr_static(TrackingTextTestResult, "addSubTest", None) is text_method
+                and base.__defaults__ is None
+                and base.__kwdefaults__ is None
+                and base.__closure__ is None
+                and type(vars(base)) is dict and not vars(base)
+                and text_method.__defaults__ is None
+                and text_method.__kwdefaults__ is None
+                and type(closure) is tuple and len(closure) == 1
+                and closure[0].cell_contents is unittest.TextTestResult
+                and type(vars(text_method)) is dict and not vars(text_method))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def verify_executed_subtest_callback_binding(result: object, snapshot: object) -> bool:
+    """Require the executed collector's addSubTest to bind to its pinned class method.
+
+    This complements the two class callback snapshots from v95 and rejects
+    instance-level subtest dispatch shadowing on the actual result object.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_subtest_result_callback(snapshot)):
+        return False
+    try:
+        if "addSubTest" in vars(result):
+            return False
+        expected = snapshot[2]
+        if inspect.getattr_static(type(result), "addSubTest", None) is not expected:
+            return False
+        bound = getattr(result, "addSubTest")
+        return (getattr(bound, "__self__", None) is result
+                and getattr(bound, "__func__", None) is expected)
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_factory_probe_subtest_bindings(first: object, second: object,
+                                          snapshot: object) -> bool:
+    """Require two distinct inert result-factory outputs to bind addSubTest safely.
+
+    This complements v96's post-execution guard and catches poisoned factory
+    output before synthetic suite execution, without invoking the callbacks.
+    """
+    return (first is not second
+            and verify_executed_subtest_callback_binding(first, snapshot)
+            and verify_executed_subtest_callback_binding(second, snapshot))
+
+
+def verify_factory_probe_run_lifecycle_bindings(first: object, second: object,
+                                                snapshot: object) -> bool:
+    """Require independent inert factory results with original run-control bindings.
+
+    This complements v91's executed-result lifecycle check without invoking
+    startTestRun, stopTestRun or stop during factory preflight.
+    """
+    return (first is not second
+            and verify_result_instance_run_lifecycle(first, snapshot)
+            and verify_result_instance_run_lifecycle(second, snapshot))
+
+
+def verify_factory_probe_verdict_bindings(first: object, second: object,
+                                          snapshot: object) -> bool:
+    """Require two distinct inert collectors with original wasSuccessful bindings.
+
+    This reuses the captured v73/v92 function and parameter evidence without
+    invoking either collector's verdict method during factory preflight.
+    """
+    return (first is not second
+            and verify_result_verdict_execution_parameters(snapshot)
+            and verify_result_verdict_method(first, snapshot)
+            and verify_result_verdict_method(second, snapshot))
+
+
+def verify_factory_probe_verdict_execution(first: object, second: object,
+                                           snapshot: object,
+                                           subtest_snapshot: object = None,
+                                           lifecycle_snapshot: object = None,
+                                           callback_snapshot: object = None,
+                                           base_snapshot: object = None,
+                                           text_snapshot: object = None) -> bool:
+    """Keep both factory probes' original evidence fixed across both verdicts.
+
+    The first result is rechecked after verifying the second, preventing a
+    second-probe call from silently replacing the first probe's clean lists.
+    """
+    if subtest_snapshot is None:
+        subtest_snapshot = snapshot_subtest_result_callback()
+    if lifecycle_snapshot is None:
+        lifecycle_snapshot = snapshot_result_run_lifecycle()
+    if callback_snapshot is None:
+        callback_snapshot = snapshot_tracking_result_callbacks()
+    # The strict runner forwards the original validated upstream snapshots.
+    # Direct legacy helper callers may supply no snapshots for compatibility.
+    if base_snapshot is None:
+        base_snapshot = snapshot_base_result_callbacks()
+    if text_snapshot is None:
+        text_snapshot = snapshot_text_result_callbacks()
+    if (first is second
+            or not verify_factory_probe_verdict_bindings(first, second, snapshot)
+            or not verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
+            or not verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
+            or not verify_tracking_result_instance_bindings(first, callback_snapshot)
+            or not verify_tracking_result_instance_bindings(second, callback_snapshot)
+            or not verify_base_result_callback_parameters(base_snapshot)
+            or not verify_text_result_callback_parameters(text_snapshot)
+            or not verify_result_probe_journal_independence(first, second)):
+        return False
+    try:
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        expected = []
+        original_keys = []
+        original_other_state = []
+        immutable_types = (bool, int, float, str, bytes, type(None))
+        for result in (first, second):
+            state = vars(result)
+            if (not verify_result_initial_standard_state(result)
+                    or type(state.get("testsRun")) is not int
+                    or state["testsRun"] != 0):
+                return False
+            expected.append(tuple(state[name] for name in fields))
+            original_keys.append(frozenset(state))
+            # Keep original references alive, avoiding id-reuse false positives.
+            # Only exact built-in scalar types are compared by value; every
+            # other non-journal attribute must retain object identity.
+            original_other_state.append({
+                name: (value, type(value) in immutable_types)
+                for name, value in state.items() if name not in fields
+            })
+        for result in (first, second):
+            if not verify_executed_result_verdict_consistency(result, snapshot):
+                return False
+            if (not verify_factory_probe_verdict_bindings(first, second, snapshot)
+                    or not verify_factory_probe_subtest_bindings(first, second,
+                                                                 subtest_snapshot)
+                    or not verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                       lifecycle_snapshot)
+                    or not verify_tracking_result_instance_bindings(first, callback_snapshot)
+                    or not verify_tracking_result_instance_bindings(second, callback_snapshot)
+                    or not verify_base_result_callback_parameters(base_snapshot)
+                    or not verify_text_result_callback_parameters(text_snapshot)):
+                return False
+            for probe, originals, keys, other in zip(
+                    (first, second), expected, original_keys, original_other_state):
+                state = vars(probe)
+                if (frozenset(state) != keys
+                        or any(name not in state
+                               or type(state[name]) is not type(previous)
+                               or (state[name] != previous if scalar
+                                   else state[name] is not previous)
+                               for name, (previous, scalar) in other.items())
+                        or not verify_result_initial_standard_state(probe)
+                        or type(state.get("testsRun")) is not int
+                        or state["testsRun"] != 0
+                        or any(type(state.get(name)) is not list
+                               or state[name] is not original
+                               or state[name]
+                               for name, original in zip(fields, originals))):
+                    return False
+        return (verify_result_probe_journal_independence(first, second)
+                and verify_factory_probe_verdict_bindings(first, second, snapshot)
+                and verify_factory_probe_subtest_bindings(first, second,
+                                                          subtest_snapshot)
+                and verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
+                and verify_tracking_result_instance_bindings(first, callback_snapshot)
+                and verify_tracking_result_instance_bindings(second, callback_snapshot)
+                and verify_base_result_callback_parameters(base_snapshot)
+                and verify_text_result_callback_parameters(text_snapshot))
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return False
+
+
+def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
+    """Retain actual loaded objects while unittest runs; refuse other items."""
+    objects = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            objects.extend(loaded_test_objects(item))
+        elif isinstance(item, unittest.TestCase):
+            objects.append(item)
+        else:
+            raise ValueError("PP_CI_UNEXPECTED_LOADED_ITEM")
+    return objects
+
+
+def verify_loaded_test_class_bindings(cases: object) -> bool:
+    """Each loaded TestCase class must be the named class in its suite module."""
+    if type(cases) is not list or not cases:
+        return False
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return False
+        cls = type(case)
+        suite_name = cls.__module__
+        if suite_name not in SUITES:
+            return False
+        module = sys.modules.get(suite_name)
+        if (module is None or getattr(module, cls.__name__, None) is not cls
+                or cls.__qualname__ != cls.__name__):
+            return False
+        method = getattr(case, "_testMethodName", None)
+        if (type(method) is not str or not method.startswith("test_")
+                or not callable(getattr(cls, method, None))):
+            return False
+    return True
+
+
+TEST_CASE_DISPATCH_METHODS = ("run", "__call__", "id")
+
+
+def snapshot_unittest_case_dispatch() -> dict | None:
+    """Pin core TestCase dispatch and identity functions with code objects."""
+    snapshot = {}
+    for name in TEST_CASE_DISPATCH_METHODS:
+        function = vars(unittest.TestCase).get(name)
+        if type(function) is not type(snapshot_unittest_case_dispatch):
+            return None
+        snapshot[name] = (function, function.__code__)
+    return snapshot
+
+
+def verify_unittest_case_dispatch_snapshot(snapshot: object) -> bool:
+    """Reject dispatch rebinding or in-place code replacement."""
+    return (
+        type(snapshot) is dict
+        and set(snapshot) == set(TEST_CASE_DISPATCH_METHODS)
+        and all(
+            type(pair) is tuple and len(pair) == 2
+            and type(pair[0]) is type(snapshot_unittest_case_dispatch)
+            and type(pair[1]) is type(snapshot_unittest_case_dispatch.__code__)
+            and vars(unittest.TestCase).get(name) is pair[0]
+            and pair[0].__code__ is pair[1]
+            for name, pair in snapshot.items()
+        )
+    )
+
+
+def verify_loaded_test_case_dispatch(cases: object, snapshot: object) -> bool:
+    """Reject TestCase subclass and instance overrides of dispatch methods."""
+    if (type(cases) is not list or not cases
+            or not verify_unittest_case_dispatch_snapshot(snapshot)):
+        return False
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return False
+        cls = type(case)
+        try:
+            attributes = vars(case)
+            for name, (function, _) in snapshot.items():
+                if name in attributes:
+                    return False
+                if inspect.getattr_static(cls, name) is not function:
+                    return False
+                bound = getattr(case, name)
+                if (getattr(bound, "__self__", None) is not case
+                        or getattr(bound, "__func__", None) is not function):
+                    return False
+        except (AttributeError, TypeError):
+            return False
+    return True
+
+
+def snapshot_loaded_test_methods(cases: object) -> dict | None:
+    """Pin the exact class-level test functions selected by unittest.
+
+    Reject instance-level overrides, descriptors and inherited methods.
+    Only the registered class's own ordinary function may be executed.
+    """
+    if type(cases) is not list or not cases:
+        return None
+    selected = {}
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return None
+        cls = type(case)
+        method = getattr(case, "_testMethodName", None)
+        if (type(method) is not str or not method.startswith("test_")
+                or method in vars(case)):
+            return None
+        source_function = vars(cls).get(method)
+        if (type(source_function) is not type(snapshot_loaded_test_methods)
+                or source_function.__module__ != cls.__module__):
+            return None
+        key = (cls, method)
+        previous = selected.get(key)
+        if previous is not None and previous is not source_function:
+            return None
+        selected[key] = source_function
+    return selected if selected else None
+
+
+def verify_loaded_test_method_snapshot(snapshot: object) -> bool:
+    """No audited class-level test method can be rebound or removed."""
+    return (type(snapshot) is dict and bool(snapshot)
+            and all(
+                type(cls) is type and type(method) is str
+                and vars(cls).get(method) is source_function
+                for (cls, method), source_function in snapshot.items()
+            ))
+
+
+def snapshot_test_method_code(methods: object) -> dict | None:
+    """Retain exact code objects for the selected, registered test methods."""
+    if type(methods) is not dict or not methods:
+        return None
+    snapshot = {}
+    for key, function in methods.items():
+        if (type(key) is not tuple or len(key) != 2
+                or type(function) is not type(snapshot_test_method_code)):
+            return None
+        code = getattr(function, "__code__", None)
+        if type(code) is not type(snapshot_test_method_code.__code__):
+            return None
+        snapshot[key] = (function, code)
+    return snapshot
+
+
+def verify_test_method_code_snapshot(snapshot: object) -> bool:
+    """A class method's function and its executable code must remain pinned."""
+    return (type(snapshot) is dict and bool(snapshot)
+            and all(
+                type(key) is tuple and len(key) == 2
+                and type(pair) is tuple and len(pair) == 2
+                and type(pair[0]) is type(snapshot_test_method_code)
+                and pair[0].__code__ is pair[1]
+                for key, pair in snapshot.items()
+            ))
+
+
+def verify_test_method_execution_parameters(methods: object) -> bool:
+    """Scoped TestCase methods must have no mutable call-time defaults/closures.
+
+    unittest runs the selected methods without supplying extra arguments.
+    Disallow hidden default and closure state instead of attempting to
+    certify that mutable objects have not changed.
+    """
+    return (type(methods) is dict and bool(methods)
+            and all(
+                type(fn) is type(verify_test_method_execution_parameters)
+                and fn.__defaults__ is None
+                and fn.__kwdefaults__ is None
+                and fn.__closure__ is None
+                for fn in methods.values()
+            ))
+
+
+def verify_test_method_global_namespace(methods: object) -> bool:
+    """Each selected test function must execute in its audited suite module.
+
+    The __module__ string alone is spoofable. The actual __globals__ mapping
+    must be the dictionary of the same registered module that owns the class.
+    This does not attest changes to individual globals within that mapping.
+    """
+    if type(methods) is not dict or not methods:
+        return False
+    for key, fn in methods.items():
+        if type(key) is not tuple or len(key) != 2:
+            return False
+        cls, method = key
+        if (type(cls) is not type or type(method) is not str
+                or cls.__module__ not in SUITES
+                or type(fn) is not type(verify_test_method_global_namespace)
+                or fn.__module__ != cls.__module__):
+            return False
+        module = sys.modules.get(cls.__module__)
+        if module is None or fn.__globals__ is not vars(module):
+            return False
+    return True
+
+
+TEST_FIXTURE_HOOKS = ("setUp", "tearDown", "setUpClass", "tearDownClass")
+
+
+def snapshot_test_fixture_hooks(cases: object) -> dict | None:
+    """Pin static unittest fixture descriptors and their exact code objects.
+
+    inspect.getattr_static avoids invoking descriptors while taking the
+    snapshot. Instance-level hook shadowing is never accepted.
+    """
+    if type(cases) is not list or not cases:
+        return None
+    result = {}
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return None
+        cls = type(case)
+        for hook in TEST_FIXTURE_HOOKS:
+            if hook in vars(case):
+                return None
+            try:
+                descriptor = inspect.getattr_static(cls, hook)
+            except AttributeError:
+                return None
+            fn = descriptor.__func__ if isinstance(
+                descriptor, (classmethod, staticmethod)
+            ) else descriptor
+            if type(fn) is not type(snapshot_test_fixture_hooks):
+                return None
+            key = (cls, hook)
+            if key not in result:
+                result[key] = (descriptor, fn, fn.__code__)
+    return result if result else None
+
+
+def verify_test_fixture_hook_snapshot(snapshot: object, cases: object) -> bool:
+    """Reject fixture rebinding, code replacement or instance shadowing."""
+    if (type(snapshot) is not dict or not snapshot
+            or type(cases) is not list or not cases):
+        return False
+    if any(
+        not isinstance(case, unittest.TestCase)
+        or any(hook in vars(case) for hook in TEST_FIXTURE_HOOKS)
+        for case in cases
+    ):
+        return False
+    expected_keys = {
+        (type(case), hook)
+        for case in cases for hook in TEST_FIXTURE_HOOKS
+    }
+    if set(snapshot) != expected_keys:
+        return False
+    for (cls, hook), record in snapshot.items():
+        if type(record) is not tuple or len(record) != 3:
+            return False
+        descriptor, fn, code = record
+        try:
+            current = inspect.getattr_static(cls, hook)
+        except AttributeError:
+            return False
+        if current is not descriptor or fn.__code__ is not code:
+            return False
+    return True
+
+
+def verify_fixture_hook_execution_context(snapshot: object) -> bool:
+    """Fail closed on hidden fixture parameters or foreign function globals.
+
+    The module-name attribute is insufficient: each callable must execute
+    with the actual dictionary of the module declaring its function.
+    """
+    if type(snapshot) is not dict or not snapshot:
+        return False
+    for record in snapshot.values():
+        if type(record) is not tuple or len(record) != 3:
+            return False
+        _, fn, _ = record
+        if (type(fn) is not type(verify_fixture_hook_execution_context)
+                or fn.__defaults__ is not None
+                or fn.__kwdefaults__ is not None
+                or fn.__closure__ is not None
+                or type(fn.__module__) is not str):
+            return False
+        module = sys.modules.get(fn.__module__)
+        if module is None or fn.__globals__ is not vars(module):
+            return False
+    return True
+
+
+MODULE_FIXTURE_HOOKS = ("setUpModule", "tearDownModule")
+
+
+def verify_module_fixture_hooks_absent() -> bool:
+    """Refuse module-level unittest hooks in every registered security suite.
+
+    None of the audited suites declares module-wide fixtures. Rejecting any
+    such hook, including a new one introduced during execution, prevents
+    unreviewed module-level setup/teardown from influencing test outcomes.
+    """
+    for name in SUITES:
+        module = sys.modules.get(name)
+        if module is None or type(vars(module)) is not dict:
+            return False
+        if any(hook in vars(module) for hook in MODULE_FIXTURE_HOOKS):
+            return False
+    return True
+
+
+def verify_suite_loader_hook_absent() -> bool:
+    """Refuse registered module load_tests hooks in current import state."""
+    for name in SUITES:
+        module = sys.modules.get(name)
+        if module is None or "load_tests" in vars(module):
+            return False
+    return True
+
+
+def verify_loader_hook_not_declared(root: Path = ROOT) -> bool:
+    """Source preflight before unittest's loader could invoke load_tests.
+
+    Forbid any binding of the reserved module-loader hook name in the
+    registered source. AST inspection does not execute the suite.
+    """
+    try:
+        for name in SUITES:
+            source = root / f"{name}.py"
+            if source.is_symlink() or not source.is_file():
+                return False
+            tree = ast.parse(source.read_text(encoding="utf-8"))
+            if any(
+                (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                   ast.ClassDef)) and node.name == "load_tests")
+                or (isinstance(node, ast.Name) and node.id == "load_tests"
+                    and isinstance(node.ctx, (ast.Store, ast.Del)))
+                for node in ast.walk(tree)
+            ):
+                return False
+    except (OSError, UnicodeError, SyntaxError, ValueError):
+        return False
+    return True
+
+
+def verify_unittest_loader_configuration(loader: object) -> bool:
+    """Require a standard, unfiltered unittest loader for scoped discovery.
+
+    Do not merely compare with mutable TestLoader class attributes: enforce
+    concrete expected values and reject replacement of the default loader.
+    """
+    return (
+        type(loader) is unittest.TestLoader
+        and unittest.defaultTestLoader is loader
+        and type(loader.testMethodPrefix) is str
+        and loader.testMethodPrefix == "test"
+        and loader.testNamePatterns is None
+        and loader.suiteClass is unittest.TestSuite
+        and loader.sortTestMethodsUsing is unittest.util.three_way_cmp
+    )
+
+
+LOADER_METHODS = (
+    "loadTestsFromName", "loadTestsFromModule",
+    "loadTestsFromTestCase", "getTestCaseNames",
+)
+
+
+def snapshot_unittest_loader_methods() -> dict | None:
+    """Pin actual unittest.TestLoader methods and executable code objects."""
+    snapshot = {}
+    for method in LOADER_METHODS:
+        fn = vars(unittest.TestLoader).get(method)
+        if type(fn) is not type(snapshot_unittest_loader_methods):
+            return None
+        snapshot[method] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_unittest_loader_method_snapshot(snapshot: object) -> bool:
+    """Reject changed loader class methods even when settings remain normal."""
+    return (
+        type(snapshot) is dict
+        and set(snapshot) == set(LOADER_METHODS)
+        and all(
+            type(record) is tuple
+            and len(record) == 2
+            and type(record[0]) is type(snapshot_unittest_loader_methods)
+            and vars(unittest.TestLoader).get(method) is record[0]
+            and record[0].__code__ is record[1]
+            for method, record in snapshot.items()
+        )
+    )
+
+
+def verify_loader_instance_method_bindings(loader: object) -> bool:
+    """Refuse loader-instance shadowing of audited TestLoader class methods.
+
+    An instance attribute can bypass an unchanged TestLoader class method.
+    Require every selected method to resolve to that class's exact function.
+    """
+    if type(loader) is not unittest.TestLoader:
+        return False
+    for name in LOADER_METHODS:
+        if name in vars(loader):
+            return False
+        function = vars(unittest.TestLoader).get(name)
+        resolved = getattr(loader, name, None)
+        if (type(function) is not type(verify_loader_instance_method_bindings)
+                or getattr(resolved, "__self__", None) is not loader
+                or getattr(resolved, "__func__", None) is not function):
+            return False
+    return True
+
+
+SUITE_METHODS = ("addTest", "addTests", "countTestCases", "__iter__", "run")
+
+
+def snapshot_unittest_suite_methods() -> dict | None:
+    """Pin resolved TestSuite implementation and executable code objects.
+
+    Include inherited BaseTestSuite implementations and reject descriptors
+    that are not ordinary functions. This is an in-process mutation check.
+    """
+    snapshot = {}
+    for name in SUITE_METHODS:
+        try:
+            fn = inspect.getattr_static(unittest.TestSuite, name)
+        except AttributeError:
+            return None
+        if type(fn) is not type(snapshot_unittest_suite_methods):
+            return None
+        snapshot[name] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_unittest_suite_method_snapshot(snapshot: object) -> bool:
+    """Reject suite-method rebinding and in-place __code__ substitution."""
+    if type(snapshot) is not dict or set(snapshot) != set(SUITE_METHODS):
+        return False
+    for name, record in snapshot.items():
+        if (type(record) is not tuple or len(record) != 2
+                or type(record[0]) is not type(snapshot_unittest_suite_methods)
+                or type(record[1]) is not type(snapshot_unittest_suite_methods.__code__)):
+            return False
+        try:
+            current = inspect.getattr_static(unittest.TestSuite, name)
+        except AttributeError:
+            return False
+        if current is not record[0] or current.__code__ is not record[1]:
+            return False
+    return True
+
+
+def verify_suite_instance_method_bindings(suite: object) -> bool:
+    """Reject shadowed execution methods on an exact TestSuite instance.
+
+    Covers the outer combined suite and each nested suite before execution.
+    Instance dictionaries must not override any audited method, and bound
+    methods must resolve to the exact inherited or local class function.
+    """
+    if type(suite) is not unittest.TestSuite:
+        return False
+    try:
+        attributes = vars(suite)
+        for name in SUITE_METHODS:
+            if name in attributes:
+                return False
+            expected = inspect.getattr_static(unittest.TestSuite, name)
+            actual = getattr(suite, name)
+            if (type(expected) is not type(verify_suite_instance_method_bindings)
+                    or getattr(actual, "__self__", None) is not suite
+                    or getattr(actual, "__func__", None) is not expected):
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def verify_nested_suite_instance_bindings(suite: object) -> bool:
+    """Fail closed on invalid nested suite structure without recursion.
+
+    Reuse the iterative object walk, so cyclic structures cannot exhaust the
+    recursion stack before the later retained-suite preflight runs.
+    """
+    return snapshot_nested_suite_instances(suite) is not None
+
+
+def snapshot_nested_suite_instances(suite: object) -> tuple | None:
+    """Retain each exact nested suite object for a post-execution audit.
+
+    Guard repeated references/cycles without trusting countTestCases. Python
+    unittest may clear suite._tests during execution, so retain references
+    rather than attempting to reconstruct the hierarchy afterwards.
+    """
+    if not verify_suite_instance_method_bindings(suite):
+        return None
+    seen = set()
+    result = []
+    pending = [suite]
+    try:
+        while pending:
+            current = pending.pop()
+            if not verify_suite_instance_method_bindings(current):
+                return None
+            # Default unittest.TestSuite uses a concrete list. Forbid
+            # substituted or lazy containers and partially consumed suites.
+            if type(vars(current).get("_tests")) is not list:
+                return None
+            identity = id(current)
+            if identity in seen:
+                return None
+            seen.add(identity)
+            result.append(current)
+            for item in current:
+                if type(item) is unittest.TestSuite:
+                    pending.append(item)
+                elif not isinstance(item, unittest.TestCase):
+                    return None
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return None
+    return tuple(result) if result else None
+
+
+def verify_nested_suite_instance_snapshot(snapshot: object) -> bool:
+    """Check each retained suite object even if unittest consumed its tests."""
+    if type(snapshot) is not tuple or not snapshot:
+        return False
+    seen = set()
+    for suite in snapshot:
+        if id(suite) in seen or not verify_suite_instance_method_bindings(suite):
+            return False
+        seen.add(id(suite))
+    return True
+
+
+def loaded_test_ids(suite: unittest.TestSuite) -> list[str]:
+    """Flatten unittest's actual test cases without running any tests."""
+    ids = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            ids.extend(loaded_test_ids(item))
+        elif isinstance(item, unittest.TestCase):
+            ids.append(item.id())
+        else:
+            raise ValueError("PP_CI_UNEXPECTED_LOADED_ITEM")
+    return ids
+
+
+
+def verify_suite_origin(name: str, expected_sha256: str | None = None) -> bool:
+    """Reject an imported security suite outside the checked source tree."""
+    if type(name) is not str or not name.startswith("test_review_044_"):
+        return False
+    module = sys.modules.get(name)
+    origin = getattr(module, "__file__", None)
+    if type(origin) is not str:
+        return False
+    try:
+        root = ROOT.resolve(strict=True)
+        expected = root / f"{name}.py"
+        supplied = Path(origin)
+        if not (
+            expected.is_file()
+            and not expected.is_symlink()
+            and supplied.is_file()
+            and not supplied.is_symlink()
+            and supplied.resolve(strict=True) == expected.resolve(strict=True)
+        ):
+            return False
+        if expected_sha256 is None:
+            return True  # Standalone origin check; CI always passes a digest.
+        if (type(expected_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
+            return False
+        return hashlib.sha256(supplied.read_bytes()).hexdigest() == expected_sha256
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+
+
+def verify_imported_critical_module_origins(hashes: object) -> bool:
+    """Reject imported critical modules shadowed by another file.
+
+    Absence from sys.modules is allowed: not all review modules need importing.
+    This is an in-process origin check, not code execution provenance.
+    """
+    if (type(hashes) is not dict or set(hashes) != set(CRITICAL_MODULES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in CRITICAL_MODULES)):
+        return False
+    try:
+        root = ROOT.resolve(strict=True)
+        for name in CRITICAL_MODULES:
+            if name not in sys.modules:
+                continue
+            module = sys.modules[name]
+            origin = getattr(module, "__file__", None)
+            if type(origin) is not str:
+                return False
+            expected = root / f"{name}.py"
+            imported = Path(origin)
+            if (not expected.is_file() or expected.is_symlink()
+                    or not imported.is_file() or imported.is_symlink()
+                    or imported.resolve(strict=True)
+                    != expected.resolve(strict=True)
+                    or hashlib.sha256(imported.read_bytes()).hexdigest()
+                    != hashes[name]):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def verify_critical_source_integrity(hashes: object, root: Path = ROOT) -> bool:
+    """Compare current security source bytes to inventory; never import them."""
+    if (type(hashes) is not dict or set(hashes) != set(CRITICAL_MODULES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in CRITICAL_MODULES)):
+        return False
+    try:
+        for name in CRITICAL_MODULES:
+            path = root / f"{name}.py"
+            if (path.is_symlink() or not path.is_file()
+                    or hashlib.sha256(path.read_bytes()).hexdigest()
+                    != hashes[name]):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+
+def verify_test_source_integrity(hashes: object, root: Path = ROOT) -> bool:
+    """Refuse test-source changes since the scoped inventory snapshot."""
+    if (type(hashes) is not dict or set(hashes) != set(SUITES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in SUITES)):
+        return False
+    try:
+        for name in SUITES:
+            path = root / f"{name}.py"
+            if (path.is_symlink() or not path.is_file()
+                    or hashlib.sha256(path.read_bytes()).hexdigest()
+                    != hashes[name]):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+
+SUITES = (
+    "test_review_044_contract_parity",
+    "test_review_044_recovery_chain_e2e",
+    "test_review_044_release_boundary_snapshot",
+    "test_review_044_release_boundary_snapshot_cli",
+    "test_review_044_boundary_reconciliation",
+    "test_review_044_evidence_manifest",
+    "test_review_044_detached_signature_inspection",
+    "test_review_044_trust_anchor_preflight",
+    "test_review_044_proposed_key_binding",
+    "test_review_044_unsigned_revocation_notice",
+    "test_review_044_revocation_signature_inspection",
+)
+
+
+def run(argv: list[str] | None = None) -> int:
+    arguments = [] if argv is None else argv
+    if arguments:
+        print("PP_CI_INVALID_ARGUMENTS / HOLD / DENY")
+        return 2
+    try:
+        inventory = audit_security_inventory(SUITES)
+    except (ValueError, OSError, SyntaxError) as exc:
+        print(f"PP_CI_INVENTORY_FAILED: {type(exc).__name__} / HOLD / DENY")
+        return 1
+    if (type(inventory) is not dict
+            or inventory.get("authorization") != "HOLD"
+            or inventory.get("accessDecision") != "DENY"
+            or inventory.get("issuance") != "NOT_AUTHORIZED"
+            or inventory.get("deployment") != "BLOCKED"):
+        print("PP_CI_INVENTORY_AUTHORIZATION_INVALID / HOLD / DENY")
+        return 1
+    if (inventory.get("schema")
+            != "palaco.pp.recovery-002-ci-inventory-observation.v1"
+            or inventory.get("reference") != "PP-RECOVERY-002"
+            or inventory.get("coverageState")
+            != "ALL_SCOPED_FILES_PRESENT_NOT_EXECUTION_PROOF"
+            or type(inventory.get("registeredSuites")) is not int
+            or inventory["registeredSuites"] != len(SUITES)
+            or type(inventory.get("criticalModules")) is not int
+            or inventory["criticalModules"] != len(CRITICAL_MODULES)):
+        print("PP_CI_INVENTORY_BOUNDARY_INVALID / HOLD / DENY")
+        return 1
+    declared = inventory.get("declaredTestMethodsBySuite")
+    if (type(declared) is not dict or set(declared) != set(SUITES)
+            or any(type(declared.get(name)) is not int
+                   or declared[name] < 1 for name in SUITES)):
+        print("PP_CI_DECLARED_COUNTS_INVALID / HOLD / DENY")
+        return 1
+    expected_ids = inventory.get("declaredTestIdsBySuite")
+    if (type(expected_ids) is not dict or set(expected_ids) != set(SUITES)
+            or any(type(expected_ids.get(name)) is not list
+                   or len(expected_ids[name]) != declared[name]
+                   or any(type(item) is not str for item in expected_ids[name])
+                   or len(set(expected_ids[name])) != len(expected_ids[name])
+                   for name in SUITES)):
+        print("PP_CI_DECLARED_IDS_INVALID / HOLD / DENY")
+        return 1
+    hashes = inventory.get("testSourceSha256BySuite")
+    if (type(hashes) is not dict or set(hashes) != set(SUITES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in SUITES)):
+        print("PP_CI_SOURCE_HASHES_INVALID / HOLD / DENY")
+        return 1
+    if not verify_test_source_integrity(hashes):
+        print("PP_CI_TEST_SOURCE_INTEGRITY_FAILED / HOLD / DENY")
+        return 1
+    critical_hashes = inventory.get("criticalSourceSha256ByModule")
+    if not verify_critical_source_integrity(critical_hashes):
+        print("PP_CI_CRITICAL_SOURCE_INTEGRITY_FAILED / HOLD / DENY")
+        return 1
+    if not verify_loader_hook_not_declared():
+        print("PP_CI_LOAD_TESTS_HOOK_DECLARED / HOLD / DENY")
+        return 1
+    loader = unittest.defaultTestLoader
+    if not verify_unittest_loader_configuration(loader):
+        print("PP_CI_TEST_LOADER_CONFIGURATION_INVALID / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
+    loader_method_snapshot = snapshot_unittest_loader_methods()
+    if loader_method_snapshot is None:
+        print("PP_CI_TEST_LOADER_METHODS_INVALID / HOLD / DENY")
+        return 1
+    suite_method_snapshot = snapshot_unittest_suite_methods()
+    if suite_method_snapshot is None:
+        print("PP_CI_TEST_SUITE_METHODS_INVALID / HOLD / DENY")
+        return 1
+    combined = unittest.TestSuite()
+    expected_started_ids = []
+    expected_test_objects = []
+    for name in SUITES:
+        tests = loader.loadTestsFromName(name)
+        # loadTestsFromName can invoke a module's load_tests hook; the
+        # static preflight above must refuse such definitions beforehand.
+        module = sys.modules.get(name)
+        if module is not None and "load_tests" in vars(module):
+            print("PP_CI_LOAD_TESTS_HOOK_PRESENT / HOLD / DENY")
+            return 1
+        if not verify_nested_suite_instance_bindings(tests):
+            print("PP_CI_TEST_SUITE_INSTANCE_INVALID_DURING_LOAD / HOLD / DENY")
+            return 1
+        actual_count = tests.countTestCases()
+        if actual_count == 0:
+            print("PP_CI_EMPTY_SUITE / HOLD / DENY")
+            return 1
+        if actual_count != declared[name]:
+            print("PP_CI_LOADED_TEST_COUNT_MISMATCH / HOLD / DENY")
+            return 1
+        try:
+            loaded_ids = loaded_test_ids(tests)
+        except (ValueError, TypeError):
+            print("PP_CI_LOADED_TEST_ID_INVALID / HOLD / DENY")
+            return 1
+        if sorted(loaded_ids) != sorted(expected_ids[name]):
+            print("PP_CI_LOADED_TEST_ID_MISMATCH / HOLD / DENY")
+            return 1
+        if not verify_suite_origin(name, hashes[name]):
+            print("PP_CI_SUITE_ORIGIN_MISMATCH / HOLD / DENY")
+            return 1
+        try:
+            cases = loaded_test_objects(tests)
+        except (TypeError, ValueError):
+            print("PP_CI_LOADED_OBJECT_INVALID / HOLD / DENY")
+            return 1
+        if len(cases) != actual_count:
+            print("PP_CI_LOADED_OBJECT_COUNT_MISMATCH / HOLD / DENY")
+            return 1
+        expected_test_objects.extend(cases)
+        expected_started_ids.extend(expected_ids[name])
+        combined.addTests(tests)
+    if not verify_unittest_loader_configuration(loader):
+        print("PP_CI_TEST_LOADER_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_unittest_loader_method_snapshot(loader_method_snapshot):
+        print("PP_CI_TEST_LOADER_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
+        print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    case_dispatch_snapshot = snapshot_unittest_case_dispatch()
+    if not verify_loaded_test_case_dispatch(expected_test_objects, case_dispatch_snapshot):
+        print("PP_CI_TEST_CASE_DISPATCH_INVALID / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_class_bindings(expected_test_objects):
+        print("PP_CI_LOADED_TEST_CLASS_BINDING_INVALID / HOLD / DENY")
+        return 1
+    loaded_method_snapshot = snapshot_loaded_test_methods(expected_test_objects)
+    if loaded_method_snapshot is None:
+        print("PP_CI_LOADED_TEST_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_test_method_execution_parameters(loaded_method_snapshot):
+        print("PP_CI_TEST_METHOD_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_test_method_global_namespace(loaded_method_snapshot):
+        print("PP_CI_TEST_GLOBAL_NAMESPACE_INVALID / HOLD / DENY")
+        return 1
+    loaded_code_snapshot = snapshot_test_method_code(loaded_method_snapshot)
+    if loaded_code_snapshot is None:
+        print("PP_CI_LOADED_TEST_CODE_INVALID / HOLD / DENY")
+        return 1
+    loaded_fixture_snapshot = snapshot_test_fixture_hooks(expected_test_objects)
+    if loaded_fixture_snapshot is None:
+        print("PP_CI_TEST_FIXTURE_HOOKS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_fixture_hook_execution_context(loaded_fixture_snapshot):
+        print("PP_CI_TEST_FIXTURE_CONTEXT_INVALID / HOLD / DENY")
+        return 1
+    if not verify_suite_loader_hook_absent():
+        print("PP_CI_LOAD_TESTS_HOOK_PRESENT / HOLD / DENY")
+        return 1
+    if not verify_module_fixture_hooks_absent():
+        print("PP_CI_MODULE_FIXTURE_HOOKS_FORBIDDEN / HOLD / DENY")
+        return 1
+    # Pin every loaded security-suite module, not just each TestCase.
+    # The module must remain the audited import for the whole test run.
+    if any(not verify_suite_origin(name, hashes[name]) for name in SUITES):
+        print("PP_CI_TEST_IMPORT_ORIGIN_MISMATCH / HOLD / DENY")
+        return 1
+    loaded_suite_modules = {name: sys.modules[name] for name in SUITES}
+    if not verify_imported_critical_module_origins(critical_hashes):
+        print("PP_CI_CRITICAL_IMPORT_ORIGIN_MISMATCH / HOLD / DENY")
+        return 1
+    # Retain the imported module objects: a same-path substitute would
+    # otherwise pass the byte and location checks after execution.
+    loaded_critical_modules = {
+        name: sys.modules[name]
+        for name in CRITICAL_MODULES if name in sys.modules
+    }
+    # Check every suite, including those loaded earlier in the loop.
+    if not verify_test_source_integrity(hashes):
+        print("PP_CI_TEST_SOURCE_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    # Detect changes occurring while the loader imported the test modules.
+    if not verify_critical_source_integrity(critical_hashes):
+        print("PP_CI_CRITICAL_SOURCE_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_nested_suite_instance_bindings(combined):
+        print("PP_CI_TEST_SUITE_INSTANCE_INVALID_BEFORE_RUN / HOLD / DENY")
+        return 1
+    suite_instance_snapshot = snapshot_nested_suite_instances(combined)
+    if suite_instance_snapshot is None:
+        print("PP_CI_TEST_SUITE_INSTANCE_SNAPSHOT_INVALID / HOLD / DENY")
+        return 1
+    result_verdict_snapshot = snapshot_result_verdict_method()
+    if result_verdict_snapshot is None:
+        print("PP_CI_RESULT_VERDICT_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_execution_parameters(result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    text_result_callback_snapshot = snapshot_text_result_callbacks()
+    if text_result_callback_snapshot is None:
+        print("PP_CI_TEXT_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_parameters(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    subtest_callback_snapshot = snapshot_subtest_result_callback()
+    if not verify_subtest_result_callback(subtest_callback_snapshot):
+        print("PP_CI_SUBTEST_CALLBACK_INVALID / HOLD / DENY")
+        return 1
+    run_lifecycle_snapshot = snapshot_result_run_lifecycle()
+    if not verify_result_run_lifecycle(run_lifecycle_snapshot):
+        print("PP_CI_RESULT_RUN_LIFECYCLE_INVALID / HOLD / DENY")
+        return 1
+    base_callback_snapshot = snapshot_base_result_callbacks()
+    if base_callback_snapshot is None:
+        print("PP_CI_BASE_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_parameters(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    result_callback_snapshot = snapshot_tracking_result_callbacks()
+    if result_callback_snapshot is None:
+        print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
+    runner_factory_snapshot = snapshot_runner_result_factory()
+    if runner_factory_snapshot is None:
+        print("PP_CI_RUNNER_RESULT_FACTORY_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_execution_parameters(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+    if not verify_text_test_runner_configuration(runner):
+        print("PP_CI_TEST_RUNNER_CONFIGURATION_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_instance_method_bindings(runner):
+        print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_output(runner, result_callback_snapshot,
+                                               subtest_callback_snapshot,
+                                               run_lifecycle_snapshot,
+                                               result_verdict_snapshot,
+                                               base_callback_snapshot,
+                                               text_result_callback_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_OUTPUT_INVALID / HOLD / DENY")
+        return 1
+    result = runner.run(combined)
+    if not verify_runner_result_factory_snapshot(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_execution_parameters(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_runner_instance_method_bindings(runner):
+        print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_text_test_runner_configuration(runner):
+        print("PP_CI_TEST_RUNNER_CONFIGURATION_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_snapshot(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_parameters(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_subtest_result_callback(subtest_callback_snapshot):
+        print("PP_CI_SUBTEST_CALLBACK_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_result_run_lifecycle(run_lifecycle_snapshot):
+        print("PP_CI_RESULT_RUN_LIFECYCLE_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_snapshot(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_parameters(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_tracking_result_callback_snapshot(result_callback_snapshot):
+        print("PP_CI_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_loader_configuration(loader):
+        print("PP_CI_TEST_LOADER_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_loader_method_snapshot(loader_method_snapshot):
+        print("PP_CI_TEST_LOADER_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
+        print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_suite_instance_method_bindings(combined):
+        print("PP_CI_TEST_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_nested_suite_instance_snapshot(suite_instance_snapshot):
+        print("PP_CI_NESTED_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_source_integrity(hashes):
+        print("PP_CI_TEST_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    # A successful test run is invalid when the audited code changed mid-run.
+    if not verify_critical_source_integrity(critical_hashes):
+        print("PP_CI_CRITICAL_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if any(sys.modules.get(name) is not module
+           for name, module in loaded_suite_modules.items()):
+        print("PP_CI_TEST_IMPORT_OBJECT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if any(not verify_suite_origin(name, hashes[name]) for name in SUITES):
+        print("PP_CI_TEST_IMPORT_ORIGIN_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_case_dispatch(expected_test_objects, case_dispatch_snapshot):
+        print("PP_CI_TEST_CASE_DISPATCH_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_method_snapshot(loaded_method_snapshot):
+        print("PP_CI_TEST_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_method_code_snapshot(loaded_code_snapshot):
+        print("PP_CI_TEST_CODE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_method_execution_parameters(loaded_method_snapshot):
+        print("PP_CI_TEST_METHOD_PARAMETERS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_method_global_namespace(loaded_method_snapshot):
+        print("PP_CI_TEST_GLOBAL_NAMESPACE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_class_bindings(expected_test_objects):
+        print("PP_CI_TEST_CLASS_BINDING_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_suite_loader_hook_absent():
+        print("PP_CI_LOAD_TESTS_HOOK_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_module_fixture_hooks_absent():
+        print("PP_CI_MODULE_FIXTURE_HOOKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_fixture_hook_snapshot(
+            loaded_fixture_snapshot, expected_test_objects):
+        print("PP_CI_TEST_FIXTURE_HOOKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_fixture_hook_execution_context(loaded_fixture_snapshot):
+        print("PP_CI_TEST_FIXTURE_CONTEXT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+
+    if not verify_imported_critical_module_origins(critical_hashes):
+        print("PP_CI_CRITICAL_IMPORT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if any(sys.modules.get(name) is not module
+           for name, module in loaded_critical_modules.items()):
+        print("PP_CI_CRITICAL_IMPORT_OBJECT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    # A count alone cannot detect duplicated or substituted executions.
+    started = getattr(result, "started_test_ids", None)
+    if (type(started) is not list
+            or any(type(item) is not str for item in started)
+            or sorted(started) != sorted(expected_started_ids)):
+        print("PP_CI_EXECUTED_TEST_ID_MISMATCH / HOLD / DENY")
+        return 1
+    # Each test must also finish exactly once. Equal start/stop multisets
+    # are insufficient if lifecycle events are misordered or interleaved.
+    stopped = getattr(result, "stopped_test_ids", None)
+    events = getattr(result, "test_lifecycle_events", None)
+    expected_events = [
+        event
+        for test_id in started
+        for event in (("start", test_id), ("stop", test_id))
+    ]
+    if (type(stopped) is not list
+            or any(type(item) is not str for item in stopped)
+            or stopped != started
+            or type(events) is not list
+            or events != expected_events):
+        print("PP_CI_TEST_LIFECYCLE_MISMATCH / HOLD / DENY")
+        return 1
+    # Every started test must produce exactly one successful unittest
+    # outcome, in the same order. A start/stop pair by itself is not a PASS.
+    outcomes = getattr(result, "test_outcome_events", None)
+    expected_outcomes = [("success", test_id) for test_id in started]
+    if type(outcomes) is not list or outcomes != expected_outcomes:
+        print("PP_CI_TEST_OUTCOME_MISMATCH / HOLD / DENY")
+        return 1
+    # Reconcile the actual chronological callbacks, not just independent
+    # start/stop and success lists. Each successful test is a triplet.
+    trace = getattr(result, "test_event_trace", None)
+    expected_trace = [
+        event
+        for test_id in started
+        for event in (("start", test_id), ("success", test_id), ("stop", test_id))
+    ]
+    if type(trace) is not list or trace != expected_trace:
+        print("PP_CI_TEST_EVENT_ORDER_MISMATCH / HOLD / DENY")
+        return 1
+    if (not result.wasSuccessful()
+            or result.testsRun != sum(declared.values())
+            or result.testsRun == 0
+            or result.skipped
+            or result.expectedFailures
+            or result.unexpectedSuccesses):
+        print("PP_CI_INCOMPLETE_OR_FAILED / HOLD / DENY")
+        return 1
+    # Same name is not the same loaded TestCase instance. Retain strong
+    # references above so Python cannot reuse an object identity mid-run.
+    expected_object_ids = [id(case) for case in expected_test_objects]
+    started_objects = getattr(result, "started_test_object_ids", None)
+    stopped_objects = getattr(result, "stopped_test_object_ids", None)
+    if (type(started_objects) is not list
+            or type(stopped_objects) is not list
+            or started_objects != expected_object_ids
+            or stopped_objects != expected_object_ids):
+        print("PP_CI_EXECUTED_TEST_OBJECT_MISMATCH / HOLD / DENY")
+        return 1
+    if not verify_tracking_result_instance_bindings(result, result_callback_snapshot):
+        print("PP_CI_RESULT_INSTANCE_CALLBACK_INVALID / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_method(result, result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_METHOD_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_execution_parameters(result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_executed_result_journal_separation(result):
+        print("PP_CI_EXECUTED_RESULT_JOURNAL_ALIAS / HOLD / DENY")
+        return 1
+    if not verify_result_instance_run_lifecycle(result, run_lifecycle_snapshot):
+        print("PP_CI_RESULT_INSTANCE_RUN_LIFECYCLE_INVALID / HOLD / DENY")
+        return 1
+    if not verify_executed_result_verdict_consistency(result, result_verdict_snapshot):
+        print("PP_CI_EXECUTED_RESULT_VERDICT_INCONSISTENT / HOLD / DENY")
+        return 1
+    if not verify_executed_subtest_callback_binding(result, subtest_callback_snapshot):
+        print("PP_CI_EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID / HOLD / DENY")
+        return 1
+    print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run(sys.argv[1:]))
