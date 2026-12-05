@@ -6247,5 +6247,88 @@ class MutableStdlibSubclassClosureV141Tests(unittest.TestCase):
                 del fn.pp_v141_module
 
 
+class ThreadExecutorRuntimeQuarantineV142Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(142, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_thread_rejected_without_starting(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        worker = threading.Thread(target=lambda: None)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(freeze_factory_metadata_tree({"thread": worker}))
+        self.assertFalse(worker.is_alive())
+
+    def test_timer_and_thread_subclasses_are_rejected(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowThread(threading.Thread):
+            pass
+        for worker in (threading.Timer(60, lambda: None), ShadowThread()):
+            with self.subTest(kind=type(worker).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"thread": worker}]}))
+
+    def test_thread_local_mutation_and_subclass_rejected(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowLocal(threading.local):
+            pass
+        for value in (threading.local(), ShadowLocal()):
+            value.state = "before"
+            self.assertIsNone(freeze_factory_metadata_tree({"local": value}))
+            value.state = "after"
+            self.assertIsNone(freeze_factory_metadata_tree({"local": value}))
+
+    def test_executor_and_subclass_rejected_without_submitting_work(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowExecutor(concurrent.futures.Executor):
+            pass
+        for value in (concurrent.futures.Executor(), ShadowExecutor()):
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [value]}))
+
+    def test_thread_pool_executor_rejected_before_and_after_shutdown(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"executor": executor}))
+        finally:
+            executor.shutdown(wait=True)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"executor": executor}))
+
+    def test_factory_probe_injecting_thread_local_fails_closed(self):
+        import threading
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = threading.local()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v142_local = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v142_local"):
+                del fn.pp_v142_local
+
+
 if __name__ == "__main__":
     unittest.main()
