@@ -5707,5 +5707,88 @@ class DescriptorMetadataQuarantineV135Tests(unittest.TestCase):
                 del fn.pp_v135_descriptor
 
 
+class WeakLifecycleMetadataQuarantineV136Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(136, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_weak_key_dictionary_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        holder = weakref.WeakKeyDictionary()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"weak_keys": holder}]}))
+
+    def test_weak_value_dictionary_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        holder = weakref.WeakValueDictionary()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"weak_values": holder}))
+
+    def test_weak_set_and_subclass_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowWeakSet(weakref.WeakSet):
+            pass
+        for holder in (weakref.WeakSet(), ShadowWeakSet()):
+            with self.subTest(kind=type(holder).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [holder]}))
+
+    def test_weak_method_rejected_before_target_collection(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            def check(self):
+                return "safe"
+        target = Target()
+        bound = weakref.WeakMethod(target.check)
+        self.assertIsNone(freeze_factory_metadata_tree({"weak_method": bound}))
+        self.assertIsNotNone(bound())
+
+    def test_finalizer_rejected_without_callback_execution(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            pass
+        callback_calls = []
+        target = Target()
+        finalizer = weakref.finalize(target, callback_calls.append, "called")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"finalizer": finalizer}]}))
+            self.assertEqual(callback_calls, [])
+        finally:
+            finalizer.detach()
+
+    def test_factory_probe_injecting_weak_collection_fails_closed(self):
+        import weakref
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        holder = weakref.WeakValueDictionary()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v136_weak_values = holder
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v136_weak_values"):
+                del fn.pp_v136_weak_values
+
+
 if __name__ == "__main__":
     unittest.main()
