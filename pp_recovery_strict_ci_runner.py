@@ -42,6 +42,7 @@ import unittest.mock
 import urllib.request
 import weakref
 import zipfile
+import xml.etree.ElementTree
 from pathlib import Path
 
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT, audit_security_inventory
@@ -826,6 +827,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              contextlib.redirect_stdout,
                              contextlib.redirect_stderr)):
             raise ValueError("stateful context manager metadata not supported")
+        # XML elements and trees retain mutable tags, text, attributes,
+        # child order and root bindings without changing identity.
+        # Classify by type only, without serialization, iteration,
+        # attribute access or calling custom element/tree hooks.
+        if issubclass(kind, (xml.etree.ElementTree.Element,
+                             xml.etree.ElementTree.ElementTree)):
+            raise ValueError("stateful XML tree metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
