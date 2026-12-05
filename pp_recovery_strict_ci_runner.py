@@ -611,6 +611,16 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             # binary buffers cannot safely use opaque identity-only checks.
             # Refuse by exact type without invoking their iteration hooks.
             raise ValueError("mutable standard-library metadata not supported")
+        # Subclasses of recognized containers must not escape to the opaque
+        # identity-only branch. Check the type, never inspect user data or
+        # dispatch subclass iteration/equality hooks.
+        if kind not in (dict, list, tuple, bytearray, set, frozenset,
+                        collections.deque, array.array,
+                        io.StringIO, io.BytesIO) and issubclass(
+                kind, (dict, list, tuple, bytearray, set, frozenset,
+                       collections.deque, array.array,
+                       io.StringIO, io.BytesIO)):
+            raise ValueError("metadata container subclass not supported")
         if kind not in (dict, list, tuple):
             return ("opaque", kind, item)
         marker = id(item)
