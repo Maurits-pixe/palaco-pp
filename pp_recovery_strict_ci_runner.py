@@ -759,6 +759,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (subprocess.Popen,
                              multiprocessing.process.BaseProcess)):
             raise ValueError("process lifecycle metadata not supported")
+        # Mocks retain mutable call history, child mocks, side effects and
+        # return values while object identity stays constant. Reject the
+        # entire unittest.mock object family without touching instance
+        # attributes or triggering any configured mock behavior.
+        if issubclass(kind, unittest.mock.NonCallableMock):
+            raise ValueError("stateful mock metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
