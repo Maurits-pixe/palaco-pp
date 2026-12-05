@@ -5790,5 +5790,96 @@ class WeakLifecycleMetadataQuarantineV136Tests(unittest.TestCase):
                 del fn.pp_v136_weak_values
 
 
+class IOResourceMetadataQuarantineV137Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(137, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_raw_file_io_is_rejected(self):
+        import io
+        from tempfile import TemporaryFile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        with TemporaryFile(mode="w+b") as handle:
+            self.assertIs(type(handle), io.BufferedRandom)
+            self.assertIsNone(freeze_factory_metadata_tree({"handle": handle}))
+
+    def test_text_file_io_is_rejected_when_nested(self):
+        from tempfile import TemporaryFile
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        with TemporaryFile(mode="w+t", encoding="utf-8") as handle:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"text_stream": handle}]}))
+
+    def test_buffered_reader_and_writer_are_rejected(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        reader = io.BufferedReader(io.BytesIO(b"safe"))
+        writer = io.BufferedWriter(io.BytesIO())
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
+            self.assertIsNone(freeze_factory_metadata_tree({"writer": writer}))
+        finally:
+            reader.close()
+            writer.close()
+
+    def test_custom_iobase_subclass_rejected_without_hooks(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileIO(io.IOBase):
+            def readable(self):
+                raise AssertionError("readable hook executed")
+            def read(self, *args):
+                raise AssertionError("read hook executed")
+            def __iter__(self):
+                raise AssertionError("iterator hook executed")
+        stream = HostileIO()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [stream]}))
+        finally:
+            stream.close()
+
+    def test_io_state_changes_do_not_bypass_quarantine(self):
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stream = io.BytesIO(b"before")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+            stream.seek(0)
+            stream.write(b"after!")
+            self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+        finally:
+            stream.close()
+        self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+
+    def test_factory_probe_injecting_buffered_io_fails_closed(self):
+        import io
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        handle = io.BufferedReader(io.BytesIO(b"forged"))
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v137_io = handle
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v137_io"):
+                del fn.pp_v137_io
+            handle.close()
+
+
 if __name__ == "__main__":
     unittest.main()
