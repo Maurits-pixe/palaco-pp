@@ -17,6 +17,8 @@ import contextvars
 import email.message
 import functools
 import hashlib
+import http.client
+import http.cookiejar
 import inspect
 import io
 import itertools
@@ -36,6 +38,7 @@ import threading
 import types
 import unittest
 import unittest.mock
+import urllib.request
 import weakref
 import zipfile
 from pathlib import Path
@@ -807,6 +810,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              argparse.Namespace,
                              argparse.ArgumentParser)):
             raise ValueError("configuration runtime metadata not supported")
+        # HTTP client connections, request objects and cookie jars retain
+        # mutable transport, headers and session state across calls.
+        # Classify without opening sockets, reading cookies, dispatching
+        # requests or invoking instance-defined hooks.
+        if issubclass(kind, (http.client.HTTPConnection,
+                             http.cookiejar.CookieJar,
+                             urllib.request.Request)):
+            raise ValueError("HTTP client/session metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
