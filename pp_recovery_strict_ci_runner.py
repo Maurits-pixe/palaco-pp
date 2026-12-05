@@ -29,6 +29,7 @@ import sys
 import threading
 import types
 import unittest
+import unittest.mock
 import weakref
 from pathlib import Path
 
