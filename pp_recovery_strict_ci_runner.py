@@ -672,6 +672,16 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if kind in (types.GetSetDescriptorType, types.MemberDescriptorType,
                     types.MethodDescriptorType, types.WrapperDescriptorType):
             raise ValueError("builtin metadata descriptor not supported")
+        # Weak containers can lose entries when referents disappear. Weak
+        # methods and finalizers also retain lifecycle-dependent state.
+        # Object identity is not evidence that these values are unchanged.
+        # Classify by type only, without looking up referents, invoking
+        # callbacks or traversing metadata-supplied weak collections.
+        if issubclass(kind, (weakref.WeakKeyDictionary,
+                             weakref.WeakValueDictionary,
+                             weakref.WeakSet, weakref.WeakMethod,
+                             weakref.finalize)):
+            raise ValueError("weak lifecycle metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
