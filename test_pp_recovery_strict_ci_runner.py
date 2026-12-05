@@ -6858,5 +6858,113 @@ class RandomGeneratorStateQuarantineV148Tests(unittest.TestCase):
                 del fn.pp_v148_random
 
 
+class DatabaseResourceStateQuarantineV149Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(149, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_connection_rejected_before_and_after_transaction(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = sqlite3.connect(":memory:")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+            connection.execute("CREATE TABLE sample (value TEXT)")
+            connection.execute("INSERT INTO sample VALUES ('safe')")
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+            connection.rollback()
+        finally:
+            connection.close()
+        self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+
+    def test_cursor_rejected_before_and_after_fetch(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = sqlite3.connect(":memory:")
+        try:
+            cursor = connection.execute("SELECT 149")
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"cursor": cursor}]}))
+            self.assertEqual(cursor.fetchone(), (149,))
+            self.assertIsNone(freeze_factory_metadata_tree({"cursor": cursor}))
+            cursor.close()
+        finally:
+            connection.close()
+
+    def test_connection_subclass_rejected_without_overridden_hooks(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileConnection(sqlite3.Connection):
+            def execute(self, *args, **kwargs):
+                raise AssertionError("execute hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr hook invoked")
+        connection = sqlite3.connect(":memory:", factory=HostileConnection)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"connection": connection}]}))
+        finally:
+            connection.close()
+
+    def test_cursor_subclass_rejected_without_fetching(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileCursor(sqlite3.Cursor):
+            def fetchone(self):
+                raise AssertionError("fetch hook invoked")
+            def execute(self, *args, **kwargs):
+                raise AssertionError("execute hook invoked")
+        connection = sqlite3.connect(":memory:")
+        try:
+            cursor = connection.cursor(factory=HostileCursor)
+            self.assertIsNone(freeze_factory_metadata_tree({"cursor": cursor}))
+            cursor.close()
+        finally:
+            connection.close()
+
+    def test_blob_handle_rejected_without_reading(self):
+        import sqlite3
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("CREATE TABLE sample (value BLOB)")
+            rowid = connection.execute(
+                "INSERT INTO sample VALUES (zeroblob(4))").lastrowid
+            with connection.blobopen("sample", "value", rowid) as blob:
+                before = blob.tell()
+                self.assertIsNone(freeze_factory_metadata_tree({"blob": blob}))
+                self.assertEqual(blob.tell(), before)
+        finally:
+            connection.close()
+
+    def test_factory_probe_injecting_sqlite_connection_fails_closed(self):
+        import sqlite3
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = sqlite3.connect(":memory:")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v149_connection = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v149_connection"):
+                del fn.pp_v149_connection
+            payload.close()
+
+
 if __name__ == "__main__":
     unittest.main()
