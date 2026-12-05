@@ -15,6 +15,7 @@ import concurrent.futures
 import configparser
 import contextlib
 import contextvars
+import decimal
 import email.message
 import functools
 import hashlib
@@ -834,6 +835,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (xml.etree.ElementTree.Element,
                              xml.etree.ElementTree.ElementTree)):
             raise ValueError("stateful XML tree metadata not supported")
+        # Decimal arithmetic contexts retain mutable precision, rounding,
+        # traps and signal flags while object identity stays unchanged.
+        # Reject the Context family without performing calculations,
+        # reading signal maps or accessing metadata-supplied attributes.
+        if issubclass(kind, decimal.Context):
+            raise ValueError("decimal context metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
