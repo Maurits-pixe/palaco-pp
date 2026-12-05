@@ -13,6 +13,7 @@ import functools
 import hashlib
 import inspect
 import io
+import itertools
 import re
 import sys
 import types
@@ -571,6 +572,17 @@ _STATEFUL_METADATA_ITERATOR_TYPES = (
     type(reversed(())), type(iter(collections.deque())),
     type(iter(memoryview(b""))),
     type(iter(lambda: None, None)),
+    # itertools iterator factories are themselves stable built-in classes.
+    # This names their types without constructing or advancing any iterator
+    # supplied through security metadata.
+    itertools.count, itertools.cycle, itertools.repeat,
+    itertools.chain, itertools.islice, itertools.accumulate,
+    itertools.compress, itertools.dropwhile, itertools.takewhile,
+    itertools.groupby, itertools.starmap, itertools.product,
+    itertools.permutations, itertools.combinations,
+    itertools.combinations_with_replacement,
+    itertools.zip_longest, itertools.filterfalse, itertools.pairwise,
+    type(itertools.tee(())[0]),
 )
 
 
