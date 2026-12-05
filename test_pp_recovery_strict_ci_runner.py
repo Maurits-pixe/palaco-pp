@@ -5881,5 +5881,88 @@ class IOResourceMetadataQuarantineV137Tests(unittest.TestCase):
             handle.close()
 
 
+class SynchronizationStateQuarantineV138Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(138, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_lock_rejected_before_and_during_acquisition(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        lock = threading.Lock()
+        self.assertIsNone(freeze_factory_metadata_tree({"lock": lock}))
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"lock": lock}))
+        finally:
+            lock.release()
+
+    def test_rlock_rejected_when_nested(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        lock = threading.RLock()
+        with lock:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"rlock": lock}]}))
+
+    def test_event_rejected_before_and_after_signal(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        event = threading.Event()
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+        event.set()
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+
+    def test_condition_and_semaphores_rejected(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (threading.Condition(), threading.Semaphore(2),
+                      threading.BoundedSemaphore(2))
+        for value in candidates:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"primitive": value}]}))
+
+    def test_barrier_and_subclass_rejected_without_wait(self):
+        import threading
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowEvent(threading.Event):
+            def wait(self, *args, **kwargs):
+                raise AssertionError("wait invoked")
+            def is_set(self):
+                raise AssertionError("is_set invoked")
+        barrier = threading.Barrier(2)
+        event = ShadowEvent()
+        self.assertIsNone(freeze_factory_metadata_tree({"barrier": barrier}))
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+
+    def test_factory_probe_injecting_event_fails_closed(self):
+        import threading
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        event = threading.Event()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v138_event = event
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v138_event"):
+                del fn.pp_v138_event
+
+
 if __name__ == "__main__":
     unittest.main()
