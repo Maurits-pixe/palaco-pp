@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import io
 import itertools
+import logging
 import queue
 import re
 import sys
@@ -730,6 +731,15 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # metadata-supplied instances.
         if issubclass(kind, (queue.Queue, queue.SimpleQueue)):
             raise ValueError("thread-safe queue metadata not supported")
+        # Logger, handler, filter and log-record objects carry mutable
+        # levels, callbacks, formatters, handlers, messages and metadata.
+        # Their identity cannot attest that runtime state is unchanged.
+        # Never emit logs, format a record or access instance attributes
+        # while classifying metadata-supplied logging objects.
+        if issubclass(kind, (logging.Logger, logging.Handler,
+                             logging.Filter, logging.LogRecord,
+                             logging.Formatter)):
+            raise ValueError("logging runtime metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
