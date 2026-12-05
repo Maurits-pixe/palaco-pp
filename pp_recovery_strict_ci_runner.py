@@ -13,6 +13,7 @@ import array
 import collections
 import concurrent.futures
 import configparser
+import contextlib
 import contextvars
 import email.message
 import functools
@@ -818,6 +819,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              http.cookiejar.CookieJar,
                              urllib.request.Request)):
             raise ValueError("HTTP client/session metadata not supported")
+        # Exit stacks keep mutable callback stacks and lifecycle state.
+        # Redirectors replace process-wide stream bindings while active.
+        # Never enter, exit, close or invoke metadata-supplied managers.
+        if issubclass(kind, (contextlib.ExitStack, contextlib.AsyncExitStack,
+                             contextlib.redirect_stdout,
+                             contextlib.redirect_stderr)):
+            raise ValueError("stateful context manager metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
