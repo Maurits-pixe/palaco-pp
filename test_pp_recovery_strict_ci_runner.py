@@ -6698,5 +6698,83 @@ class ProcessLifecycleStateQuarantineV146Tests(unittest.TestCase):
                 del fn.pp_v146_process
 
 
+class MockObjectStateQuarantineV147Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(147, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_mock_rejected_before_and_after_call_history_change(self):
+        from unittest.mock import Mock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = Mock()
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+        payload("invoked")
+        self.assertEqual(payload.call_count, 1)
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+        self.assertEqual(payload.call_count, 1)
+
+    def test_magic_and_noncallable_mock_subclasses_rejected(self):
+        from unittest.mock import MagicMock, NonCallableMock, NonCallableMagicMock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for kind in (MagicMock, NonCallableMock, NonCallableMagicMock):
+            with self.subTest(kind=kind.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"mock": kind()}]}))
+
+    def test_async_mock_rejected_without_running_a_coroutine(self):
+        from unittest.mock import AsyncMock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = AsyncMock()
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+        self.assertEqual(payload.await_count, 0)
+        self.assertEqual(payload.call_count, 0)
+
+    def test_property_mock_rejected_without_descriptor_access(self):
+        from unittest.mock import PropertyMock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = PropertyMock(side_effect=AssertionError("descriptor executed"))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"property": payload}]}))
+        self.assertEqual(payload.call_count, 0)
+
+    def test_hostile_mock_subclass_hooks_not_executed(self):
+        from unittest.mock import Mock
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileMock(Mock):
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+            def __call__(self, *args, **kwargs):
+                raise AssertionError("call hook executed")
+        payload = HostileMock()
+        self.assertIsNone(freeze_factory_metadata_tree({"mock": payload}))
+
+    def test_factory_probe_injecting_mock_fails_closed(self):
+        from unittest.mock import Mock
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = Mock()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v147_mock = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v147_mock"):
+                del fn.pp_v147_mock
+
+
 if __name__ == "__main__":
     unittest.main()
