@@ -661,6 +661,17 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              contextvars.Context, contextvars.ContextVar,
                              contextvars.Token)):
             raise ValueError("callable/context metadata not supported")
+        # Descriptors can retain functions, registration maps and mutable
+        # cached state despite an unchanged descriptor object identity.
+        # Classify using its concrete type only: never invoke __get__,
+        # __set__, __set_name__ or a wrapped function in proof metadata.
+        if issubclass(kind, (property, staticmethod, classmethod,
+                             functools.cached_property,
+                             functools.singledispatchmethod)):
+            raise ValueError("stateful metadata descriptor not supported")
+        if kind in (types.GetSetDescriptorType, types.MemberDescriptorType,
+                    types.MethodDescriptorType, types.WrapperDescriptorType):
+            raise ValueError("builtin metadata descriptor not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
