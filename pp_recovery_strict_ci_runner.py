@@ -15,6 +15,7 @@ import re
 import sys
 import types
 import unittest
+import weakref
 from pathlib import Path
 
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT, audit_security_inventory
@@ -599,6 +600,9 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                     collections.UserDict, collections.UserList,
                     collections.ChainMap, collections.UserString,
                     types.MappingProxyType, types.SimpleNamespace,
+                    types.ModuleType, types.CellType,
+                    weakref.ReferenceType, weakref.ProxyType,
+                    weakref.CallableProxyType,
                     io.BytesIO, io.StringIO, array.array):
             # Mutable stdlib containers, proxies onto mutable mappings and
             # binary buffers cannot safely use opaque identity-only checks.
