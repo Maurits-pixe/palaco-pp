@@ -24,8 +24,10 @@ import http.cookiejar
 import inspect
 import io
 import itertools
+import json
 import logging
 import multiprocessing.process
+import pickle
 import queue
 import random
 import re
@@ -841,6 +843,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # reading signal maps or accessing metadata-supplied attributes.
         if issubclass(kind, decimal.Context):
             raise ValueError("decimal context metadata not supported")
+        # Pickle readers/writers keep mutable memo and stream state;
+        # JSON codec instances retain configurable behavior and can
+        # accumulate subclass-defined state without changing identity.
+        # Classify only the concrete type, never dump/load, encode/decode,
+        # consult memos or access any metadata-supplied instance hooks.
+        if issubclass(kind, (pickle.Pickler, pickle.Unpickler,
+                             json.JSONEncoder, json.JSONDecoder)):
+            raise ValueError("serialization runtime metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
