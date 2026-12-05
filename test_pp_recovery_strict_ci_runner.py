@@ -5346,5 +5346,81 @@ class ScalarSubclassMetadataQuarantineV131Tests(unittest.TestCase):
                 del fn.pp_v131_scalar
 
 
+class CallableAndContextQuarantineV132Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [132, "safe", {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_partial_keyword_mutation_is_quarantined(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        def target(*, state):
+            return state
+        wrapped = functools.partial(target, state="before")
+        self.assertIsNone(freeze_factory_metadata_tree({"partial": wrapped}))
+        wrapped.keywords["state"] = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"partial": wrapped}))
+
+    def test_partial_subclass_is_quarantined(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowPartial(functools.partial):
+            pass
+        value = ShadowPartial(str, 132)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": value}]}))
+
+    def test_partialmethod_is_quarantined(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        value = functools.partialmethod(str.replace, "a", "b")
+        self.assertIsNone(freeze_factory_metadata_tree({"partialmethod": value}))
+
+    def test_context_and_contextvar_are_quarantined(self):
+        import contextvars
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = contextvars.copy_context()
+        variable = contextvars.ContextVar("v132_state")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"variable": variable}))
+
+    def test_live_context_token_is_quarantined(self):
+        import contextvars
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        variable = contextvars.ContextVar("v132_token")
+        token = variable.set("safe")
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"token": token}))
+        finally:
+            variable.reset(token)
+
+    def test_factory_probe_injecting_partial_fails_closed(self):
+        import functools
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v132_partial = functools.partial(str, 132)
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v132_partial"):
+                del fn.pp_v132_partial
+
+
 if __name__ == "__main__":
     unittest.main()
