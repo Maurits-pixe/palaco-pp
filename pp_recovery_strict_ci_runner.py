@@ -10,6 +10,7 @@ import asyncio
 import ast
 import array
 import collections
+import concurrent.futures
 import contextvars
 import functools
 import hashlib
@@ -709,6 +710,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              asyncio.Condition, asyncio.Semaphore,
                              asyncio.Barrier, asyncio.Queue)):
             raise ValueError("async synchronization metadata not supported")
+        # Futures and tasks can resolve, fail, cancel or complete while
+        # retaining object identity; their callbacks and waiter state also
+        # change. Reject the families without polling, awaiting, scheduling
+        # or invoking any metadata-supplied future/task.
+        if issubclass(kind, (asyncio.Future, concurrent.futures.Future)):
+            raise ValueError("future/task metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
