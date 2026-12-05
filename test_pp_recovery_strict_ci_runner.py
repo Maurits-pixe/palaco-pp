@@ -7150,5 +7150,89 @@ class MIMEMessageStateQuarantineV151Tests(unittest.TestCase):
                 del fn.pp_v151_email_message
 
 
+class ConfigurationStateQuarantineV152Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(152, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_config_parser_rejected_before_and_after_change(self):
+        import configparser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = configparser.ConfigParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser["security"] = {"mode": "hold"}
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser["security"]["mode"] = "deny"
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+
+    def test_raw_parser_and_subclass_rejected(self):
+        import configparser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowParser(configparser.RawConfigParser):
+            pass
+        for parser in (configparser.RawConfigParser(), ShadowParser()):
+            with self.subTest(kind=type(parser).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"parser": parser}]}))
+
+    def test_section_proxy_rejected_without_getting_values(self):
+        import configparser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = configparser.ConfigParser()
+        parser["security"] = {"mode": "deny"}
+        section = parser["security"]
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"section": section}]}))
+        self.assertEqual(section["mode"], "deny")
+
+    def test_argparse_namespace_rejected_before_and_after_mutation(self):
+        import argparse
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        namespace = argparse.Namespace(mode="hold")
+        self.assertIsNone(freeze_factory_metadata_tree({"args": namespace}))
+        namespace.mode = "deny"
+        self.assertIsNone(freeze_factory_metadata_tree({"args": namespace}))
+
+    def test_parser_subclass_rejected_without_parse_hooks(self):
+        import argparse
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileParser(argparse.ArgumentParser):
+            def parse_args(self, *args, **kwargs):
+                raise AssertionError("parse_args executed")
+            def parse_known_args(self, *args, **kwargs):
+                raise AssertionError("parse_known_args executed")
+            def __repr__(self):
+                raise AssertionError("repr executed")
+        parser = HostileParser(add_help=False)
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+
+    def test_factory_probe_injecting_namespace_fails_closed(self):
+        import argparse
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = argparse.Namespace(mode="deny")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v152_namespace = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v152_namespace"):
+                del fn.pp_v152_namespace
+
+
 if __name__ == "__main__":
     unittest.main()
