@@ -5614,5 +5614,98 @@ class ItertoolsExecutionStateQuarantineV134Tests(unittest.TestCase):
                 del fn.pp_v134_iterator
 
 
+class DescriptorMetadataQuarantineV135Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(135, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_property_and_property_subclass_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowProperty(property):
+            pass
+        def getter(obj):
+            return "safe"
+        for descriptor in (property(getter), ShadowProperty(getter)):
+            with self.subTest(kind=type(descriptor).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"descriptor": descriptor}]}))
+
+    def test_staticmethod_and_classmethod_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        def target(*args):
+            return args
+        for descriptor in (staticmethod(target), classmethod(target)):
+            with self.subTest(kind=type(descriptor).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"descriptor": descriptor}))
+
+    def test_cached_property_rejected_without_getter_execution(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        calls = []
+        def getter(obj):
+            calls.append("called")
+            return 135
+        descriptor = functools.cached_property(getter)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [descriptor]}))
+        self.assertEqual(calls, [])
+
+    def test_singledispatchmethod_rejected_without_dispatch(self):
+        import functools
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        calls = []
+        def target(self, arg):
+            calls.append(arg)
+            return arg
+        descriptor = functools.singledispatchmethod(target)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"descriptor": descriptor}))
+        self.assertEqual(calls, [])
+
+    def test_builtin_descriptors_quarantined(self):
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Slotted:
+            __slots__ = ("value",)
+        candidates = (
+            (str.upper, types.MethodDescriptorType),
+            (object.__str__, types.WrapperDescriptorType),
+            (Slotted.value, types.MemberDescriptorType),
+            (int.real, types.GetSetDescriptorType),
+        )
+        for descriptor, expected_type in candidates:
+            with self.subTest(kind=expected_type.__name__):
+                self.assertIs(type(descriptor), expected_type)
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"descriptor": descriptor}]}))
+
+    def test_factory_probe_injecting_property_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        descriptor = property(lambda obj: "forged")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v135_descriptor = descriptor
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v135_descriptor"):
+                del fn.pp_v135_descriptor
+
+
 if __name__ == "__main__":
     unittest.main()
