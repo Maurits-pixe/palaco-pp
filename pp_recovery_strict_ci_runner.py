@@ -619,6 +619,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             raise ValueError("exception instance metadata not supported")
         if kind in (types.MethodType, types.BuiltinMethodType):
             raise ValueError("bound method metadata not supported")
+        # A scalar subclass may carry a mutable instance dictionary despite
+        # its immutable-looking numeric or textual base value. Refuse it
+        # before the opaque identity-only fallback, without invoking any
+        # subclass-defined comparison, formatting or conversion methods.
+        if kind not in (str, bytes, int, float, bool) and issubclass(
+                kind, (str, bytes, int, float)):
+            raise ValueError("metadata scalar subclass not supported")
         # Subclasses of recognized containers must not escape to the opaque
         # identity-only branch. Check the type, never inspect user data or
         # dispatch subclass iteration/equality hooks.
