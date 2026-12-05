@@ -5020,5 +5020,82 @@ class MutableRuntimeReferenceQuarantineV127Tests(unittest.TestCase):
                 del fn.pp_v127_module
 
 
+class ExecutionStateRuntimeQuarantineV128Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_builtin_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"nested": [{"value": "safe"}, bytearray(b"safe")]}
+        frozen = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(frozen)
+        self.assertTrue(verify_factory_metadata_tree(metadata, frozen))
+
+    def test_active_frame_is_quarantined(self):
+        import inspect
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        frame = inspect.currentframe()
+        try:
+            self.assertIsNotNone(frame)
+            self.assertIsNone(freeze_factory_metadata_tree({"frame": frame}))
+        finally:
+            del frame
+
+    def test_traceback_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        try:
+            raise ValueError("synthetic-v128")
+        except ValueError as exc:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"traceback": exc.__traceback__}]}))
+
+    def test_generator_and_coroutine_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        def generator():
+            yield "safe"
+        async def coroutine():
+            return "safe"
+        gen = generator()
+        coro = coroutine()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"generator": gen}))
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"coroutine": coro}]}))
+        finally:
+            gen.close()
+            coro.close()
+
+    def test_async_generator_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        async def generator():
+            yield "safe"
+        gen = generator()
+        self.assertIsNone(freeze_factory_metadata_tree({"async_generator": gen}))
+
+    def test_factory_probe_injecting_generator_fails_closed(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def generator():
+            yield "unsafe"
+        gen = generator()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v128_generator = gen
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v128_generator"):
+                del fn.pp_v128_generator
+            gen.close()
+
+
 if __name__ == "__main__":
     unittest.main()
