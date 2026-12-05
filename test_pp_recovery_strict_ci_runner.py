@@ -5964,5 +5964,91 @@ class SynchronizationStateQuarantineV138Tests(unittest.TestCase):
                 del fn.pp_v138_event
 
 
+class AsyncSynchronizationStateQuarantineV139Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(139, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_async_lock_is_quarantined_without_acquisition(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        lock = asyncio.Lock()
+        self.assertFalse(lock.locked())
+        self.assertIsNone(freeze_factory_metadata_tree({"lock": lock}))
+        self.assertFalse(lock.locked())
+
+    def test_async_event_rejected_before_and_after_set(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        event = asyncio.Event()
+        self.assertIsNone(freeze_factory_metadata_tree({"event": event}))
+        event.set()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"event": event}]}))
+
+    def test_async_condition_semaphores_and_barrier_rejected(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        candidates = (asyncio.Condition(), asyncio.Semaphore(2),
+                      asyncio.BoundedSemaphore(2), asyncio.Barrier(2))
+        for value in candidates:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"primitive": value}]}))
+
+    def test_async_queue_variants_rejected_before_and_after_put(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for queue_type in (asyncio.Queue, asyncio.PriorityQueue,
+                           asyncio.LifoQueue):
+            queue = queue_type()
+            with self.subTest(kind=queue_type.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"queue": queue}))
+                queue.put_nowait(139)
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"queue": queue}))
+                self.assertEqual(queue.qsize(), 1)
+
+    def test_subclasses_are_quarantined_without_custom_hooks(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileQueue(asyncio.Queue):
+            def get_nowait(self):
+                raise AssertionError("queue hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        queue = HostileQueue()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [queue]}))
+
+    def test_factory_probe_injecting_async_event_fails_closed(self):
+        import asyncio
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        event = asyncio.Event()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v139_async_event = event
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v139_async_event"):
+                del fn.pp_v139_async_event
+
+
 if __name__ == "__main__":
     unittest.main()
