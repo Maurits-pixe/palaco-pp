@@ -5,6 +5,7 @@ produce nonzero exit status. Intended for CI; no production operations.
 """
 from __future__ import annotations
 
+import _thread
 import ast
 import array
 import collections
@@ -16,6 +17,7 @@ import io
 import itertools
 import re
 import sys
+import threading
 import types
 import unittest
 import weakref
@@ -689,6 +691,15 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # custom IOBase implementations and their subclasses.
         if issubclass(kind, io.IOBase):
             raise ValueError("stateful I/O resource metadata not supported")
+        # Synchronization primitives change their acquisition, signalled
+        # and waiter state without changing the enclosing Python identity.
+        # Do not call acquire(), release(), wait(), is_set() or locked() on
+        # any metadata-supplied synchronization primitive.
+        if kind in (_thread.LockType, type(threading.RLock())):
+            raise ValueError("synchronization lock metadata not supported")
+        if issubclass(kind, (threading.Event, threading.Condition,
+                             threading.Semaphore, threading.Barrier)):
+            raise ValueError("synchronization state metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
