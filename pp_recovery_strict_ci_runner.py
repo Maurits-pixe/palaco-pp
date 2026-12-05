@@ -19,6 +19,7 @@ import decimal
 import email.message
 import functools
 import hashlib
+import hmac
 import http.client
 import http.cookiejar
 import inspect
@@ -613,6 +614,17 @@ _STATEFUL_METADATA_ITERATOR_TYPES = (
 )
 
 
+# Exact hash implementation types vary by algorithm (SHA-2, SHA-3,
+# SHAKE, BLAKE2). Obtain them exclusively from local empty constructors;
+# no untrusted supplied instance is invoked during type classification.
+_STATEFUL_DIGEST_METADATA_TYPES = frozenset((
+    type(hashlib.sha256()), type(hashlib.sha512()),
+    type(hashlib.sha3_256()), type(hashlib.shake_128()),
+    type(hashlib.blake2b()), type(hashlib.blake2s()),
+    type(hashlib.md5()), type(hashlib.sha1()),
+))
+
+
 def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                                  max_nodes: int = 256) -> tuple | None:
     """Snapshot exact built-in containers without calling custom value hooks.
@@ -851,6 +863,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (pickle.Pickler, pickle.Unpickler,
                              json.JSONEncoder, json.JSONDecoder)):
             raise ValueError("serialization runtime metadata not supported")
+        # Streaming digests and HMACs change internal compression state on
+        # update() while retaining identity. Reject known native hash
+        # implementation types and HMAC subclasses without calling
+        # update(), digest(), copy() or any supplied instance hooks.
+        if (kind in _STATEFUL_DIGEST_METADATA_TYPES
+                or issubclass(kind, hmac.HMAC)):
+            raise ValueError("stateful digest metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
