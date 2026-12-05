@@ -723,6 +723,17 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if kind not in (str, bytes, int, float, bool) and issubclass(
                 kind, (str, bytes, int, float)):
             raise ValueError("metadata scalar subclass not supported")
+        # Exact stdlib mutable classes were already rejected, but their
+        # subclasses could fall through to an opaque identity-only proof.
+        # Reject the entire known mutable class families without accessing
+        # instance attributes, custom iterators or equality methods.
+        if issubclass(kind, (collections.defaultdict,
+                             collections.OrderedDict, collections.Counter,
+                             collections.UserDict, collections.UserList,
+                             collections.ChainMap, collections.UserString,
+                             types.ModuleType, types.SimpleNamespace,
+                             weakref.ReferenceType)):
+            raise ValueError("mutable stdlib metadata subclass not supported")
         # Subclasses of recognized containers must not escape to the opaque
         # identity-only branch. Check the type, never inspect user data or
         # dispatch subclass iteration/equality hooks.
