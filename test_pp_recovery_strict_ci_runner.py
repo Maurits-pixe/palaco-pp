@@ -7495,5 +7495,84 @@ class XMLTreeStateQuarantineV155Tests(unittest.TestCase):
                 del fn.pp_v155_xml_element
 
 
+class DecimalContextStateQuarantineV156Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(156, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_decimal_context_rejected_before_and_after_precision_change(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context(prec=28)
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+        context.prec = 12
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+
+    def test_decimal_context_rejected_before_and_after_rounding_change(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context(prec=28)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+        context.rounding = decimal.ROUND_DOWN
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+
+    def test_decimal_context_traps_mutation_does_not_escape(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context()
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+        context.traps[decimal.Inexact] = True
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+
+    def test_decimal_context_signal_flags_mutation_does_not_escape(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        context = decimal.Context()
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+        context.flags[decimal.Inexact] = True
+        self.assertIsNone(freeze_factory_metadata_tree({"context": context}))
+
+    def test_decimal_context_subclass_rejected_without_instance_hooks(self):
+        import decimal
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileContext(decimal.Context):
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+            def create_decimal(self, *args, **kwargs):
+                raise AssertionError("arithmetic hook executed")
+        context = HostileContext(prec=28)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"context": context}]}))
+
+    def test_factory_probe_injecting_decimal_context_fails_closed(self):
+        import decimal
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = decimal.Context(prec=28)
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v156_decimal_context = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v156_decimal_context"):
+                del fn.pp_v156_decimal_context
+
+
 if __name__ == "__main__":
     unittest.main()
