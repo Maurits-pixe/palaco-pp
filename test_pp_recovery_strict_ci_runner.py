@@ -6330,5 +6330,97 @@ class ThreadExecutorRuntimeQuarantineV142Tests(unittest.TestCase):
                 del fn.pp_v142_local
 
 
+class ThreadSafeQueueStateQuarantineV143Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(143, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_queue_rejected_before_and_after_enqueue(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        pending = queue.Queue()
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        pending.put_nowait(143)
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        self.assertEqual(pending.get_nowait(), 143)
+        pending.task_done()
+
+    def test_simple_queue_rejected_before_and_after_enqueue(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        pending = queue.SimpleQueue()
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        pending.put(143)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"queue": pending}]}))
+        self.assertEqual(pending.get_nowait(), 143)
+
+    def test_priority_and_lifo_queue_rejected(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for kind in (queue.PriorityQueue, queue.LifoQueue):
+            pending = kind()
+            with self.subTest(kind=kind.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+                pending.put_nowait(143)
+                self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+                self.assertEqual(pending.get_nowait(), 143)
+                pending.task_done()
+
+    def test_queue_subclasses_rejected_without_overridden_hooks(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileQueue(queue.Queue):
+            def qsize(self):
+                raise AssertionError("qsize invoked")
+            def get(self, *args, **kwargs):
+                raise AssertionError("get invoked")
+            def __repr__(self):
+                raise AssertionError("repr invoked")
+        pending = HostileQueue()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"queue": pending}]}))
+
+    def test_queue_quarantine_does_not_change_item_or_task_state(self):
+        import queue
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        pending = queue.Queue()
+        pending.put_nowait("safe")
+        before_items = pending.qsize()
+        before_tasks = pending.unfinished_tasks
+        self.assertIsNone(freeze_factory_metadata_tree({"queue": pending}))
+        self.assertEqual(pending.qsize(), before_items)
+        self.assertEqual(pending.unfinished_tasks, before_tasks)
+        pending.get_nowait()
+        pending.task_done()
+
+    def test_factory_probe_injecting_queue_fails_closed(self):
+        import queue
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = queue.SimpleQueue()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v143_queue = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v143_queue"):
+                del fn.pp_v143_queue
+
+
 if __name__ == "__main__":
     unittest.main()
