@@ -5422,5 +5422,93 @@ class CallableAndContextQuarantineV132Tests(unittest.TestCase):
                 del fn.pp_v132_partial
 
 
+class IteratorStateQuarantineV133Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"history": [("safe", 133), {"verified": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_list_and_tuple_iterator_rejected_before_and_after_next(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for source in ([1, 2], (1, 2)):
+            iterator = iter(source)
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+            self.assertEqual(next(iterator), 1)
+            self.assertIsNone(freeze_factory_metadata_tree({"iterator": iterator}))
+
+    def test_dictionary_keys_values_and_set_iterators_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        values = (iter({"a": 1}), iter({"a": 1}.keys()),
+                  iter({"a": 1}.values()), iter({1, 2}),
+                  iter(frozenset((1, 2))))
+        for iterator in values:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"iterator": iterator}]}))
+
+    def test_text_bytes_range_and_buffer_iterators_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        values = (iter("a"), iter(b"a"), iter(bytearray(b"a")),
+                  iter(range(3)), iter(memoryview(b"a")))
+        for iterator in values:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"iterator": iterator}))
+
+    def test_adaptor_iterators_rejected_without_consumption(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        touched = []
+        def conversion(value):
+            touched.append(value)
+            return str(value)
+        values = (enumerate(("a",)), zip(("a",), ("b",)),
+                  map(conversion, ("a",)), filter(conversion, ("a",)),
+                  reversed(("a",)))
+        for iterator in values:
+            with self.subTest(iterator_type=type(iterator).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [iterator]}))
+        self.assertEqual(touched, [])
+
+    def test_deque_and_callable_sentinel_iterators_rejected(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        calls = []
+        def producer():
+            calls.append("called")
+            return "value"
+        values = (iter(collections.deque(("a",))),
+                  iter(producer, "stop"))
+        for iterator in values:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"iterator": iterator}))
+        self.assertEqual(calls, [])
+
+    def test_first_factory_probe_injecting_iterator_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        iterator = iter([1, 2])
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v133_iterator = iterator
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v133_iterator"):
+                del fn.pp_v133_iterator
+
+
 if __name__ == "__main__":
     unittest.main()
