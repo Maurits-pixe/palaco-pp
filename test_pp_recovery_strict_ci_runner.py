@@ -5192,5 +5192,80 @@ class BuiltinContainerSubclassQuarantineV129Tests(unittest.TestCase):
                 del fn.pp_v129_subclass
 
 
+class ExceptionAndBoundMethodQuarantineV130Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_is_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [("safe", 130), {"result": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_exception_instance_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        exc = ValueError("before")
+        self.assertIsNone(freeze_factory_metadata_tree({"error": exc}))
+        exc.args = ("after",)
+        self.assertIsNone(freeze_factory_metadata_tree({"error": exc}))
+
+    def test_nested_exception_with_traceback_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        try:
+            raise RuntimeError("v130")
+        except RuntimeError as exc:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"error": exc}]}))
+
+    def test_custom_exception_subclass_rejected_without_hooks(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileError(Exception):
+            def __getattribute__(self, key):
+                raise AssertionError("exception attribute hook executed")
+            def __str__(self):
+                raise AssertionError("exception conversion executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"exception": HostileError("safe")}))
+
+    def test_python_bound_method_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class MutableReceiver:
+            def __init__(self):
+                self.state = "before"
+            def check(self):
+                return self.state
+        receiver = MutableReceiver()
+        bound = receiver.check
+        self.assertIsNone(freeze_factory_metadata_tree({"bound": bound}))
+        receiver.state = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"bound": bound}))
+
+    def test_builtin_bound_method_is_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        holder = []
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"method": holder.append}]}))
+
+    def test_factory_probe_injecting_exception_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v130_exception = RuntimeError("forged")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v130_exception"):
+                del fn.pp_v130_exception
+
+
 if __name__ == "__main__":
     unittest.main()
