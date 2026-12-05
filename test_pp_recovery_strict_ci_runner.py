@@ -7574,5 +7574,96 @@ class DecimalContextStateQuarantineV156Tests(unittest.TestCase):
                 del fn.pp_v156_decimal_context
 
 
+class SerializationRuntimeStateQuarantineV157Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(157, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_pickle_writer_rejected_before_and_after_dump(self):
+        import io
+        import pickle
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        buffer = io.BytesIO()
+        pickler = pickle.Pickler(buffer)
+        self.assertIsNone(freeze_factory_metadata_tree({"writer": pickler}))
+        pickler.dump({"synthetic": 157})
+        self.assertGreater(len(buffer.getvalue()), 0)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"writer": pickler}]}))
+
+    def test_pickle_reader_rejected_before_and_after_load(self):
+        import io
+        import pickle
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        data = pickle.dumps(("synthetic", 157))
+        unpickler = pickle.Unpickler(io.BytesIO(data))
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": unpickler}))
+        self.assertEqual(unpickler.load(), ("synthetic", 157))
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": unpickler}))
+
+    def test_json_encoder_rejected_before_and_after_setting_change(self):
+        import json
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        encoder = json.JSONEncoder(sort_keys=False)
+        self.assertIsNone(freeze_factory_metadata_tree({"encoder": encoder}))
+        encoder.sort_keys = True
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"encoder": encoder}]}))
+
+    def test_json_decoder_rejected_before_and_after_setting_change(self):
+        import json
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        decoder = json.JSONDecoder()
+        self.assertIsNone(freeze_factory_metadata_tree({"decoder": decoder}))
+        decoder.synthetic_state = {"count": 157}
+        self.assertIsNone(freeze_factory_metadata_tree({"decoder": decoder}))
+
+    def test_hostile_json_subclasses_rejected_without_serializing(self):
+        import json
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileEncoder(json.JSONEncoder):
+            def encode(self, *args, **kwargs):
+                raise AssertionError("encode hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        class HostileDecoder(json.JSONDecoder):
+            def decode(self, *args, **kwargs):
+                raise AssertionError("decode hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"encoder": HostileEncoder()}))
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"decoder": HostileDecoder()}))
+
+    def test_factory_probe_injecting_pickler_fails_closed(self):
+        import io
+        import pickle
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = pickle.Pickler(io.BytesIO())
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v157_pickler = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v157_pickler"):
+                del fn.pp_v157_pickler
+
+
 if __name__ == "__main__":
     unittest.main()
