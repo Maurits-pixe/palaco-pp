@@ -4954,5 +4954,71 @@ class MutableObjectAndStreamQuarantineV126Tests(unittest.TestCase):
                 del fn.pp_v126_stream
 
 
+class MutableRuntimeReferenceQuarantineV127Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_supported_exact_builtin_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"nested": [{"value": "safe"}, bytearray(b"safe")]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_module_and_closure_cell_metadata_are_quarantined(self):
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        module = types.ModuleType("pp_v127_sample")
+        def capture(value):
+            return lambda: value
+        cell = capture("safe").__closure__[0]
+        self.assertIs(type(cell), types.CellType)
+        self.assertIsNone(freeze_factory_metadata_tree({"module": module}))
+        self.assertIsNone(freeze_factory_metadata_tree({"cell": cell}))
+
+    def test_live_weak_reference_and_proxy_are_quarantined(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            pass
+        target = Target()
+        candidates = (weakref.ref(target), weakref.proxy(target))
+        for value in candidates:
+            with self.subTest(reference_type=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"ref": value}))
+
+    def test_nested_callable_weak_proxy_is_quarantined(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class CallableTarget:
+            def __call__(self):
+                return "safe"
+        target = CallableTarget()
+        value = weakref.proxy(target)
+        self.assertIs(type(value), weakref.CallableProxyType)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"callable_proxy": value}]}))
+
+    def test_first_factory_call_injecting_module_fails_closed(self):
+        import types
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v127_module = types.ModuleType("forged_runtime")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v127_module"):
+                del fn.pp_v127_module
+
+
 if __name__ == "__main__":
     unittest.main()
