@@ -611,6 +611,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             # binary buffers cannot safely use opaque identity-only checks.
             # Refuse by exact type without invoking their iteration hooks.
             raise ValueError("mutable standard-library metadata not supported")
+        # Exception instances can change args, traceback and user fields
+        # while their identity remains unchanged. Bound methods retain a
+        # mutable receiver, so their identity is not proof of receiver state.
+        # Inspect only the concrete type; never call the exception or method.
+        if issubclass(kind, BaseException):
+            raise ValueError("exception instance metadata not supported")
+        if kind in (types.MethodType, types.BuiltinMethodType):
+            raise ValueError("bound method metadata not supported")
         # Subclasses of recognized containers must not escape to the opaque
         # identity-only branch. Check the type, never inspect user data or
         # dispatch subclass iteration/equality hooks.
