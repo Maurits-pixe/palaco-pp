@@ -6,6 +6,7 @@ produce nonzero exit status. Intended for CI; no production operations.
 from __future__ import annotations
 
 import _thread
+import asyncio
 import ast
 import array
 import collections
@@ -700,6 +701,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (threading.Event, threading.Condition,
                              threading.Semaphore, threading.Barrier)):
             raise ValueError("synchronization state metadata not supported")
+        # Async synchronization objects and queues can change locked,
+        # signalled, waiter, item and task-accounting state without changing
+        # identity. Reject class families without awaiting, acquiring,
+        # fetching or invoking methods on metadata-supplied instances.
+        if issubclass(kind, (asyncio.Lock, asyncio.Event,
+                             asyncio.Condition, asyncio.Semaphore,
+                             asyncio.Barrier, asyncio.Queue)):
+            raise ValueError("async synchronization metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
