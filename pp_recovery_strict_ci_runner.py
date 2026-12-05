@@ -18,11 +18,13 @@ import inspect
 import io
 import itertools
 import logging
+import multiprocessing.process
 import queue
 import re
 import selectors
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import types
@@ -750,6 +752,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (socket.socket, selectors.BaseSelector,
                              ssl.SSLContext)):
             raise ValueError("network runtime metadata not supported")
+        # Process handles retain mutable lifecycle, exit-code, PID and
+        # communication state while keeping object identity. Classify
+        # without calling start(), poll(), communicate(), join() or wait()
+        # on any supplied process object.
+        if issubclass(kind, (subprocess.Popen,
+                             multiprocessing.process.BaseProcess)):
+            raise ValueError("process lifecycle metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
