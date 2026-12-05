@@ -7319,5 +7319,99 @@ class HTTPClientSessionQuarantineV153Tests(unittest.TestCase):
                 del fn.pp_v153_cookiejar
 
 
+class ContextManagerStateQuarantineV154Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(154, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_exit_stack_rejected_before_and_after_callback_registration(self):
+        import contextlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        callbacks = []
+        stack = contextlib.ExitStack()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"stack": stack}))
+            stack.callback(lambda: callbacks.append("closed"))
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"stack": stack}]}))
+            self.assertEqual(callbacks, [])
+        finally:
+            stack.close()
+        self.assertEqual(callbacks, ["closed"])
+
+    def test_async_exit_stack_rejected_without_running_callbacks(self):
+        import contextlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stack = contextlib.AsyncExitStack()
+        self.assertIsNone(freeze_factory_metadata_tree({"stack": stack}))
+        self.assertEqual(len(stack._exit_callbacks), 0)
+
+    def test_stdout_redirector_rejected_without_entering(self):
+        import contextlib
+        import io
+        import sys
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        target = io.StringIO()
+        redirector = contextlib.redirect_stdout(target)
+        current = sys.stdout
+        self.assertIsNone(freeze_factory_metadata_tree({"redirect": redirector}))
+        self.assertIs(sys.stdout, current)
+
+    def test_stderr_redirector_and_subclasses_rejected(self):
+        import contextlib
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowRedirect(contextlib.redirect_stderr):
+            pass
+        for manager in (contextlib.redirect_stderr(io.StringIO()),
+                        ShadowRedirect(io.StringIO())):
+            with self.subTest(kind=type(manager).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"manager": manager}]}))
+
+    def test_hostile_stack_hooks_are_never_invoked(self):
+        import contextlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileStack(contextlib.ExitStack):
+            def __enter__(self):
+                raise AssertionError("enter executed")
+            def __exit__(self, *args):
+                raise AssertionError("exit executed")
+            def close(self):
+                raise AssertionError("close executed")
+            def __repr__(self):
+                raise AssertionError("repr executed")
+        manager = HostileStack()
+        self.assertIsNone(freeze_factory_metadata_tree({"stack": manager}))
+
+    def test_factory_probe_injecting_exit_stack_fails_closed(self):
+        import contextlib
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = contextlib.ExitStack()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v154_exit_stack = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v154_exit_stack"):
+                del fn.pp_v154_exit_stack
+            payload.close()
+
+
 if __name__ == "__main__":
     unittest.main()
