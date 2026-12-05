@@ -6422,5 +6422,90 @@ class ThreadSafeQueueStateQuarantineV143Tests(unittest.TestCase):
                 del fn.pp_v143_queue
 
 
+class LoggingRuntimeStateQuarantineV144Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(144, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_logger_rejected_before_and_after_level_change(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        logger = logging.Logger("v144", level=logging.WARNING)
+        self.assertIsNone(freeze_factory_metadata_tree({"logger": logger}))
+        logger.setLevel(logging.DEBUG)
+        self.assertIsNone(freeze_factory_metadata_tree({"logger": logger}))
+
+    def test_handler_rejected_without_emitting_logs(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileHandler(logging.Handler):
+            def emit(self, record):
+                raise AssertionError("emit hook executed")
+        handler = HostileHandler()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"handler": handler}]}))
+        finally:
+            handler.close()
+
+    def test_filter_and_filter_subclass_rejected(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileFilter(logging.Filter):
+            def filter(self, record):
+                raise AssertionError("filter hook executed")
+        for value in (logging.Filter("v144"), HostileFilter("v144")):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_record_rejected_before_and_after_message_mutation(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        record = logging.LogRecord("v144", logging.INFO, "safe.py", 1,
+                                   "before", (), None)
+        self.assertIsNone(freeze_factory_metadata_tree({"record": record}))
+        record.msg = "after"
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"record": record}]}))
+
+    def test_formatter_subclass_rejected_without_formatting(self):
+        import logging
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileFormatter(logging.Formatter):
+            def format(self, record):
+                raise AssertionError("format hook executed")
+        for value in (logging.Formatter("%(message)s"), HostileFormatter()):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"formatter": value}))
+
+    def test_factory_probe_injecting_logger_fails_closed(self):
+        import logging
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = logging.Logger("v144_injected")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v144_logger = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v144_logger"):
+                del fn.pp_v144_logger
+
+
 if __name__ == "__main__":
     unittest.main()
