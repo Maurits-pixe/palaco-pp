@@ -6607,5 +6607,96 @@ class NetworkRuntimeStateQuarantineV145Tests(unittest.TestCase):
             resource.close()
 
 
+class ProcessLifecycleStateQuarantineV146Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(146, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_unstarted_multiprocessing_process_rejected(self):
+        import multiprocessing
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        process = multiprocessing.Process(target=lambda: None)
+        self.assertIsNone(process.pid)
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+        self.assertIsNone(process.pid)
+
+    def test_process_subclass_rejected_without_lifecycle_hooks(self):
+        import multiprocessing
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileProcess(multiprocessing.Process):
+            def start(self):
+                raise AssertionError("start hook executed")
+            def join(self, *args, **kwargs):
+                raise AssertionError("join hook executed")
+            def is_alive(self):
+                raise AssertionError("status hook executed")
+        process = HostileProcess()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"process": process}]}))
+
+    def test_spawn_context_process_rejected_without_spawn(self):
+        import multiprocessing
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        process = multiprocessing.get_context("spawn").Process()
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+        self.assertIsNone(process.pid)
+
+    def test_inert_subprocess_subclass_rejected_without_launch(self):
+        import subprocess
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class InertPopen(subprocess.Popen):
+            def __init__(self):
+                self.returncode = None
+            def __del__(self):
+                pass
+            def poll(self):
+                raise AssertionError("poll hook executed")
+            def wait(self, *args, **kwargs):
+                raise AssertionError("wait hook executed")
+        process = InertPopen()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"subprocess": process}]}))
+
+    def test_subprocess_exit_state_mutation_still_rejected(self):
+        import subprocess
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class InertPopen(subprocess.Popen):
+            def __init__(self):
+                self.returncode = None
+            def __del__(self):
+                pass
+        process = InertPopen()
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+        process.returncode = 0
+        self.assertIsNone(freeze_factory_metadata_tree({"process": process}))
+
+    def test_factory_probe_injecting_process_fails_closed(self):
+        import multiprocessing
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = multiprocessing.Process()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v146_process = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v146_process"):
+                del fn.pp_v146_process
+
+
 if __name__ == "__main__":
     unittest.main()
