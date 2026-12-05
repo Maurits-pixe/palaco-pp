@@ -5097,5 +5097,100 @@ class ExecutionStateRuntimeQuarantineV128Tests(unittest.TestCase):
             gen.close()
 
 
+class BuiltinContainerSubclassQuarantineV129Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_container_metadata_remains_supported(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"nested": [("safe", 129), bytearray(b"safe")]}
+        frozen = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(frozen)
+        self.assertTrue(verify_factory_metadata_tree(metadata, frozen))
+
+    def test_dict_and_list_subclasses_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowDict(dict):
+            pass
+        class ShadowList(list):
+            pass
+        for value in (ShadowDict(state="safe"), ShadowList(["safe"])):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_tuple_and_bytearray_subclasses_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowTuple(tuple):
+            pass
+        class ShadowBuffer(bytearray):
+            pass
+        for value in (ShadowTuple(("safe",)), ShadowBuffer(b"safe")):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"value": value}]}))
+
+    def test_unordered_collection_subclasses_are_quarantined(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowSet(set):
+            pass
+        class ShadowFrozenSet(frozenset):
+            pass
+        for value in (ShadowSet(["safe"]), ShadowFrozenSet(["safe"])):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_deque_array_and_stream_subclasses_are_quarantined(self):
+        import array
+        import collections
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowDeque(collections.deque):
+            pass
+        class ShadowArray(array.array):
+            pass
+        class ShadowStream(io.StringIO):
+            pass
+        values = (ShadowDeque(["safe"]), ShadowArray("B", [1]),
+                  ShadowStream("safe"))
+        try:
+            for value in values:
+                with self.subTest(kind=type(value).__name__):
+                    self.assertIsNone(freeze_factory_metadata_tree(
+                        {"nested": [{"value": value}]}))
+        finally:
+            values[-1].close()
+
+    def test_container_subclass_hooks_not_executed(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileList(list):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __eq__(self, other):
+                raise AssertionError("equality hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"value": HostileList(["safe"])}))
+
+    def test_factory_probe_injecting_dict_subclass_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        class ShadowDict(dict):
+            pass
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v129_subclass = ShadowDict(state="forged")
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v129_subclass"):
+                del fn.pp_v129_subclass
+
+
 if __name__ == "__main__":
     unittest.main()
