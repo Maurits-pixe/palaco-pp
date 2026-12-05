@@ -20,6 +20,9 @@ import itertools
 import logging
 import queue
 import re
+import selectors
+import socket
+import ssl
 import sys
 import threading
 import types
@@ -740,6 +743,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              logging.Filter, logging.LogRecord,
                              logging.Formatter)):
             raise ValueError("logging runtime metadata not supported")
+        # Socket descriptors, selector registrations and TLS context policy
+        # can mutate independently of their Python object identity.
+        # Reject them on type alone: never connect, select, perform a TLS
+        # handshake or inspect a metadata-supplied resource's attributes.
+        if issubclass(kind, (socket.socket, selectors.BaseSelector,
+                             ssl.SSLContext)):
+            raise ValueError("network runtime metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
