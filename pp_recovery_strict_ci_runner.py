@@ -8,6 +8,8 @@ from __future__ import annotations
 import ast
 import array
 import collections
+import contextvars
+import functools
 import hashlib
 import inspect
 import io
@@ -619,6 +621,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             raise ValueError("exception instance metadata not supported")
         if kind in (types.MethodType, types.BuiltinMethodType):
             raise ValueError("bound method metadata not supported")
+        # A partial callable retains mutable keyword bindings and can
+        # change its target while preserving its own identity. Context
+        # objects expose task-local state that an identity-only snapshot
+        # cannot authenticate. Never execute these objects while checking.
+        if issubclass(kind, (functools.partial, functools.partialmethod,
+                             contextvars.Context, contextvars.ContextVar,
+                             contextvars.Token)):
+            raise ValueError("callable/context metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
