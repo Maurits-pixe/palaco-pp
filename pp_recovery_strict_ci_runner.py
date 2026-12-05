@@ -559,6 +559,21 @@ def verify_factory_stream_method_metadata(code_snapshot: object,
         return False
 
 
+# Exact built-in iterator classes: capture *types* only, not iterator
+# instances, so verification never consumes an untrusted iterator.
+_STATEFUL_METADATA_ITERATOR_TYPES = (
+    type(iter([])), type(iter(())), type(iter({})),
+    type(iter({}.keys())), type(iter({}.values())),
+    type(iter(set())), type(iter(frozenset())),
+    type(iter("")), type(iter(b"")), type(iter(bytearray())),
+    type(iter(range(0))), type(enumerate(())),
+    type(zip()), type(map(str, ())), type(filter(None, ())),
+    type(reversed(())), type(iter(collections.deque())),
+    type(iter(memoryview(b""))),
+    type(iter(lambda: None, None)),
+)
+
+
 def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                                  max_nodes: int = 256) -> tuple | None:
     """Snapshot exact built-in containers without calling custom value hooks.
@@ -613,6 +628,11 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             # binary buffers cannot safely use opaque identity-only checks.
             # Refuse by exact type without invoking their iteration hooks.
             raise ValueError("mutable standard-library metadata not supported")
+        # Iteration cursor state advances in place while the iterator keeps
+        # its identity. Never call next(), iter(), repr() or comparison on
+        # metadata-supplied iterators. Exact built-in iterator types only.
+        if kind in _STATEFUL_METADATA_ITERATOR_TYPES:
+            raise ValueError("stateful metadata iterator not supported")
         # Exception instances can change args, traceback and user fields
         # while their identity remains unchanged. Bound methods retain a
         # mutable receiver, so their identity is not proof of receiver state.
