@@ -7234,5 +7234,90 @@ class ConfigurationStateQuarantineV152Tests(unittest.TestCase):
                 del fn.pp_v152_namespace
 
 
+class HTTPClientSessionQuarantineV153Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(153, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_http_connection_rejected_without_connecting(self):
+        import http.client
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = http.client.HTTPConnection("invalid.example", timeout=1)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+            self.assertIsNone(connection.sock)
+            connection._HTTPConnection__state = "synthetic-changed"
+            self.assertIsNone(freeze_factory_metadata_tree({"connection": connection}))
+        finally:
+            connection.close()
+
+    def test_https_connection_rejected_without_network_access(self):
+        import http.client
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        connection = http.client.HTTPSConnection("invalid.example", timeout=1)
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"connection": connection}]}))
+            self.assertIsNone(connection.sock)
+        finally:
+            connection.close()
+
+    def test_request_rejected_before_and_after_header_mutation(self):
+        import urllib.request
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        request = urllib.request.Request("https://invalid.example/")
+        self.assertIsNone(freeze_factory_metadata_tree({"request": request}))
+        request.add_header("X-Test", "changed")
+        self.assertIsNone(freeze_factory_metadata_tree({"request": request}))
+
+    def test_cookie_jar_and_file_backed_subclasses_rejected(self):
+        import http.cookiejar
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for jar in (http.cookiejar.CookieJar(),
+                    http.cookiejar.MozillaCookieJar(),
+                    http.cookiejar.LWPCookieJar()):
+            with self.subTest(kind=type(jar).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"cookies": jar}]}))
+
+    def test_hostile_request_subclass_rejected_without_hooks(self):
+        import urllib.request
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileRequest(urllib.request.Request):
+            def get_header(self, *args, **kwargs):
+                raise AssertionError("header hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        request = HostileRequest("https://invalid.example/")
+        self.assertIsNone(freeze_factory_metadata_tree({"request": request}))
+
+    def test_factory_probe_injecting_cookie_jar_fails_closed(self):
+        import http.cookiejar
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = http.cookiejar.CookieJar()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v153_cookiejar = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v153_cookiejar"):
+                del fn.pp_v153_cookiejar
+
+
 if __name__ == "__main__":
     unittest.main()
