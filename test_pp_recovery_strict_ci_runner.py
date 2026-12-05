@@ -7066,5 +7066,89 @@ class ArchiveHandleStateQuarantineV150Tests(unittest.TestCase):
             payload.close()
 
 
+class MIMEMessageStateQuarantineV151Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(151, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_message_rejected_before_and_after_header_mutation(self):
+        from email.message import Message
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        message = Message()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+        message["X-Status"] = "changed"
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+
+    def test_email_message_rejected_before_and_after_payload_change(self):
+        from email.message import EmailMessage
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        message = EmailMessage()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+        message.set_content("Changed payload")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"message": message}]}))
+
+    def test_mime_multipart_and_mime_text_rejected(self):
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for message in (MIMEMultipart(), MIMEText("safe")):
+            with self.subTest(kind=type(message).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"message": message}]}))
+
+    def test_message_subclass_rejected_without_instance_hooks(self):
+        from email.message import Message
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileMessage(Message):
+            def __getitem__(self, key):
+                raise AssertionError("header access hook executed")
+            def as_string(self, *args, **kwargs):
+                raise AssertionError("serialization hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        message = HostileMessage()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+
+    def test_quarantine_does_not_change_headers_or_payload(self):
+        from email.message import EmailMessage
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        message = EmailMessage()
+        message["X-Status"] = "safe"
+        message.set_content("safe content")
+        before_headers = list(message.items())
+        before_payload = message.get_payload()
+        self.assertIsNone(freeze_factory_metadata_tree({"message": message}))
+        self.assertEqual(list(message.items()), before_headers)
+        self.assertEqual(message.get_payload(), before_payload)
+
+    def test_factory_probe_injecting_email_message_fails_closed(self):
+        from email.message import EmailMessage
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = EmailMessage()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v151_email_message = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v151_email_message"):
+                del fn.pp_v151_email_message
+
+
 if __name__ == "__main__":
     unittest.main()
