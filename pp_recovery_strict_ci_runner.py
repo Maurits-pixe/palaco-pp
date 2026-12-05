@@ -28,11 +28,13 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tarfile
 import threading
 import types
 import unittest
 import unittest.mock
 import weakref
+import zipfile
 from pathlib import Path
 
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT, audit_security_inventory
@@ -781,6 +783,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (sqlite3.Connection, sqlite3.Cursor,
                              sqlite3.Blob)):
             raise ValueError("database resource metadata not supported")
+        # ZIP and TAR handles retain mutable entry offsets, member indexes,
+        # open streams and write/close state without changing identity.
+        # Reject the archive families and subclasses without reading,
+        # listing or extracting metadata-supplied archive members.
+        if issubclass(kind, (zipfile.ZipFile, tarfile.TarFile)):
+            raise ValueError("archive handle metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
