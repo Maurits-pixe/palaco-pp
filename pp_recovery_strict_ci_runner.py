@@ -12,6 +12,7 @@ import array
 import collections
 import concurrent.futures
 import contextvars
+import email.message
 import functools
 import hashlib
 import inspect
@@ -789,6 +790,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # listing or extracting metadata-supplied archive members.
         if issubclass(kind, (zipfile.ZipFile, tarfile.TarFile)):
             raise ValueError("archive handle metadata not supported")
+        # MIME message objects retain mutable headers, payloads, boundary
+        # and policy metadata while their identity remains unchanged.
+        # Reject message families and subclasses without parsing,
+        # serializing, accessing headers or invoking custom message hooks.
+        if issubclass(kind, email.message.Message):
+            raise ValueError("stateful email message metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
