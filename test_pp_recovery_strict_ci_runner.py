@@ -6050,5 +6050,97 @@ class AsyncSynchronizationStateQuarantineV139Tests(unittest.TestCase):
                 del fn.pp_v139_async_event
 
 
+class FutureAndTaskStateQuarantineV140Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(140, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_async_future_rejected_before_and_after_completion(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        async def verify():
+            future = asyncio.get_running_loop().create_future()
+            self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+            self.assertFalse(future.done())
+            future.set_result("complete")
+            self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+        asyncio.run(verify())
+
+    def test_async_task_rejected_without_execution_by_snapshot(self):
+        import asyncio
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        executed = []
+        async def worker():
+            executed.append("executed")
+            return "complete"
+        async def verify():
+            task = asyncio.create_task(worker())
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"task": task}]}))
+            self.assertEqual(executed, [])
+            self.assertEqual(await task, "complete")
+            self.assertIsNone(freeze_factory_metadata_tree({"task": task}))
+        asyncio.run(verify())
+
+    def test_concurrent_future_rejected_before_and_after_result(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        future = concurrent.futures.Future()
+        self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+        self.assertFalse(future.done())
+        future.set_result("complete")
+        self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+
+    def test_cancelled_future_and_future_subclass_rejected(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowFuture(concurrent.futures.Future):
+            pass
+        for future in (concurrent.futures.Future(), ShadowFuture()):
+            self.assertTrue(future.cancel())
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [future]}))
+
+    def test_hostile_future_hooks_are_not_invoked(self):
+        import concurrent.futures
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileFuture(concurrent.futures.Future):
+            def done(self):
+                raise AssertionError("done hook executed")
+            def result(self, *args, **kwargs):
+                raise AssertionError("result hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        future = HostileFuture()
+        self.assertIsNone(freeze_factory_metadata_tree({"future": future}))
+
+    def test_factory_probe_injecting_future_fails_closed(self):
+        import concurrent.futures
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        future = concurrent.futures.Future()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v140_future = future
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v140_future"):
+                del fn.pp_v140_future
+
+
 if __name__ == "__main__":
     unittest.main()
