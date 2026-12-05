@@ -24,6 +24,7 @@ import random
 import re
 import selectors
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -773,6 +774,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # seed() or any subclass-defined methods.
         if issubclass(kind, random.Random):
             raise ValueError("random generator metadata not supported")
+        # SQLite connections, cursors and incremental BLOB handles retain
+        # transaction, cursor position or writable resource state despite
+        # stable object identity. Refuse by class alone; never execute SQL,
+        # fetch rows, read BLOBs or query metadata-supplied DB attributes.
+        if issubclass(kind, (sqlite3.Connection, sqlite3.Cursor,
+                             sqlite3.Blob)):
+            raise ValueError("database resource metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
