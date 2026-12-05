@@ -682,6 +682,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                              weakref.WeakSet, weakref.WeakMethod,
                              weakref.finalize)):
             raise ValueError("weak lifecycle metadata not supported")
+        # An I/O object can advance, close, flush, seek or mutate its
+        # backing resource without changing its identity. Do not query
+        # metadata-supplied streams or invoke their user-overridden methods.
+        # Only class inheritance is inspected, so this also rejects
+        # custom IOBase implementations and their subclasses.
+        if issubclass(kind, io.IOBase):
+            raise ValueError("stateful I/O resource metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
