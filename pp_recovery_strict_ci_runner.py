@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import _thread
 import asyncio
+import argparse
 import ast
 import array
 import collections
 import concurrent.futures
+import configparser
 import contextvars
 import email.message
 import functools
@@ -796,6 +798,15 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # serializing, accessing headers or invoking custom message hooks.
         if issubclass(kind, email.message.Message):
             raise ValueError("stateful email message metadata not supported")
+        # Configuration parsers, section proxies and argument namespaces
+        # can mutate option maps, defaults, actions and fields while
+        # retaining their object identity. Refuse by class alone, without
+        # resolving interpolation, reading options or parsing arguments.
+        if issubclass(kind, (configparser.RawConfigParser,
+                             configparser.SectionProxy,
+                             argparse.Namespace,
+                             argparse.ArgumentParser)):
+            raise ValueError("configuration runtime metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
