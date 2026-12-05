@@ -7665,5 +7665,96 @@ class SerializationRuntimeStateQuarantineV157Tests(unittest.TestCase):
                 del fn.pp_v157_pickler
 
 
+class HashHMACStateQuarantineV158Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(158, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_sha256_rejected_before_and_after_update(self):
+        import hashlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = hashlib.sha256()
+        self.assertIsNone(freeze_factory_metadata_tree({"digest": payload}))
+        before = payload.copy().digest()
+        payload.update(b"synthetic-change")
+        self.assertNotEqual(before, payload.copy().digest())
+        self.assertIsNone(freeze_factory_metadata_tree({"digest": payload}))
+
+    def test_sha3_and_shake_rejected_without_state_change(self):
+        import hashlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for payload in (hashlib.sha3_256(), hashlib.shake_128()):
+            with self.subTest(algorithm=payload.name):
+                before = payload.copy().digest(
+                    16) if payload.name.startswith("shake") else payload.copy().digest()
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"digest": payload}]}))
+                after = payload.copy().digest(
+                    16) if payload.name.startswith("shake") else payload.copy().digest()
+                self.assertEqual(before, after)
+
+    def test_blake2_sha512_and_md5_types_rejected(self):
+        import hashlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        for payload in (hashlib.blake2b(), hashlib.blake2s(),
+                        hashlib.sha512(), hashlib.md5(), hashlib.sha1()):
+            with self.subTest(algorithm=payload.name):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"digest": payload}))
+
+    def test_hmac_rejected_before_and_after_update(self):
+        import hashlib
+        import hmac
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        payload = hmac.new(b"local-test-key", digestmod=hashlib.sha256)
+        self.assertIsNone(freeze_factory_metadata_tree({"mac": payload}))
+        before = payload.copy().digest()
+        payload.update(b"synthetic-change")
+        self.assertNotEqual(before, payload.copy().digest())
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"mac": payload}]}))
+
+    def test_hmac_subclass_rejected_without_hooks(self):
+        import hashlib
+        import hmac
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileHMAC(hmac.HMAC):
+            def update(self, *args, **kwargs):
+                raise AssertionError("update hook executed")
+            def digest(self):
+                raise AssertionError("digest hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        payload = HostileHMAC(b"local-test-key", digestmod=hashlib.sha256)
+        self.assertIsNone(freeze_factory_metadata_tree({"mac": payload}))
+
+    def test_factory_probe_injecting_digest_fails_closed(self):
+        import hashlib
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = hashlib.sha256()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v158_digest = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v158_digest"):
+                del fn.pp_v158_digest
+
+
 if __name__ == "__main__":
     unittest.main()
