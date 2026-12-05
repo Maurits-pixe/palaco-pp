@@ -5267,5 +5267,84 @@ class ExceptionAndBoundMethodQuarantineV130Tests(unittest.TestCase):
                 del fn.pp_v130_exception
 
 
+class ScalarSubclassMetadataQuarantineV131Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_scalar_metadata_remains_supported(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"values": ["safe", b"safe", 131, 0.125, True, None]}
+        saved = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(saved)
+        self.assertTrue(verify_factory_metadata_tree(metadata, saved))
+
+    def test_string_subclass_with_mutable_state_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowString(str):
+            pass
+        value = ShadowString("safe")
+        value.audit_state = "before"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+        value.audit_state = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_bytes_subclass_is_rejected_when_nested(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowBytes(bytes):
+            pass
+        value = ShadowBytes(b"safe")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"value": value}]}))
+
+    def test_integer_subclass_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowInt(int):
+            pass
+        value = ShadowInt(131)
+        value.flag = "mutable"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_float_subclass_is_rejected(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowFloat(float):
+            pass
+        value = ShadowFloat(1.25)
+        value.flag = "mutable"
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+
+    def test_hostile_scalar_subclass_hooks_are_not_invoked(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileString(str):
+            def __eq__(self, other):
+                raise AssertionError("comparison hook executed")
+            def __str__(self):
+                raise AssertionError("conversion hook executed")
+            def __hash__(self):
+                raise AssertionError("hash hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [HostileString("safe")]}))
+
+    def test_factory_probe_injecting_scalar_subclass_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        class ShadowInt(int):
+            pass
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v131_scalar = ShadowInt(131)
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v131_scalar"):
+                del fn.pp_v131_scalar
+
+
 if __name__ == "__main__":
     unittest.main()
