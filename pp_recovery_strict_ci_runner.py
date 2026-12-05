@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import io
 import itertools
+import queue
 import re
 import sys
 import threading
@@ -723,6 +724,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if issubclass(kind, (threading.Thread, threading.local,
                              concurrent.futures.Executor)):
             raise ValueError("thread/executor runtime metadata not supported")
+        # Queue instances retain mutable contents, blocking waiters and
+        # unfinished-task counters without changing identity. Reject queue
+        # types without calling qsize(), put(), get(), join() or locks on
+        # metadata-supplied instances.
+        if issubclass(kind, (queue.Queue, queue.SimpleQueue)):
+            raise ValueError("thread-safe queue metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
