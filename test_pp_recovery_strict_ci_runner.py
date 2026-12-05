@@ -6142,5 +6142,110 @@ class FutureAndTaskStateQuarantineV140Tests(unittest.TestCase):
                 del fn.pp_v140_future
 
 
+class MutableStdlibSubclassClosureV141Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_remains_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(141, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_defaultdict_ordereddict_and_counter_subclasses_rejected(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowDefaultDict(collections.defaultdict):
+            pass
+        class ShadowOrderedDict(collections.OrderedDict):
+            pass
+        class ShadowCounter(collections.Counter):
+            pass
+        values = (ShadowDefaultDict(list), ShadowOrderedDict(), ShadowCounter())
+        for value in values:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"value": value}]}))
+
+    def test_user_collection_subclasses_rejected(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowUserDict(collections.UserDict):
+            pass
+        class ShadowUserList(collections.UserList):
+            pass
+        class ShadowChainMap(collections.ChainMap):
+            pass
+        class ShadowUserString(collections.UserString):
+            pass
+        values = (ShadowUserDict(), ShadowUserList(),
+                  ShadowChainMap({}), ShadowUserString("safe"))
+        for value in values:
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"value": value}))
+
+    def test_module_and_namespace_subclasses_rejected(self):
+        import types
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowModule(types.ModuleType):
+            pass
+        class ShadowNamespace(types.SimpleNamespace):
+            pass
+        for value in (ShadowModule("v141"), ShadowNamespace(state="safe")):
+            with self.subTest(kind=type(value).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [value]}))
+
+    def test_weak_reference_subclass_rejected(self):
+        import weakref
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class Target:
+            pass
+        class ShadowRef(weakref.ref):
+            pass
+        target = Target()
+        value = ShadowRef(target)
+        self.assertIsNone(freeze_factory_metadata_tree({"value": value}))
+        self.assertIs(value(), target)
+
+    def test_hostile_userlist_hooks_are_not_invoked(self):
+        import collections
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileList(collections.UserList):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __eq__(self, other):
+                raise AssertionError("equality hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [HostileList(["safe"])]}))
+
+    def test_factory_probe_injecting_module_subclass_fails_closed(self):
+        import types
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        class ShadowModule(types.ModuleType):
+            pass
+        payload = ShadowModule("v141_forged")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v141_module = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v141_module"):
+                del fn.pp_v141_module
+
+
 if __name__ == "__main__":
     unittest.main()
