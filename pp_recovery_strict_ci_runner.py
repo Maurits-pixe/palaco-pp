@@ -716,6 +716,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # or invoking any metadata-supplied future/task.
         if issubclass(kind, (asyncio.Future, concurrent.futures.Future)):
             raise ValueError("future/task metadata not supported")
+        # Threads, executors and thread-local stores keep mutable lifecycle,
+        # work-queue or per-thread state while their Python identity stays
+        # unchanged. Reject their type families without starting, joining,
+        # submitting work or reading thread-local attributes.
+        if issubclass(kind, (threading.Thread, threading.local,
+                             concurrent.futures.Executor)):
+            raise ValueError("thread/executor runtime metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
