@@ -6776,5 +6776,87 @@ class MockObjectStateQuarantineV147Tests(unittest.TestCase):
                 del fn.pp_v147_mock
 
 
+class RandomGeneratorStateQuarantineV148Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(148, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_random_rejected_before_and_after_state_advance(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        rng = random.Random(148)
+        self.assertIsNone(freeze_factory_metadata_tree({"random": rng}))
+        before = rng.getstate()
+        rng.random()
+        self.assertNotEqual(before, rng.getstate())
+        self.assertIsNone(freeze_factory_metadata_tree({"random": rng}))
+
+    def test_nested_random_rejected_without_state_advance(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        rng = random.Random(148)
+        before = rng.getstate()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"rng": rng}]}))
+        self.assertEqual(before, rng.getstate())
+
+    def test_random_subclass_rejected_after_attribute_mutation(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowRandom(random.Random):
+            pass
+        rng = ShadowRandom(148)
+        rng.metadata = "before"
+        self.assertIsNone(freeze_factory_metadata_tree({"rng": rng}))
+        rng.metadata = "after"
+        self.assertIsNone(freeze_factory_metadata_tree({"rng": rng}))
+
+    def test_system_random_rejected_without_entropy_use(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        rng = random.SystemRandom()
+        self.assertIsNone(freeze_factory_metadata_tree({"random": rng}))
+
+    def test_hostile_random_hooks_are_not_invoked(self):
+        import random
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileRandom(random.Random):
+            def getstate(self):
+                raise AssertionError("state inspection hook executed")
+            def random(self):
+                raise AssertionError("random hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        rng = HostileRandom(148)
+        self.assertIsNone(freeze_factory_metadata_tree({"rng": rng}))
+
+    def test_factory_probe_injecting_random_fails_closed(self):
+        import random
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = random.Random(148)
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v148_random = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v148_random"):
+                del fn.pp_v148_random
+
+
 if __name__ == "__main__":
     unittest.main()
