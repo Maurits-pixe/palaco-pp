@@ -20,6 +20,7 @@ import itertools
 import logging
 import multiprocessing.process
 import queue
+import random
 import re
 import selectors
 import socket
@@ -766,6 +767,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # attributes or triggering any configured mock behavior.
         if issubclass(kind, unittest.mock.NonCallableMock):
             raise ValueError("stateful mock metadata not supported")
+        # Pseudorandom generators advance their internal state while keeping
+        # identity. A subclass can additionally attach arbitrary mutable
+        # fields. Refuse the Random family without getstate(), random(),
+        # seed() or any subclass-defined methods.
+        if issubclass(kind, random.Random):
+            raise ValueError("random generator metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
