@@ -6507,5 +6507,105 @@ class LoggingRuntimeStateQuarantineV144Tests(unittest.TestCase):
                 del fn.pp_v144_logger
 
 
+class NetworkRuntimeStateQuarantineV145Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(145, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_unconnected_socket_rejected_before_and_after_close(self):
+        import socket
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        resource = socket.socket()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree({"socket": resource}))
+        finally:
+            resource.close()
+        self.assertIsNone(freeze_factory_metadata_tree({"socket": resource}))
+
+    def test_socket_subclass_rejected_without_network_hooks(self):
+        import socket
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileSocket(socket.socket):
+            def connect(self, *args, **kwargs):
+                raise AssertionError("connect hook executed")
+            def send(self, *args, **kwargs):
+                raise AssertionError("send hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        resource = HostileSocket()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"socket": resource}]}))
+        finally:
+            resource.close()
+
+    def test_default_selector_rejected_without_select(self):
+        import selectors
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        selector = selectors.DefaultSelector()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"nested": [{"selector": selector}]}))
+        finally:
+            selector.close()
+
+    def test_selector_subclass_rejected_without_registration_hooks(self):
+        import selectors
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileSelector(selectors.SelectSelector):
+            def select(self, *args, **kwargs):
+                raise AssertionError("select hook executed")
+            def register(self, *args, **kwargs):
+                raise AssertionError("register hook executed")
+        selector = HostileSelector()
+        try:
+            self.assertIsNone(freeze_factory_metadata_tree(
+                {"selector": selector}))
+        finally:
+            selector.close()
+
+    def test_tls_context_and_subclass_rejected_without_handshake(self):
+        import ssl
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class ShadowTLS(ssl.SSLContext):
+            pass
+        for context_type in (ssl.SSLContext, ShadowTLS):
+            context = context_type(ssl.PROTOCOL_TLS_CLIENT)
+            with self.subTest(kind=context_type.__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"tls": context}]}))
+                context.check_hostname = False
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"tls": context}))
+
+    def test_factory_probe_injecting_socket_fails_closed(self):
+        import socket
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        resource = socket.socket()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v145_socket = resource
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v145_socket"):
+                del fn.pp_v145_socket
+            resource.close()
+
+
 if __name__ == "__main__":
     unittest.main()
