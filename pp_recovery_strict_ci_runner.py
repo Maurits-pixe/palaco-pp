@@ -50,6 +50,7 @@ import urllib.request
 import weakref
 import zipfile
 import zlib
+import xml.dom.minidom
 import xml.etree.ElementTree
 from pathlib import Path
 
@@ -903,6 +904,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # next(), writerow(), fieldnames or any user-supplied stream hook.
         if issubclass(kind, _CSV_STREAM_METADATA_TYPES):
             raise ValueError("stateful CSV stream metadata not supported")
+        # Minidom nodes and documents preserve identity when their child
+        # lists, attribute mappings, data and owner-document relationships
+        # change. Reject the DOM class family without traversing nodes,
+        # serializing XML or accessing metadata-supplied instance hooks.
+        if issubclass(kind, xml.dom.minidom.Node):
+            raise ValueError("stateful DOM node metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
