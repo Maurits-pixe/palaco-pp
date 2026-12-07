@@ -10,6 +10,7 @@ import asyncio
 import argparse
 import ast
 import array
+import bz2
 import collections
 import concurrent.futures
 import configparser
@@ -26,6 +27,7 @@ import inspect
 import io
 import itertools
 import json
+import lzma
 import logging
 import multiprocessing.process
 import pickle
@@ -46,6 +48,7 @@ import unittest.mock
 import urllib.request
 import weakref
 import zipfile
+import zlib
 import xml.etree.ElementTree
 from pathlib import Path
 
@@ -625,6 +628,16 @@ _STATEFUL_DIGEST_METADATA_TYPES = frozenset((
 ))
 
 
+# Streaming compressors and decompressors retain mutable native state.
+# Resolve implementation types only from empty local constructors, never
+# by interrogating a metadata-supplied instance.
+_STATEFUL_COMPRESSION_METADATA_TYPES = (
+    type(zlib.compressobj()), type(zlib.decompressobj()),
+    bz2.BZ2Compressor, bz2.BZ2Decompressor,
+    lzma.LZMACompressor, lzma.LZMADecompressor,
+)
+
+
 def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                                  max_nodes: int = 256) -> tuple | None:
     """Snapshot exact built-in containers without calling custom value hooks.
@@ -870,6 +883,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         if (kind in _STATEFUL_DIGEST_METADATA_TYPES
                 or issubclass(kind, hmac.HMAC)):
             raise ValueError("stateful digest metadata not supported")
+        # Streaming compression and decompression advance native buffers
+        # and checksums without replacing the object. Reject the class
+        # families before identity fallback. Never call compress(),
+        # decompress(), flush(), copy() or supplied subclass hooks.
+        if issubclass(kind, _STATEFUL_COMPRESSION_METADATA_TYPES):
+            raise ValueError("stateful compression metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
