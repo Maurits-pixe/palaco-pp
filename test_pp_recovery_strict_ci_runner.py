@@ -8099,5 +8099,91 @@ class IncrementalParserStateQuarantineV162Tests(unittest.TestCase):
                 del fn.pp_v162_pull_parser
 
 
+class EmailFeedParserStateQuarantineV163Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(163, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_text_feed_parser_rejected_before_and_after_feed(self):
+        from email.feedparser import FeedParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = FeedParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser.feed("Subject: Synthetic\n\nlocal")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"parser": parser}]}))
+        self.assertEqual(parser.close()["Subject"], "Synthetic")
+
+    def test_bytes_feed_parser_rejected_before_and_after_feed(self):
+        from email.feedparser import BytesFeedParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = BytesFeedParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser.feed(b"Subject: Binary\n\nlocal")
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        self.assertEqual(parser.close()["Subject"], "Binary")
+
+    def test_incomplete_headers_rejected_without_processing_buffer(self):
+        from email.feedparser import FeedParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = FeedParser()
+        parser.feed("Subject: Part")
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser.feed("ial\n\nbody")
+        self.assertEqual(parser.close()["Subject"], "Partial")
+
+    def test_multiple_feed_chunks_rejected_in_nested_metadata(self):
+        from email.feedparser import BytesFeedParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = BytesFeedParser()
+        parser.feed(b"From: local@example.invalid\n")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"layer": [{"parser": parser}]}))
+        parser.feed(b"Subject: Test\n\nbody")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"layer": [{"parser": parser}]}))
+        self.assertEqual(parser.close()["Subject"], "Test")
+
+    def test_hostile_feed_parser_subclass_rejected_without_hooks(self):
+        from email.feedparser import FeedParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileParser(FeedParser):
+            def feed(self, *args, **kwargs):
+                raise AssertionError("feed hook executed")
+            def close(self):
+                raise AssertionError("close hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        parser = HostileParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+
+    def test_factory_probe_injecting_mail_parser_fails_closed(self):
+        from email.feedparser import BytesFeedParser
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = BytesFeedParser()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v163_feed_parser = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v163_feed_parser"):
+                del fn.pp_v163_feed_parser
+
+
 if __name__ == "__main__":
     unittest.main()
