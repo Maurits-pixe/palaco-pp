@@ -8480,5 +8480,75 @@ class FunctionCodeBindingV167Tests(unittest.TestCase):
         self.assertIsNotNone(snap)
         self.assertTrue(self.verify(payload, snap))
 
+
+class FunctionDefaultsContinuityV168Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_function_defaults_accepted(self):
+        def target(value=168, *, mode="safe"):
+            return value
+        snap = self.freeze({"function": target})
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify({"function": target}, snap))
+
+    def test_reassigned_positional_defaults_rejected(self):
+        def target(value=1):
+            return value
+        snap = self.freeze({"fn": target})
+        target.__defaults__ = (2,)
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_reassigned_keyword_defaults_rejected(self):
+        def target(*, mode="original"):
+            return mode
+        snap = self.freeze({"fn": target})
+        target.__kwdefaults__ = {"mode": "changed"}
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_inplace_mutation_of_list_default_rejected(self):
+        def target(values=None):
+            return values
+        target.__defaults__ = ([1],)
+        snap = self.freeze({"fn": target})
+        target.__defaults__[0].append(2)
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_inplace_mutation_of_keyword_default_rejected(self):
+        def target(*, options=None):
+            return options
+        target.__kwdefaults__ = {"options": {"mode": "original"}}
+        snap = self.freeze({"fn": target})
+        target.__kwdefaults__["options"]["mode"] = "changed"
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_nested_function_defaults_mutation_rejected(self):
+        def target(value=1):
+            return value
+        payload = {"nested": [{"callbacks": (target,)}]}
+        snap = self.freeze(payload)
+        target.__defaults__ = (3,)
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_unsafe_opaque_default_fails_closed(self):
+        import decimal
+        def target(value=None):
+            return value
+        target.__defaults__ = (decimal.Decimal("1.1"),)
+        self.assertIsNone(self.freeze({"fn": target}))
+
+    def test_code_swap_still_rejected(self):
+        def target(value=1):
+            return value
+        def replacement(value=1):
+            return 7
+        snap = self.freeze({"fn": target})
+        target.__code__ = replacement.__code__
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+
 if __name__ == "__main__":
     unittest.main()
