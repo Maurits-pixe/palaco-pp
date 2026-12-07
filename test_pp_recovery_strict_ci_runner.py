@@ -7839,5 +7839,97 @@ class CompressionStreamStateQuarantineV159Tests(unittest.TestCase):
                 del fn.pp_v159_compressor
 
 
+class CSVStreamStateQuarantineV160Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(160, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_csv_reader_rejected_before_and_after_advancing(self):
+        import csv
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        reader = csv.reader(io.StringIO("first,1\\nsecond,2\\n"))
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
+        self.assertEqual(next(reader), ["first", "1"])
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"reader": reader}]}))
+        self.assertEqual(next(reader), ["second", "2"])
+
+    def test_csv_writer_rejected_before_and_after_writing(self):
+        import csv
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        target = io.StringIO()
+        writer = csv.writer(target)
+        self.assertIsNone(freeze_factory_metadata_tree({"writer": writer}))
+        writer.writerow(["synthetic", "160"])
+        self.assertIsNone(freeze_factory_metadata_tree({"writer": writer}))
+        self.assertIn("synthetic", target.getvalue())
+
+    def test_dict_reader_rejected_without_consuming_header(self):
+        import csv
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        source = io.StringIO("name,value\\nsynthetic,160\\n")
+        reader = csv.DictReader(source)
+        before = source.tell()
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
+        self.assertEqual(source.tell(), before)
+        self.assertEqual(next(reader), {"name": "synthetic", "value": "160"})
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
+
+    def test_dict_writer_rejected_before_and_after_field_change(self):
+        import csv
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        target = io.StringIO()
+        writer = csv.DictWriter(target, fieldnames=["name"])
+        self.assertIsNone(freeze_factory_metadata_tree({"writer": writer}))
+        writer.fieldnames.append("value")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"writer": writer}]}))
+        writer.writerow({"name": "synthetic", "value": "160"})
+
+    def test_hostile_dict_reader_subclass_rejected_without_hooks(self):
+        import csv
+        import io
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileReader(csv.DictReader):
+            def __next__(self):
+                raise AssertionError("iteration hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        reader = HostileReader(io.StringIO("name\\nvalue\\n"))
+        self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
+
+    def test_factory_probe_injecting_csv_reader_fails_closed(self):
+        import csv
+        import io
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = csv.reader(io.StringIO("name\\nvalue\\n"))
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v160_csv_reader = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v160_csv_reader"):
+                del fn.pp_v160_csv_reader
+
+
 if __name__ == "__main__":
     unittest.main()
