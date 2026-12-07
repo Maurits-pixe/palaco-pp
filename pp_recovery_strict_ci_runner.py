@@ -960,6 +960,17 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                        collections.deque, array.array,
                        io.StringIO, io.BytesIO)):
             raise ValueError("metadata container subclass not supported")
+        # v165: arbitrary class instances may retain mutable __dict__ or
+        # slot state while their identity remains unchanged. Inspect only
+        # concrete class dictionaries; never access instance attributes,
+        # invoke descriptors, serializers, equality or user-defined hooks.
+        # Nonstandard metaclasses are not trusted as opaque metadata.
+        if type(kind) is not type:
+            raise ValueError("nonstandard metadata metaclass not supported")
+        for base in type.__getattribute__(kind, "__mro__"):
+            namespace = type.__getattribute__(base, "__dict__")
+            if "__dict__" in namespace or "__slots__" in namespace:
+                raise ValueError("stateful instance metadata not supported")
         if kind not in (dict, list, tuple):
             return ("opaque", kind, item)
         marker = id(item)
