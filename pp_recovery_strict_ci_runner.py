@@ -979,8 +979,15 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             namespace = type.__getattribute__(base, "__dict__")
             if "__dict__" in namespace or "__slots__" in namespace:
                 raise ValueError("stateful instance metadata not supported")
-        if kind not in (dict, list, tuple):
+        # v166: a class with no Python-visible instance dictionary or slots
+        # can still hide mutable native/C-extension state. Identity alone is
+        # not proof of immutability. Only the exact featureless object type
+        # may use the remaining generic identity fallback; audited executable
+        # metadata types were handled explicitly above.
+        if kind is object:
             return ("opaque", kind, item)
+        if kind not in (dict, list, tuple):
+            raise ValueError("unapproved opaque metadata type")
         marker = id(item)
         if marker in active:
             raise ValueError("cyclic metadata")
