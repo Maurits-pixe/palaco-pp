@@ -8411,5 +8411,74 @@ class OpaqueMetadataAllowlistV166Tests(unittest.TestCase):
                 del fn.pp_v166_opaque
 
 
+
+class FunctionCodeBindingV167Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_function_code_snapshot_accepted(self):
+        def target():
+            return 167
+        snap = self.freeze({"function": target})
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify({"function": target}, snap))
+
+    def test_inplace_code_swap_rejected(self):
+        def target():
+            return 1
+        def replacement():
+            return 2
+        snap = self.freeze({"fn": target})
+        target.__code__ = replacement.__code__
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_code_swap_and_restore_accepted(self):
+        def target():
+            return 1
+        def replacement():
+            return 2
+        original = target.__code__
+        snap = self.freeze({"fn": target})
+        target.__code__ = replacement.__code__
+        self.assertFalse(self.verify({"fn": target}, snap))
+        target.__code__ = original
+        self.assertTrue(self.verify({"fn": target}, snap))
+
+    def test_function_substitution_rejected(self):
+        def target():
+            return 1
+        def other():
+            return 1
+        snap = self.freeze({"fn": target})
+        self.assertFalse(self.verify({"fn": other}, snap))
+
+    def test_nested_function_code_swap_rejected(self):
+        def target():
+            return 1
+        def replacement():
+            return 2
+        payload = {"nested": [{"callbacks": (target,)}]}
+        snap = self.freeze(payload)
+        target.__code__ = replacement.__code__
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_malformed_function_code_snapshot_rejected(self):
+        def target():
+            return 1
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertFalse(self.verify(target, ("function_code", type(target), (target, object()))))
+        self.assertFalse(self.verify(target, ("function_code", type(target), (target,))))
+        self.assertTrue(self.verify(target, snap))
+
+    def test_other_metadata_compatibility(self):
+        payload = {"safe": [167, True, None, ("unchanged", b"bytes")]}
+        snap = self.freeze(payload)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(payload, snap))
+
 if __name__ == "__main__":
     unittest.main()
