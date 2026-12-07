@@ -7756,5 +7756,88 @@ class HashHMACStateQuarantineV158Tests(unittest.TestCase):
                 del fn.pp_v158_digest
 
 
+class CompressionStreamStateQuarantineV159Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(159, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_zlib_compressor_rejected_before_and_after_update(self):
+        import zlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stream = zlib.compressobj()
+        self.assertIsNone(freeze_factory_metadata_tree({"compressor": stream}))
+        stream.compress(b"synthetic-compressed-payload" * 4)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"compressor": stream}]}))
+
+    def test_zlib_decompressor_rejected_before_and_after_update(self):
+        import zlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stream = zlib.decompressobj()
+        self.assertIsNone(freeze_factory_metadata_tree({"decompressor": stream}))
+        self.assertEqual(stream.decompress(zlib.compress(b"safe")), b"safe")
+        self.assertIsNone(freeze_factory_metadata_tree({"decompressor": stream}))
+
+    def test_bz2_compressor_and_decompressor_rejected(self):
+        import bz2
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        compressor = bz2.BZ2Compressor()
+        decompressor = bz2.BZ2Decompressor()
+        self.assertIsNone(freeze_factory_metadata_tree({"compressor": compressor}))
+        self.assertIsNone(freeze_factory_metadata_tree({"decompressor": decompressor}))
+        compressor.compress(b"local-only-payload")
+        self.assertEqual(decompressor.decompress(bz2.compress(b"safe")), b"safe")
+        self.assertIsNone(freeze_factory_metadata_tree({"compressor": compressor}))
+        self.assertIsNone(freeze_factory_metadata_tree({"decompressor": decompressor}))
+
+    def test_lzma_compressor_and_decompressor_rejected(self):
+        import lzma
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        compressor = lzma.LZMACompressor()
+        decompressor = lzma.LZMADecompressor()
+        self.assertIsNone(freeze_factory_metadata_tree({"compressor": compressor}))
+        self.assertIsNone(freeze_factory_metadata_tree({"decompressor": decompressor}))
+        compressor.compress(b"local-only-payload")
+        self.assertEqual(decompressor.decompress(lzma.compress(b"safe")), b"safe")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"compressor": compressor}]}))
+        self.assertIsNone(freeze_factory_metadata_tree({"decompressor": decompressor}))
+
+    def test_snapshot_rejection_does_not_consume_compressed_input(self):
+        import zlib
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        stream = zlib.decompressobj()
+        self.assertIsNone(freeze_factory_metadata_tree({"stream": stream}))
+        self.assertEqual(stream.decompress(zlib.compress(b"after")), b"after")
+        self.assertEqual(stream.unconsumed_tail, b"")
+
+    def test_factory_probe_injecting_compressor_fails_closed(self):
+        import zlib
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = zlib.compressobj()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v159_compressor = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v159_compressor"):
+                del fn.pp_v159_compressor
+
+
 if __name__ == "__main__":
     unittest.main()
