@@ -8351,5 +8351,65 @@ class StatefulInstanceQuarantineV165Tests(unittest.TestCase):
                 del fn.pp_v165_instance
 
 
+
+class OpaqueMetadataAllowlistV166Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.freeze = freeze_factory_metadata_tree
+
+    def test_exact_featureless_object_accepted(self):
+        from pp_recovery_strict_ci_runner import verify_factory_metadata_tree
+        obj = object()
+        snapshot = self.freeze({"object": obj})
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree({"object": obj}, snapshot))
+
+    def test_explicit_scalar_and_nested_container_still_accepted(self):
+        from pp_recovery_strict_ci_runner import verify_factory_metadata_tree
+        value = {"nested": [None, True, 166, ("immutable", b"yes")]}
+        snapshot = self.freeze(value)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(value, snapshot))
+
+    def test_exact_native_opaque_type_rejected(self):
+        import decimal
+        self.assertIsNone(self.freeze({"unknown": decimal.Decimal("3.5")}))
+
+    def test_nested_native_opaque_type_rejected(self):
+        import fractions
+        self.assertIsNone(self.freeze({"deep": [{"native": fractions.Fraction(1, 3)}]}))
+
+    def test_known_mutable_dictionary_and_slots_still_rejected(self):
+        class State:
+            __slots__ = ("value",)
+        self.assertIsNone(self.freeze({"state": State()}))
+        self.assertIsNone(self.freeze({"state": {"deep": [State()]}}))
+
+    def test_exact_executable_metadata_preserves_existing_path(self):
+        def fn():
+            return 166
+        snapshot = self.freeze({"function": fn})
+        self.assertIsNotNone(snapshot)
+
+    def test_factory_probe_injecting_unapproved_native_type_fails_closed(self):
+        import decimal
+        runner = unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = decimal.Decimal("166")
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v166_opaque = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v166_opaque"):
+                del fn.pp_v166_opaque
+
+
 if __name__ == "__main__":
     unittest.main()
