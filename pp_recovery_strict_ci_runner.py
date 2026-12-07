@@ -970,10 +970,16 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # Executable metadata is separately pinned by its existing code and
         # parameter snapshot checks; do not reinterpret function dictionaries
         # as ordinary untrusted instances here.
-        # v167: nested Python function metadata must bind the live code
-        # object as well as function identity. No function is invoked.
+        # v168: preserve callable identity, executable code and concrete
+        # positional/keyword default argument snapshots. Defaults may be
+        # reassigned or mutated without changing the function or code object.
+        # Structural freezing is bounded and does not invoke the function.
         if kind is types.FunctionType:
-            return ("function_code", kind, (item, item.__code__))
+            return ("function_defaults", kind, (
+                item, item.__code__,
+                freeze(item.__defaults__, depth + 1),
+                freeze(item.__kwdefaults__, depth + 1),
+            ))
         if kind in (types.CodeType, type,
                     types.BuiltinFunctionType, types.MethodType,
                     types.MethodDescriptorType, types.WrapperDescriptorType,
@@ -1021,11 +1027,13 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     tag, expected_type, saved = snapshot
     if type(value) is not expected_type:
         return False
-    if tag == "function_code":
+    if tag == "function_defaults":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 2
+                and type(saved) is tuple and len(saved) == 4
                 and saved[0] is value and type(saved[1]) is types.CodeType
-                and value.__code__ is saved[1])
+                and value.__code__ is saved[1]
+                and verify_factory_metadata_tree(value.__defaults__, saved[2])
+                and verify_factory_metadata_tree(value.__kwdefaults__, saved[3]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
