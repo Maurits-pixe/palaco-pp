@@ -967,6 +967,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # Nonstandard metaclasses are not trusted as opaque metadata.
         if type(kind) is not type:
             raise ValueError("nonstandard metadata metaclass not supported")
+        # Executable metadata is separately pinned by its existing code and
+        # parameter snapshot checks; do not reinterpret function dictionaries
+        # as ordinary untrusted instances here.
+        if kind in (types.FunctionType, types.CodeType, type,
+                    types.BuiltinFunctionType, types.MethodType,
+                    types.MethodDescriptorType, types.WrapperDescriptorType,
+                    types.GetSetDescriptorType, types.MemberDescriptorType):
+            return ("opaque", kind, item)
         for base in type.__getattribute__(kind, "__mro__"):
             namespace = type.__getattribute__(base, "__dict__")
             if "__dict__" in namespace or "__slots__" in namespace:
