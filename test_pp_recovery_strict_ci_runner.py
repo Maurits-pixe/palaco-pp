@@ -8185,5 +8185,91 @@ class EmailFeedParserStateQuarantineV163Tests(unittest.TestCase):
                 del fn.pp_v163_feed_parser
 
 
+class LiveMappingViewQuarantineV164Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(164, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_keys_view_rejected_before_and_after_mapping_mutation(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        mapping = {"first": 1}
+        view = mapping.keys()
+        self.assertIsNone(freeze_factory_metadata_tree({"keys": view}))
+        mapping["second"] = 2
+        self.assertIsNone(freeze_factory_metadata_tree({"keys": view}))
+        self.assertEqual(list(view), ["first", "second"])
+
+    def test_values_view_rejected_before_and_after_inplace_change(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        mapping = {"key": "original"}
+        view = mapping.values()
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"values": view}]}))
+        mapping["key"] = "changed"
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"values": view}]}))
+        self.assertEqual(list(view), ["changed"])
+
+    def test_items_view_rejected_before_and_after_reinsertion(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        mapping = {"a": 1, "b": 2}
+        view = mapping.items()
+        self.assertIsNone(freeze_factory_metadata_tree({"items": view}))
+        mapping["a"] = 3
+        self.assertIsNone(freeze_factory_metadata_tree({"items": view}))
+        self.assertEqual(list(view), [("a", 3), ("b", 2)])
+
+    def test_mapping_view_abstract_family_and_nested_rejection(self):
+        import collections.abc
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        mapping = {"name": "synthetic"}
+        for view in (collections.abc.KeysView(mapping),
+                     collections.abc.ValuesView(mapping),
+                     collections.abc.ItemsView(mapping)):
+            with self.subTest(view_type=type(view).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"view": view}]}))
+
+    def test_hostile_mapping_view_subclass_rejected_without_hooks(self):
+        import collections.abc
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileKeysView(collections.abc.KeysView):
+            def __iter__(self):
+                raise AssertionError("iteration hook executed")
+            def __len__(self):
+                raise AssertionError("length hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        view = HostileKeysView({"name": "synthetic"})
+        self.assertIsNone(freeze_factory_metadata_tree({"keys": view}))
+
+    def test_factory_probe_injecting_live_dict_view_fails_closed(self):
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        mapping = {"key": "original"}
+        payload = mapping.keys()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v164_dict_keys = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v164_dict_keys"):
+                del fn.pp_v164_dict_keys
+
+
 if __name__ == "__main__":
     unittest.main()
