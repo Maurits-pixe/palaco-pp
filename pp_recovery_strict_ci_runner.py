@@ -970,7 +970,11 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # Executable metadata is separately pinned by its existing code and
         # parameter snapshot checks; do not reinterpret function dictionaries
         # as ordinary untrusted instances here.
-        if kind in (types.FunctionType, types.CodeType, type,
+        # v167: nested Python function metadata must bind the live code
+        # object as well as function identity. No function is invoked.
+        if kind is types.FunctionType:
+            return ("function_code", kind, (item, item.__code__))
+        if kind in (types.CodeType, type,
                     types.BuiltinFunctionType, types.MethodType,
                     types.MethodDescriptorType, types.WrapperDescriptorType,
                     types.GetSetDescriptorType, types.MemberDescriptorType):
@@ -1017,6 +1021,11 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     tag, expected_type, saved = snapshot
     if type(value) is not expected_type:
         return False
+    if tag == "function_code":
+        return (type(value) is types.FunctionType
+                and type(saved) is tuple and len(saved) == 2
+                and saved[0] is value and type(saved[1]) is types.CodeType
+                and value.__code__ is saved[1])
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
