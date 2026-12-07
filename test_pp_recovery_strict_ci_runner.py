@@ -8013,5 +8013,91 @@ class DOMNodeStateQuarantineV161Tests(unittest.TestCase):
                 del fn.pp_v161_document
 
 
+class IncrementalParserStateQuarantineV162Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(162, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_html_parser_rejected_before_and_after_feed(self):
+        from html.parser import HTMLParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = HTMLParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser.feed("<b>local</b>")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"parser": parser}]}))
+        parser.close()
+
+    def test_html_parser_pending_input_is_not_consumed(self):
+        from html.parser import HTMLParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = HTMLParser()
+        parser.feed("<p")
+        before = parser.rawdata
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        self.assertEqual(parser.rawdata, before)
+        parser.feed(">safe</p>")
+        parser.close()
+
+    def test_xml_pull_parser_rejected_before_and_after_feed(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = ET.XMLPullParser(events=("start", "end"))
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        parser.feed("<root><child/></root>")
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+        events = list(parser.read_events())
+        self.assertTrue(events)
+
+    def test_xml_pull_parser_pending_events_unconsumed(self):
+        import xml.etree.ElementTree as ET
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        parser = ET.XMLPullParser(events=("end",))
+        parser.feed("<root/>")
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"parser": parser}]}))
+        self.assertEqual([element.tag for _, element in parser.read_events()], ["root"])
+
+    def test_hostile_html_subclass_rejected_without_hooks(self):
+        from html.parser import HTMLParser
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileParser(HTMLParser):
+            def feed(self, *args, **kwargs):
+                raise AssertionError("feed hook executed")
+            def close(self):
+                raise AssertionError("close hook executed")
+            def __repr__(self):
+                raise AssertionError("repr hook executed")
+        parser = HostileParser()
+        self.assertIsNone(freeze_factory_metadata_tree({"parser": parser}))
+
+    def test_factory_probe_injecting_xml_pull_parser_fails_closed(self):
+        import xml.etree.ElementTree as ET
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = ET.XMLPullParser()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v162_pull_parser = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v162_pull_parser"):
+                del fn.pp_v162_pull_parser
+
+
 if __name__ == "__main__":
     unittest.main()
