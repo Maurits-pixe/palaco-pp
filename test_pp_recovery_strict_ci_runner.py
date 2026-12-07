@@ -7857,7 +7857,7 @@ class CSVStreamStateQuarantineV160Tests(unittest.TestCase):
         import csv
         import io
         from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
-        reader = csv.reader(io.StringIO("first,1\\nsecond,2\\n"))
+        reader = csv.reader(io.StringIO("first,1\nsecond,2\n"))
         self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
         self.assertEqual(next(reader), ["first", "1"])
         self.assertIsNone(freeze_factory_metadata_tree(
@@ -7879,7 +7879,7 @@ class CSVStreamStateQuarantineV160Tests(unittest.TestCase):
         import csv
         import io
         from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
-        source = io.StringIO("name,value\\nsynthetic,160\\n")
+        source = io.StringIO("name,value\nsynthetic,160\n")
         reader = csv.DictReader(source)
         before = source.tell()
         self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
@@ -7908,7 +7908,7 @@ class CSVStreamStateQuarantineV160Tests(unittest.TestCase):
                 raise AssertionError("iteration hook executed")
             def __repr__(self):
                 raise AssertionError("representation hook executed")
-        reader = HostileReader(io.StringIO("name\\nvalue\\n"))
+        reader = HostileReader(io.StringIO("name\nvalue\n"))
         self.assertIsNone(freeze_factory_metadata_tree({"reader": reader}))
 
     def test_factory_probe_injecting_csv_reader_fails_closed(self):
@@ -7917,7 +7917,7 @@ class CSVStreamStateQuarantineV160Tests(unittest.TestCase):
         runner = self.make_runner()
         fn = type(runner.stream).writeln
         original = unittest.TextTestRunner._makeResult
-        payload = csv.reader(io.StringIO("name\\nvalue\\n"))
+        payload = csv.reader(io.StringIO("name\nvalue\n"))
         def tampered_factory(self):
             result = original(self)
             fn.pp_v160_csv_reader = payload
