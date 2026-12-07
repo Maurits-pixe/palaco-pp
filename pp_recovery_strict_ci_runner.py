@@ -22,6 +22,7 @@ import email.message
 import functools
 import hashlib
 import hmac
+import html.parser
 import http.client
 import http.cookiejar
 import inspect
@@ -910,6 +911,13 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # serializing XML or accessing metadata-supplied instance hooks.
         if issubclass(kind, xml.dom.minidom.Node):
             raise ValueError("stateful DOM node metadata not supported")
+        # Incremental HTML/XML parsers retain mutable input buffers, tag
+        # stacks and pending events without changing object identity.
+        # Reject the parser families before opaque identity fallback,
+        # without calling feed(), close(), read_events() or supplied hooks.
+        if issubclass(kind, (html.parser.HTMLParser,
+                             xml.etree.ElementTree.XMLPullParser)):
+            raise ValueError("incremental parser metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
