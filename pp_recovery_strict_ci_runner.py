@@ -12,6 +12,7 @@ import ast
 import array
 import bz2
 import collections
+import collections.abc
 import concurrent.futures
 import configparser
 import contextlib
@@ -925,6 +926,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # calling feed(), close(), iterating or accessing instance hooks.
         if issubclass(kind, email.feedparser.FeedParser):
             raise ValueError("stateful email feed parser metadata not supported")
+        # Mapping views are live references, not immutable snapshots: their
+        # visible entries change when the backing mapping changes while the
+        # view retains identity. Fail closed without iterating, indexing,
+        # hashing, comparing or invoking methods on supplied mapping views.
+        if issubclass(kind, collections.abc.MappingView):
+            raise ValueError("live mapping view metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
