@@ -7931,5 +7931,87 @@ class CSVStreamStateQuarantineV160Tests(unittest.TestCase):
                 del fn.pp_v160_csv_reader
 
 
+class DOMNodeStateQuarantineV161Tests(unittest.TestCase):
+    def make_runner(self):
+        return unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+
+    def test_exact_supported_metadata_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+        )
+        metadata = {"checks": [(161, "safe"), {"accepted": True}]}
+        snapshot = freeze_factory_metadata_tree(metadata)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snapshot))
+
+    def test_document_rejected_before_and_after_root_change(self):
+        from xml.dom import minidom
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        document = minidom.Document()
+        self.assertIsNone(freeze_factory_metadata_tree({"document": document}))
+        root = document.createElement("root")
+        document.appendChild(root)
+        self.assertIsNone(freeze_factory_metadata_tree(
+            {"nested": [{"document": document}]}))
+
+    def test_element_rejected_before_and_after_attribute_change(self):
+        from xml.dom import minidom
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        document = minidom.Document()
+        element = document.createElement("gate")
+        self.assertIsNone(freeze_factory_metadata_tree({"element": element}))
+        element.setAttribute("authorization", "DENY")
+        self.assertIsNone(freeze_factory_metadata_tree({"element": element}))
+
+    def test_text_rejected_before_and_after_data_change(self):
+        from xml.dom import minidom
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        document = minidom.Document()
+        node = document.createTextNode("hold")
+        self.assertIsNone(freeze_factory_metadata_tree({"text": node}))
+        node.data = "deny"
+        self.assertIsNone(freeze_factory_metadata_tree({"text": node}))
+
+    def test_attribute_and_comment_nodes_rejected(self):
+        from xml.dom import minidom
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        document = minidom.Document()
+        for node in (document.createAttribute("status"),
+                     document.createComment("local-only")):
+            with self.subTest(kind=type(node).__name__):
+                self.assertIsNone(freeze_factory_metadata_tree(
+                    {"nested": [{"node": node}]}))
+
+    def test_hostile_node_subclass_rejected_without_hooks(self):
+        from xml.dom import minidom
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        class HostileElement(minidom.Element):
+            def toxml(self, *args, **kwargs):
+                raise AssertionError("serialization hook executed")
+            def __repr__(self):
+                raise AssertionError("representation hook executed")
+        node = HostileElement("synthetic")
+        self.assertIsNone(freeze_factory_metadata_tree({"node": node}))
+
+    def test_factory_probe_injecting_dom_document_fails_closed(self):
+        from xml.dom import minidom
+        runner = self.make_runner()
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        payload = minidom.Document()
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v161_document = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v161_document"):
+                del fn.pp_v161_document
+
+
 if __name__ == "__main__":
     unittest.main()
