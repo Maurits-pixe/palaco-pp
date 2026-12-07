@@ -8271,5 +8271,85 @@ class LiveMappingViewQuarantineV164Tests(unittest.TestCase):
                 del fn.pp_v164_dict_keys
 
 
+
+class StatefulInstanceQuarantineV165Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import freeze_factory_metadata_tree
+        self.freeze = freeze_factory_metadata_tree
+
+    def test_exact_supported_metadata_retained(self):
+        from pp_recovery_strict_ci_runner import verify_factory_metadata_tree
+        metadata = {"checks": [(165, "safe"), {"accepted": True}]}
+        snap = self.freeze(metadata)
+        self.assertIsNotNone(snap)
+        self.assertTrue(verify_factory_metadata_tree(metadata, snap))
+
+    def test_instance_dictionary_rejected_before_and_after_change(self):
+        class State:
+            pass
+        value = State()
+        value.count = 1
+        self.assertIsNone(self.freeze({"state": value}))
+        value.count = 2
+        self.assertIsNone(self.freeze({"state": value}))
+
+    def test_slot_only_instance_rejected_before_and_after_change(self):
+        class State:
+            __slots__ = ("count",)
+        value = State()
+        value.count = 1
+        self.assertIsNone(self.freeze({"state": value}))
+        value.count = 2
+        self.assertIsNone(self.freeze({"state": value}))
+
+    def test_inherited_slot_state_rejected_nested(self):
+        class Parent:
+            __slots__ = ("count",)
+        class Child(Parent):
+            __slots__ = ()
+        value = Child()
+        value.count = 1
+        self.assertIsNone(self.freeze({"nested": [{"value": value}]}))
+
+    def test_hostile_instance_hooks_not_called(self):
+        class Hostile:
+            __slots__ = ()
+            def __getattribute__(self, name):
+                raise AssertionError("instance attribute hook invoked")
+            def __repr__(self):
+                raise AssertionError("repr invoked")
+            def __eq__(self, other):
+                raise AssertionError("comparison invoked")
+        self.assertIsNone(self.freeze({"hostile": Hostile()}))
+
+    def test_plain_identity_safe_object_retained(self):
+        from pp_recovery_strict_ci_runner import verify_factory_metadata_tree
+        item = object()
+        snapshot = self.freeze({"opaque": item})
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(verify_factory_metadata_tree({"opaque": item}, snapshot))
+
+    def test_factory_probe_injecting_mutable_instance_fails_closed(self):
+        class State:
+            pass
+        payload = State()
+        payload.count = 1
+        runner = unittest.TextTestRunner(
+            stream=StringIO(), verbosity=2, resultclass=TrackingTextTestResult)
+        fn = type(runner.stream).writeln
+        original = unittest.TextTestRunner._makeResult
+        def tampered_factory(self):
+            result = original(self)
+            fn.pp_v165_instance = payload
+            return result
+        try:
+            with patch.object(unittest.TextTestRunner, "_makeResult", tampered_factory):
+                self.assertFalse(verify_runner_result_factory_output(
+                    runner, snapshot_tracking_result_callbacks()))
+        finally:
+            if hasattr(fn, "pp_v165_instance"):
+                del fn.pp_v165_instance
+
+
 if __name__ == "__main__":
     unittest.main()
