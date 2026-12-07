@@ -16,6 +16,7 @@ import concurrent.futures
 import configparser
 import contextlib
 import contextvars
+import csv
 import decimal
 import email.message
 import functools
@@ -638,6 +639,14 @@ _STATEFUL_COMPRESSION_METADATA_TYPES = (
 )
 
 
+# CSV stream implementations have native cursor/writer state. Derive
+# their native class objects from empty, local and side-effect-free streams.
+_CSV_STREAM_METADATA_TYPES = (
+    type(csv.reader(())), type(csv.writer(io.StringIO())),
+    csv.DictReader, csv.DictWriter,
+)
+
+
 def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                                  max_nodes: int = 256) -> tuple | None:
     """Snapshot exact built-in containers without calling custom value hooks.
@@ -889,6 +898,11 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # decompress(), flush(), copy() or supplied subclass hooks.
         if issubclass(kind, _STATEFUL_COMPRESSION_METADATA_TYPES):
             raise ValueError("stateful compression metadata not supported")
+        # CSV readers and writers retain mutable cursor, fieldnames and
+        # output state while object identity stays unchanged. Never call
+        # next(), writerow(), fieldnames or any user-supplied stream hook.
+        if issubclass(kind, _CSV_STREAM_METADATA_TYPES):
+            raise ValueError("stateful CSV stream metadata not supported")
         # A scalar subclass may carry a mutable instance dictionary despite
         # its immutable-looking numeric or textual base value. Refuse it
         # before the opaque identity-only fallback, without invoking any
