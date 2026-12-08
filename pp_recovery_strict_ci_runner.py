@@ -996,8 +996,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                          or len(cells) != len(freevars)
                          or len({id(cell) for cell in cells}) != len(cells)))):
                 raise ValueError("invalid closure binding cardinality or alias")
+            # v175: a captured object can be rebound to a distinct object
+            # with equal contents, which a structural proof alone cannot see.
+            # Retain exact content identity alongside the frozen structure.
             cell_proofs = None if cells is None else tuple(
-                (name, cell, freeze(cell.cell_contents, depth + 1))
+                (name, cell, freeze(cell.cell_contents, depth + 1),
+                 cell.cell_contents)
                 for name, cell in zip(freevars, cells)
             )
             # v173: public function identity labels are independently mutable.
@@ -1077,8 +1081,9 @@ def verify_function_closure_cells(
     try:
         for name, cell, entry in zip(freevars, cells, proof):
             if (type(cell) is not types.CellType
-                    or type(entry) is not tuple or len(entry) != 3
+                    or type(entry) is not tuple or len(entry) != 4
                     or entry[0] != name or entry[1] is not cell
+                    or cell.cell_contents is not entry[3]
                     or not verify_factory_metadata_tree(cell.cell_contents, entry[2])):
                 return False
     except (ValueError, TypeError, RecursionError, RuntimeError):
