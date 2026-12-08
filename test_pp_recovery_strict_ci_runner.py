@@ -9266,5 +9266,82 @@ class NestedFunctionMetadataIdentityGraphV177Tests(unittest.TestCase):
         forged[14] = (tuple, tuple([177]), ())
         self.assertFalse(self.verify(target, (snap[0], snap[1], tuple(forged))))
 
+
+class FunctionGlobalBindingIdentityV178Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_function_global_bindings, verify_function_global_bindings)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_globals = snapshot_function_global_bindings
+        self.verify_globals = verify_function_global_bindings
+
+    @staticmethod
+    def make_function(namespace, source="def target(): return TOKEN"):
+        exec(source, namespace)
+        return namespace["target"]
+
+    def test_unchanged_global_binding_accepted(self):
+        token = [178]
+        namespace = {"TOKEN": token}
+        fn = self.make_function(namespace)
+        snapshot = self.freeze(fn)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(fn, snapshot))
+
+    def test_rebound_global_identity_rejected(self):
+        namespace = {"TOKEN": [178]}
+        fn = self.make_function(namespace)
+        snapshot = self.freeze(fn)
+        namespace["TOKEN"] = list(namespace["TOKEN"])
+        self.assertFalse(self.verify(fn, snapshot))
+
+    def test_deleted_global_binding_rejected(self):
+        namespace = {"TOKEN": object()}
+        fn = self.make_function(namespace)
+        snapshot = self.freeze(fn)
+        del namespace["TOKEN"]
+        self.assertFalse(self.verify(fn, snapshot))
+
+    def test_new_global_binding_rejected_when_previously_absent(self):
+        namespace = {}
+        fn = self.make_function(namespace)
+        snapshot = self.freeze(fn)
+        namespace["TOKEN"] = 178
+        self.assertFalse(self.verify(fn, snapshot))
+
+    def test_equal_content_global_dictionary_replacement_rejected(self):
+        namespace = {"TOKEN": {"version": 178}}
+        fn = self.make_function(namespace)
+        snapshot = self.freeze(fn)
+        namespace["TOKEN"] = dict(namespace["TOKEN"])
+        self.assertFalse(self.verify(fn, snapshot))
+
+    def test_nested_function_global_binding_replacement_rejected(self):
+        namespace = {"TOKEN": [178]}
+        fn = self.make_function(namespace)
+        payload = {"callbacks": [fn]}
+        snapshot = self.freeze(payload)
+        namespace["TOKEN"] = list(namespace["TOKEN"])
+        self.assertFalse(self.verify(payload, snapshot))
+
+    def test_forged_and_missing_global_proofs_rejected(self):
+        namespace = {"TOKEN": [178]}
+        fn = self.make_function(namespace)
+        proof = self.snapshot_globals(fn)
+        self.assertTrue(self.verify_globals(fn, proof))
+        self.assertFalse(self.verify_globals(fn, (namespace, ())))
+        self.assertFalse(self.verify_globals(fn, (dict(namespace), proof[1])))
+        self.assertFalse(self.verify_globals(fn, (namespace, (("TOKEN", True),))))
+
+    def test_global_reference_budget_fails_closed(self):
+        namespace = {"TOKEN": 178}
+        fn = self.make_function(namespace)
+        with self.assertRaises(ValueError):
+            self.snapshot_globals(fn, max_names=0)
+        proof = self.snapshot_globals(fn)
+        self.assertTrue(self.verify_globals(fn, proof))
+
 if __name__ == "__main__":
     unittest.main()
