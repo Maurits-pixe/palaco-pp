@@ -1033,6 +1033,10 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                 snapshot_container_identity_tree(item.__kwdefaults__),
                 snapshot_container_identity_tree(item.__annotations__),
                 snapshot_container_identity_tree(vars(item)),
+                # v178: pin currently resolved global names by exact binding
+                # identity. Missing names must remain absent. Never inspect
+                # arbitrary attributes or invoke referenced global objects.
+                snapshot_function_global_bindings(item),
                 cell_proofs,
             ))
         if kind in (types.CodeType, type,
@@ -1138,6 +1142,52 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_function_global_bindings(fn: object, *, max_names: int = 256) -> tuple:
+    """Pin global-dict identity and present/absent co_names bindings."""
+    if type(fn) is not types.FunctionType:
+        raise ValueError("function required")
+    namespace = fn.__globals__
+    names = fn.__code__.co_names
+    if (type(namespace) is not dict or type(names) is not tuple
+            or len(names) > max_names
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid function global names")
+    entries = tuple(
+        (name, name in namespace, namespace.get(name))
+        for name in names
+    )
+    return (namespace, entries)
+
+
+def verify_function_global_bindings(fn: object, proof: object) -> bool:
+    """Reject changed identity or presence of function code-name bindings."""
+    if (type(fn) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 2
+            or type(proof[0]) is not dict
+            or fn.__globals__ is not proof[0]
+            or type(proof[1]) is not tuple
+            or len(proof[1]) > 256):
+        return False
+    names = fn.__code__.co_names
+    if (type(names) is not tuple or len(names) != len(proof[1])
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    namespace = fn.__globals__
+    for name, entry in zip(names, proof[1]):
+        if (type(entry) is not tuple or len(entry) != 3
+                or type(entry[0]) is not str or entry[0] != name
+                or type(entry[1]) is not bool):
+            return False
+        present = name in namespace
+        if present is not entry[1]:
+            return False
+        if present and namespace[name] is not entry[2]:
+            return False
+    return True
+
+
 def verify_function_closure_cells(
         cells: object, freevars: object, proof: object) -> bool:
     """Require one distinct cell per ordered free variable and bound contents."""
@@ -1176,7 +1226,7 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
         return False
     if tag == "function_identity_metadata":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 19
+                and type(saved) is tuple and len(saved) == 20
                 and saved[0] is value and type(saved[1]) is types.CodeType
                 and value.__code__ is saved[1]
                 and verify_factory_metadata_tree(value.__defaults__, saved[2])
@@ -1195,8 +1245,9 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
                 and verify_container_identity_tree(value.__kwdefaults__, saved[15])
                 and verify_container_identity_tree(value.__annotations__, saved[16])
                 and verify_container_identity_tree(vars(value), saved[17])
+                and verify_function_global_bindings(value, saved[18])
                 and verify_function_closure_cells(
-                    value.__closure__, value.__code__.co_freevars, saved[18]))
+                    value.__closure__, value.__code__.co_freevars, saved[19]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
