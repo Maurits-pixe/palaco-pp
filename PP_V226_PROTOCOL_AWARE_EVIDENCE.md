@@ -1,0 +1,5 @@
+# v226 — Protocol-Aware Evidence Verification & Signed Migration Attestation
+
+The new reader verifies two distinct pinned Ed25519 governance keys over canonical migration JSON in domain PALACO-PP:PROTOCOL-MIGRATION:v1 plus one NUL byte. The statement binds protocol 222 to 225, registry identity, source and target schema digests, migration checkpoint generation and digest, sorted governance pins and threshold 2. A read-only transaction checks the v225 catalog and fence, replays the complete anchored journal, locates the signed migration checkpoint in that history, and checks registered signed evidence. Fourteen synthetic regression methods cover the reader and migration bindings.
+
+A signed migration statement is not proof of actual migration execution or timing. It may name any valid checkpoint in the audited history. The v225 migration writer does not yet require or atomically store this statement; external authenticated pin provisioning, durable execution receipt, independent custody and physical storage protection remain necessary. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
