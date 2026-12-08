@@ -1144,6 +1144,8 @@ def verify_container_identity_tree(
 
 def snapshot_leaf_global_bindings(dependency: object) -> tuple:
     """Bind bounded leaf namespace references without recursive traversal."""
+    if type(dependency) is not types.FunctionType:
+        raise ValueError("invalid leaf function")
     namespace = dependency.__globals__
     names = dependency.__code__.co_names
     if (type(namespace) is not dict or type(names) is not tuple
@@ -1155,7 +1157,8 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
 
 
 def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
-    if (type(proof) is not tuple or len(proof) != 2
+    if (type(dependency) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 2
             or type(proof[0]) is not dict
             or dependency.__globals__ is not proof[0]
             or type(proof[1]) is not tuple or len(proof[1]) > 256):
