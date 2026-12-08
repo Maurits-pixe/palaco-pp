@@ -1143,38 +1143,52 @@ def verify_container_identity_tree(
 
 
 def snapshot_leaf_global_bindings(dependency: object) -> tuple:
-    """Bind bounded leaf namespace references without recursive traversal."""
+    """Bind bounded leaf globals and effective builtins without traversal."""
     if type(dependency) is not types.FunctionType:
         raise ValueError("invalid leaf function")
     namespace = dependency.__globals__
+    builtin_namespace = dependency.__builtins__
     names = dependency.__code__.co_names
-    if (type(namespace) is not dict or type(names) is not tuple
+    if (type(namespace) is not dict or type(builtin_namespace) is not dict
+            or type(names) is not tuple
             or len(names) > 256 or any(type(name) is not str for name in names)
             or len(set(names)) != len(names)):
-        raise ValueError("invalid leaf global names")
-    return (namespace, tuple((name, name in namespace, namespace.get(name))
-                             for name in names))
+        raise ValueError("invalid leaf global names or namespace")
+    entries = []
+    for name in names:
+        present = name in namespace
+        fallback = not present and name in builtin_namespace
+        entries.append((name, present, namespace.get(name), fallback,
+                        builtin_namespace.get(name) if fallback else None))
+    return (namespace, tuple(entries), builtin_namespace)
 
 
 def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
     if (type(dependency) is not types.FunctionType
-            or type(proof) is not tuple or len(proof) != 2
+            or type(proof) is not tuple or len(proof) != 3
             or type(proof[0]) is not dict
             or dependency.__globals__ is not proof[0]
+            or type(proof[2]) is not dict
+            or dependency.__builtins__ is not proof[2]
             or type(proof[1]) is not tuple or len(proof[1]) > 256):
         return False
     names = dependency.__code__.co_names
     namespace = dependency.__globals__
+    builtin_namespace = dependency.__builtins__
     if (type(names) is not tuple or len(names) != len(proof[1])
             or any(type(name) is not str for name in names)
             or len(set(names)) != len(names)):
         return False
     for name, entry in zip(names, proof[1]):
-        if (type(entry) is not tuple or len(entry) != 3
+        present = name in namespace
+        fallback = not present and name in builtin_namespace
+        if (type(entry) is not tuple or len(entry) != 5
                 or type(entry[0]) is not str or entry[0] != name
-                or type(entry[1]) is not bool
-                or (name in namespace) is not entry[1]
-                or namespace.get(name) is not entry[2]):
+                or type(entry[1]) is not bool or present is not entry[1]
+                or namespace.get(name) is not entry[2]
+                or type(entry[3]) is not bool or fallback is not entry[3]
+                or (builtin_namespace.get(name) if fallback else None)
+                is not entry[4]):
             return False
     return True
 
