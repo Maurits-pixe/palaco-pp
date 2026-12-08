@@ -15149,5 +15149,95 @@ class QuadrupleLineageFenceV242Tests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), [False, True])
 
 
+
+class FifthLineageReceiptV244Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = QuadrupleLineageWriterV241Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.old = self.fixture.args["expected_schema_digest"]
+        self.gov = self.store.fixture
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V238_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V242_FENCE_SQL:
+                    target.execute(sql)
+                for sql in ["CREATE TABLE pp_fifth_receipt_v244 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)","CREATE TRIGGER pp_fifth_v244_no_update BEFORE UPDATE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END","CREATE TRIGGER pp_fifth_v244_no_delete BEFORE DELETE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END"]:
+                    target.execute(sql)
+                self.new = hashlib.sha256(self.runner._v223_storage_schema_manifest(target)).digest()
+
+    def migration_args(self):
+        old = self.fixture.args
+        args = dict(database=self.store.database, succession_schema_digest=self.old,
+                    successor_schema_digest=self.new, previous_schema_digest=old["previous_schema_digest"],
+                    receipt_schema_digest=old["receipt_schema_digest"], epoch_schema_digest=old["epoch_schema_digest"],
+                    fence_schema_digest=old["fence_schema_digest"],
+                    initial_registry=old["initial_registry"], initial_digest=old["initial_digest"],
+                    initial_generation=old["initial_generation"], expected_final_generation=old["previous_generation"],
+                    expected_final_digest=old["previous_digest"], expected_registry_id=old["expected_registry_id"],
+                    governance_pins=old["expected_governance_digests"],
+                    migration_generation=old["migration_generation"], migration_digest=old["migration_digest"],
+                    epoch_generation=old["epoch_generation"], epoch_digest=old["epoch_digest"],
+                    fence_generation=old["fence_generation"], fence_digest=old["fence_digest"],
+                    succession_generation=old["succession_generation"], succession_digest=old["succession_digest"])
+        return args
+
+
+    def migrate(self, **changes):
+        from pp_v243_signed_fence import succession_message
+        a = dict(self.migration_args(), **changes)
+        message = succession_message(a["expected_registry_id"], a["expected_final_generation"],
+            a["expected_final_digest"], a["succession_schema_digest"], a["successor_schema_digest"],
+            tuple((a[n+"_generation"], a[n+"_digest"]) for n in ("migration","epoch","fence","succession")),
+            a["governance_pins"])
+        a.setdefault("fifth_keys", self.gov.public)
+        a.setdefault("fifth_signatures", tuple(k.sign(message) for k in self.gov.keys))
+        return self.runner.migrate_with_signed_fifth_lineage_receipt(**a)
+
+    def exists(self):
+        return self.store.sql("SELECT name FROM sqlite_schema WHERE name='pp_fifth_receipt_v244'")
+
+    def test_atomic_persistence(self):
+        before = self.fixture.receipts()
+        self.assertTrue(self.migrate())
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_fifth_receipt_v244"), [(1,)])
+
+    def test_bad_signature_no_receipt(self):
+        self.assertFalse(self.migrate(fifth_signatures=(bytes(64), bytes(64))))
+        self.assertEqual(self.exists(), [])
+        self.assertTrue(self.fixture.advance())
+
+    def test_wrong_schema_pin_rolls_back(self):
+        self.assertFalse(self.migrate(successor_schema_digest=bytes(32)))
+        self.assertEqual(self.exists(), [])
+        self.assertTrue(self.fixture.advance())
+
+    def test_postcheck_failure_rolls_back(self):
+        before = self.fixture.receipts()
+        with patch.object(self.runner, "_v240_succession_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.migrate())
+        self.assertEqual(self.exists(), [])
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertTrue(self.fixture.advance())
+
+    def test_repeat_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.migrate())
+
+    def test_concurrent_migration(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.migrate(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+
 if __name__ == "__main__":
     unittest.main()
