@@ -1027,6 +1027,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                 item.__kwdefaults__,
                 item.__annotations__,
                 vars(item),
+                # v177: pin every nested exact built-in container in the
+                # function's metadata graph, not only top-level identities.
+                snapshot_container_identity_tree(item.__defaults__),
+                snapshot_container_identity_tree(item.__kwdefaults__),
+                snapshot_container_identity_tree(item.__annotations__),
+                snapshot_container_identity_tree(vars(item)),
                 cell_proofs,
             ))
         if kind in (types.CodeType, type,
@@ -1170,7 +1176,7 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
         return False
     if tag == "function_identity_metadata":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 15
+                and type(saved) is tuple and len(saved) == 19
                 and saved[0] is value and type(saved[1]) is types.CodeType
                 and value.__code__ is saved[1]
                 and verify_factory_metadata_tree(value.__defaults__, saved[2])
@@ -1185,8 +1191,12 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
                 and value.__kwdefaults__ is saved[11]
                 and value.__annotations__ is saved[12]
                 and vars(value) is saved[13]
+                and verify_container_identity_tree(value.__defaults__, saved[14])
+                and verify_container_identity_tree(value.__kwdefaults__, saved[15])
+                and verify_container_identity_tree(value.__annotations__, saved[16])
+                and verify_container_identity_tree(vars(value), saved[17])
                 and verify_function_closure_cells(
-                    value.__closure__, value.__code__.co_freevars, saved[14]))
+                    value.__closure__, value.__code__.co_freevars, saved[18]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
