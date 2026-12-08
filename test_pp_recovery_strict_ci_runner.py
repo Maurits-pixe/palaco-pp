@@ -11138,6 +11138,10 @@ class LeafSnapshotRevalidationV203Tests(unittest.TestCase):
                                        return_value=True)
         integrity_patch.start()
         self.addCleanup(integrity_patch.stop)
+        continuity_patch = patch.object(runner, "_leaf_anchor_continuity_intact",
+                                        return_value=True)
+        continuity_patch.start()
+        self.addCleanup(continuity_patch.stop)
 
     def test_completed_snapshot_revalidated(self):
         fn = LeafListContinuityV198Tests.make_leaf([None])
@@ -11211,6 +11215,10 @@ class LeafIndependentEvidenceV204Tests(unittest.TestCase):
                                        return_value=True)
         integrity_patch.start()
         self.addCleanup(integrity_patch.stop)
+        continuity_patch = patch.object(runner, "_leaf_anchor_continuity_intact",
+                                        return_value=True)
+        continuity_patch.start()
+        self.addCleanup(continuity_patch.stop)
 
     def test_independent_verifier_accepts_valid_nested_evidence(self):
         fn = LeafListContinuityV198Tests.make_leaf({"k": ([None],)})
@@ -11266,6 +11274,10 @@ class LeafEvidenceLifecycleV205Tests(unittest.TestCase):
                                        return_value=True)
         integrity_patch.start()
         self.addCleanup(integrity_patch.stop)
+        continuity_patch = patch.object(runner, "_leaf_anchor_continuity_intact",
+                                        return_value=True)
+        continuity_patch.start()
+        self.addCleanup(continuity_patch.stop)
 
     def test_dependency_reverification_requires_both_paths(self):
         fn = LeafListContinuityV198Tests.make_leaf([None])
@@ -11319,6 +11331,10 @@ class LeafVerificationGatewayV206Tests(unittest.TestCase):
                                        return_value=True)
         integrity_patch.start()
         self.addCleanup(integrity_patch.stop)
+        continuity_patch = patch.object(runner, "_leaf_anchor_continuity_intact",
+                                        return_value=True)
+        continuity_patch.start()
+        self.addCleanup(continuity_patch.stop)
         self.fn = LeafListContinuityV198Tests.make_leaf([None])
         self.proof = runner.snapshot_leaf_global_bindings(self.fn)
 
@@ -11384,6 +11400,10 @@ class LeafGatewayContinuityV207Tests(unittest.TestCase):
                                        return_value=True)
         integrity_patch.start()
         self.addCleanup(integrity_patch.stop)
+        continuity_patch = patch.object(runner, "_leaf_anchor_continuity_intact",
+                                        return_value=True)
+        continuity_patch.start()
+        self.addCleanup(continuity_patch.stop)
         self.fn = LeafListContinuityV198Tests.make_leaf([None])
         self.proof = runner.snapshot_leaf_global_bindings(self.fn)
 
@@ -11527,6 +11547,65 @@ class LeafBaselineSelfIntegrityV209Tests(unittest.TestCase):
                 with patch.object(self.runner, "independently_verify_leaf_evidence", secondary):
                     self.assertFalse(self.runner.verify_leaf_evidence_gateway(
                         self.fn, self.proof))
+
+
+class LeafAnchorContinuityV210Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.fn = LeafListContinuityV198Tests.make_leaf([None])
+        self.proof = runner.snapshot_leaf_global_bindings(self.fn)
+
+    def test_original_anchor_accepted(self):
+        self.assertIs(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof), True)
+
+    def test_anchor_replacement_rejected_without_call(self):
+        with patch.object(self.runner, "_leaf_baseline_intact", return_value=True) as substitute:
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+            substitute.assert_not_called()
+
+    def test_anchor_code_copy_rejected(self):
+        anchor = self.runner._leaf_baseline_intact
+        original = anchor.__code__
+        try:
+            anchor.__code__ = original.replace()
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        finally:
+            anchor.__code__ = original
+
+    def test_closure_content_replacement_rejected(self):
+        anchor = self.runner._leaf_baseline_intact
+        cell = anchor.__closure__[anchor.__code__.co_freevars.index("baseline")]
+        original = cell.cell_contents
+        try:
+            cell.cell_contents = tuple(list(original))
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        finally:
+            cell.cell_contents = original
+
+    def test_coordinated_baseline_and_cell_replacement_rejected(self):
+        anchor = self.runner._leaf_baseline_intact
+        cell = anchor.__closure__[anchor.__code__.co_freevars.index("baseline")]
+        original = cell.cell_contents
+        replacement = tuple(list(original))
+        try:
+            cell.cell_contents = replacement
+            with patch.object(self.runner, "_LEAF_VERIFIER_BASELINE", replacement):
+                self.assertIs(anchor(), True)
+                self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        finally:
+            cell.cell_contents = original
+
+    def test_empty_closure_cell_fails_closed(self):
+        anchor = self.runner._leaf_baseline_intact
+        cell = anchor.__closure__[0]
+        original = cell.cell_contents
+        try:
+            del cell.cell_contents
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        finally:
+            cell.cell_contents = original
+
 
 if __name__ == "__main__":
     unittest.main()
