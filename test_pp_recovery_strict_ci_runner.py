@@ -12846,5 +12846,107 @@ class StorageSchemaAttestationV223Tests(unittest.TestCase):
         self.assertFalse(Path(missing).exists())
 
 
+class MandatorySchemaBindingV224Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = StorageWriterFencingV222Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.assertTrue(self.fixture.install())
+        with closing(sqlite3.connect(self.fixture.database)) as db:
+            self.pin = hashlib.sha256(self.runner._v223_storage_schema_manifest(db)).digest()
+
+    def advance(self, **changes):
+        args = dict(self.fixture.args, database=self.fixture.database,
+                    initial_registry=self.fixture.args["previous"],
+                    initial_digest=self.fixture.args["previous_digest"],
+                    initial_generation=2, expected_schema_digest=self.pin)
+        return self.runner.advance_attested_governance_checkpoint(**dict(args, **changes))
+
+    def test_valid_attested_writer(self):
+        self.assertTrue(self.advance())
+        self.assertEqual(self.fixture.head(), 3)
+
+    def test_wrong_schema_pin(self):
+        self.assertFalse(self.advance(expected_schema_digest=bytes(32)))
+        self.assertEqual(self.fixture.head(), 2)
+
+    def test_extra_table_denies_writer(self):
+        self.fixture.sql("CREATE TABLE unexpected (x INTEGER)")
+        self.assertFalse(self.advance())
+        self.assertEqual(self.fixture.head(), 2)
+
+    def test_missing_trigger_denies_writer(self):
+        self.fixture.sql("DROP TRIGGER pp_v222_head_update")
+        self.assertFalse(self.advance())
+
+    def test_schema_postcheck_failure_rolls_back(self):
+        with patch.object(self.runner, "_v224_schema_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.fixture.head(), 2)
+        self.assertEqual(self.fixture.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_replay_denied(self):
+        self.assertTrue(self.advance())
+        self.assertFalse(self.advance())
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+    def test_wrong_quorum_denied(self):
+        self.assertFalse(self.advance(signatures=(bytes(64), bytes(64))))
+
+
+class SchemaAttestedEvidenceV224Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = MandatoryHistoricalAuditV221Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        args = self.fixture.args
+        self.assertTrue(self.runner.install_governance_writer_fence(
+            args["database"], args["initial_registry"], args["initial_digest"],
+            initial_generation=args["initial_generation"],
+            expected_final_generation=args["expected_generation"],
+            expected_final_digest=args["expected_registry_digest"],
+            expected_registry_id=args["expected_registry_id"],
+            governance_pins=args["governance_pins"]))
+        with closing(sqlite3.connect(args["database"])) as db:
+            pin = hashlib.sha256(self.runner._v223_storage_schema_manifest(db)).digest()
+        self.args = dict(args, expected_schema_digest=pin)
+
+    def check(self, **changes):
+        return self.runner.verify_schema_attested_external_evidence(**dict(self.args, **changes))
+
+    def test_valid_schema_history_and_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_missing_fence_denies_before_evidence_check(self):
+        self.fixture.sql("DROP TRIGGER pp_v222_head_update")
+        with patch.object(self.runner, "verify_registered_external_evidence",
+                          wraps=self.runner.verify_registered_external_evidence) as verify:
+            self.assertFalse(self.check())
+            verify.assert_not_called()
+
+    def test_bad_evidence_denied(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_bad_schema_pin_denied(self):
+        self.assertFalse(self.check(expected_schema_digest=bytes(32)))
+
+    def test_non_boolean_attestation_denied(self):
+        with patch.object(self.runner, "attest_governance_storage_schema", return_value=1):
+            self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()
