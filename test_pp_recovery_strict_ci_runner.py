@@ -11122,5 +11122,68 @@ class LeafCumulativeBudgetV202Tests(unittest.TestCase):
         self.assertIs(entry[6][0][1], entry[7][1][0][1])
         self.assertTrue(self.verify(fn, proof))
 
+
+
+class LeafSnapshotRevalidationV203Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+
+    def test_completed_snapshot_revalidated(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          wraps=self.runner.verify_leaf_global_bindings) as verify:
+            proof = self.runner.snapshot_leaf_global_bindings(fn)
+            verify.assert_called_once_with(fn, proof)
+
+    def test_reference_change_during_capture_rejected(self):
+        value = [None]
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        original = self.runner.snapshot_leaf_nested_containers
+        def change(item, budget, active, depth=0):
+            proof = original(item, budget, active, depth)
+            if depth == 0:
+                fn.__globals__["VALUE"] = list(value)
+            return proof
+        with patch.object(self.runner, "snapshot_leaf_nested_containers",
+                          side_effect=change):
+            with self.assertRaises(ValueError):
+                self.runner.snapshot_leaf_global_bindings(fn)
+
+    def test_nested_change_during_capture_rejected(self):
+        value = [[None]]
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        original = self.runner.snapshot_leaf_nested_containers
+        def change(item, budget, active, depth=0):
+            proof = original(item, budget, active, depth)
+            if depth == 0:
+                value[0].append(None)
+            return proof
+        with patch.object(self.runner, "snapshot_leaf_nested_containers",
+                          side_effect=change):
+            with self.assertRaises(ValueError):
+                self.runner.snapshot_leaf_global_bindings(fn)
+
+    def test_fallback_change_during_capture_rejected(self):
+        value = [None]
+        fn = LeafListContinuityV198Tests.make_leaf(value, fallback=True)
+        original = self.runner.snapshot_leaf_nested_containers
+        def change(item, budget, active, depth=0):
+            proof = original(item, budget, active, depth)
+            if depth == 0:
+                fn.__builtins__["VALUE"] = list(value)
+            return proof
+        with patch.object(self.runner, "snapshot_leaf_nested_containers",
+                          side_effect=change):
+            with self.assertRaises(ValueError):
+                self.runner.snapshot_leaf_global_bindings(fn)
+
+    def test_failed_final_verification_rejects_snapshot(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          return_value=False):
+            with self.assertRaises(ValueError):
+                self.runner.snapshot_leaf_global_bindings(fn)
+
 if __name__ == "__main__":
     unittest.main()
