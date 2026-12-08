@@ -1,0 +1,5 @@
+# v242 — Quadruple-Lineage Writer Capability Enforcement & Legacy Bypass Prevention
+
+Explicit atomic migration checks the pinned v238 catalog, anchored history and all four signed receipts, rotates six writer triggers to v242, checks the independently pinned successor catalog and repeats history and exact receipt comparison before commit. The new writer uses the v242 connection-local function and checks all four receipts before and after the CAS/journal write. The historical succession catalog pin remains distinct from the current catalog pin. Twelve synthetic tests cover legacy rejection, rollback, concurrency and receipt preservation.
+
+This is compatibility fencing, not authentication or privilege isolation against arbitrary SQL clients. Unmigrated stores and old interfaces remain available. The v242 migration is not separately signed or durably journaled, and older readers reject the migrated catalog. External authenticated pins, independent execution witnesses, physical storage protection and fresh anchors remain prerequisites. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
