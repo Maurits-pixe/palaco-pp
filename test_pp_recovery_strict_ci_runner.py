@@ -10182,10 +10182,10 @@ class CallbackGlobalFunctionCodeV187Tests(unittest.TestCase):
         proof = self.snapshot_globals(callback)
         self.assertTrue(self.verify_globals(callback, proof))
         entry = proof[1][0]
-        self.assertEqual(len(entry), 4)
+        self.assertEqual(len(entry), 7)
         self.assertFalse(self.verify_globals(callback, (proof[0], (entry[:3],))))
         forged = (proof[0], ((entry[0], entry[1], entry[2],
-                              replacement.__code__),))
+                              replacement.__code__, *entry[4:]),))
         self.assertFalse(self.verify_globals(callback, forged))
 
     def test_self_referential_dependency_does_not_recurse(self):
@@ -10197,6 +10197,104 @@ class CallbackGlobalFunctionCodeV187Tests(unittest.TestCase):
         proof = self.freeze(target)
         self.assertIsNotNone(proof)
         self.assertTrue(self.verify(target, proof))
+
+
+class CallbackGlobalFunctionExecutionMetadataV188Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_callback_own_global_bindings,
+            verify_callback_own_global_bindings)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_globals = snapshot_callback_own_global_bindings
+        self.verify_globals = verify_callback_own_global_bindings
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    @staticmethod
+    def callback_with_dependency(dependency):
+        namespace = {"DEPENDENCY": dependency}
+        exec("def callback(): return DEPENDENCY()", namespace)
+        return namespace["callback"]
+
+    def test_unchanged_one_hop_metadata_accepted(self):
+        def dependency(value: int = 188, *, enabled=True):
+            return value
+        target = self.referencing(self.callback_with_dependency(dependency))
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(target, snap))
+
+    def test_equal_content_positional_defaults_replacement_rejected(self):
+        def dependency(value=188):
+            return value
+        target = self.referencing(self.callback_with_dependency(dependency))
+        snap = self.freeze(target)
+        replacement = tuple([188])
+        self.assertIsNot(replacement, dependency.__defaults__)
+        dependency.__defaults__ = replacement
+        self.assertFalse(self.verify(target, snap))
+
+    def test_keyword_defaults_dictionary_replacement_rejected(self):
+        def dependency(*, enabled=True):
+            return enabled
+        target = self.referencing(self.callback_with_dependency(dependency))
+        snap = self.freeze(target)
+        dependency.__kwdefaults__ = dict(dependency.__kwdefaults__)
+        self.assertFalse(self.verify(target, snap))
+
+    def test_annotations_dictionary_replacement_rejected(self):
+        def dependency(value: int) -> int:
+            return value
+        target = self.referencing(self.callback_with_dependency(dependency))
+        snap = self.freeze(target)
+        dependency.__annotations__ = dict(dependency.__annotations__)
+        self.assertFalse(self.verify(target, snap))
+
+    def test_nested_function_dependency_metadata_replacement_rejected(self):
+        def dependency(value=188):
+            return value
+        target = self.referencing(self.callback_with_dependency(dependency))
+        payload = {"callbacks": [target]}
+        snap = self.freeze(payload)
+        dependency.__defaults__ = tuple([188])
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_nonfunction_dependency_still_accepted(self):
+        namespace = {"DEPENDENCY": 188}
+        exec("def callback(): return DEPENDENCY", namespace)
+        target = self.referencing(namespace["callback"])
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(target, snap))
+
+    def test_forged_and_legacy_one_hop_proof_rejected(self):
+        def dependency(value=188):
+            return value
+        callback = self.callback_with_dependency(dependency)
+        proof = self.snapshot_globals(callback)
+        entry = proof[1][0]
+        self.assertEqual(len(entry), 7)
+        self.assertTrue(self.verify_globals(callback, proof))
+        self.assertFalse(self.verify_globals(callback, (proof[0], (entry[:4],))))
+        forged = (proof[0], ((entry[0], entry[1], entry[2],
+                              entry[3], tuple([188]), *entry[5:]),))
+        self.assertFalse(self.verify_globals(callback, forged))
+
+    def test_one_hop_code_identity_protection_retained(self):
+        def dependency():
+            return 188
+        def replacement():
+            return 189
+        target = self.referencing(self.callback_with_dependency(dependency))
+        snap = self.freeze(target)
+        dependency.__code__ = replacement.__code__
+        self.assertFalse(self.verify(target, snap))
 
 if __name__ == "__main__":
     unittest.main()
