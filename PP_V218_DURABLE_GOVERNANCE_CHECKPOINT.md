@@ -1,0 +1,5 @@
+# v218 — Durable Governance Checkpoint & Atomic Head Continuity
+
+Dedicated local SQLite checkpoint table stores registry identity, exact snapshot bytes, digest, generation and sorted quorum pins. Explicit bootstrap validates externally authenticated anchors and uses INSERT without overwrite. Advancement requires v217 quorum validation, then BEGIN IMMEDIATE and exact conditional UPDATE of the prior head and pins, with synchronous FULL. No production admission database is intended. Twelve synthetic tests cover persistence, replay, competing writers, conflicting successors, invalid quorum and bootstrap constraints.
+
+Caller must select a dedicated trusted local database path and authenticate bootstrap anchors independently. No filesystem isolation, protection against database replacement/restoration, external monotonic anchor, transition proof journal, key rotation or independent custody is established. Commit errors can leave an ambiguous outcome requiring reconciliation. Existing authorization gateway unchanged. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
