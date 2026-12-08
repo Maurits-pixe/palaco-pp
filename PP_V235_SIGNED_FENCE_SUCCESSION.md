@@ -1,0 +1,5 @@
+# v235 — Signed Dual-Lineage Fence Succession & Unified Historical Evidence Reader
+
+The new verifier checks two distinct pinned Ed25519 keys over canonical ASCII JSON under domain PALACO-PP:DUAL-LINEAGE-FENCE:v1 plus one NUL byte. The statement binds fence 230 to 234, source and target catalog digests, registry identity, migration, epoch and fence checkpoint generations and hashes, sorted governance pins and threshold 2. The new reader requires the statement, v234 catalog, anchored journal, both durable receipts, historical fence checkpoint and registered evidence in a single read-only storage snapshot. Fifteen synthetic regression methods cover the reader and succession bindings.
+
+This statement is not proof of actual execution or trusted time. The v234 migration does not yet require or atomically store it. Earlier interfaces remain callable. Independent authenticated catalog pins, fresh anchors, durable fence execution evidence, physical storage protection and independent witnesses remain necessary. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
