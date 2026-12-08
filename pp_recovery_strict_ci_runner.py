@@ -1142,6 +1142,42 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
+    """Bounded structural and nested identity evidence for one-hop defaults."""
+    if type(dependency) is not types.FunctionType:
+        raise ValueError("one-hop dependency must be an exact function")
+    channels = (
+        dependency.__defaults__,
+        dependency.__kwdefaults__,
+        dependency.__annotations__,
+    )
+    frozen = tuple(freeze_factory_metadata_tree(channel) for channel in channels)
+    if any(entry is None for entry in frozen):
+        raise ValueError("unsupported one-hop dependency metadata")
+    identities = tuple(snapshot_container_identity_tree(channel)
+                       for channel in channels)
+    return (frozen, identities)
+
+
+def verify_one_hop_dependency_metadata(
+        dependency: object, proof: object) -> bool:
+    """Require both current contents and nested object identities."""
+    if (type(dependency) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 2
+            or type(proof[0]) is not tuple or len(proof[0]) != 3
+            or type(proof[1]) is not tuple or len(proof[1]) != 3):
+        return False
+    channels = (
+        dependency.__defaults__, dependency.__kwdefaults__,
+        dependency.__annotations__,
+    )
+    return all(
+        verify_factory_metadata_tree(channel, frozen)
+        and verify_container_identity_tree(channel, graph)
+        for channel, frozen, graph in zip(channels, proof[0], proof[1])
+    )
+
+
 def snapshot_callback_own_global_bindings(
         callback: object, *, max_names: int = 256) -> tuple:
     """Bind callback's own global names without recursive callback inspection."""
@@ -1173,6 +1209,10 @@ def snapshot_callback_own_global_bindings(
             (namespace[name].__annotations__
              if name in namespace and type(namespace[name]) is types.FunctionType
              else None),
+            # v189: one-hop value+container continuity; no dependency recursion.
+            (snapshot_one_hop_dependency_metadata(namespace[name])
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
         )
         for name in names
     ))
@@ -1195,7 +1235,7 @@ def verify_callback_own_global_bindings(
         return False
     namespace = callback.__globals__
     for name, saved in zip(names, proof[1]):
-        if (type(saved) is not tuple or len(saved) != 7
+        if (type(saved) is not tuple or len(saved) != 8
                 or type(saved[0]) is not str or saved[0] != name
                 or type(saved[1]) is not bool
                 or (name in namespace) is not saved[1]):
@@ -1209,7 +1249,9 @@ def verify_callback_own_global_bindings(
                         or current.__code__ is not saved[3]
                         or current.__defaults__ is not saved[4]
                         or current.__kwdefaults__ is not saved[5]
-                        or current.__annotations__ is not saved[6]):
+                        or current.__annotations__ is not saved[6]
+                        or not verify_one_hop_dependency_metadata(
+                            current, saved[7])):
                     return False
             elif any(part is not None for part in saved[3:]):
                 return False
