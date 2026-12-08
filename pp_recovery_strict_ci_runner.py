@@ -1220,6 +1220,131 @@ def verify_protocol_bound_external_evidence(
         return False
 
 
+# v227: atomically retain the signed migration statement alongside its execution.
+# A distinct catalog pin covers the receipt table and its immutable-row triggers.
+_V227_RECEIPT_SQL = (
+    "CREATE TABLE pp_protocol_migration_v227 (registry_id TEXT PRIMARY KEY, "
+    "generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, source_schema BLOB NOT NULL, "
+    "target_schema BLOB NOT NULL, key_a BLOB NOT NULL, key_b BLOB NOT NULL, "
+    "signature_a BLOB NOT NULL, signature_b BLOB NOT NULL)",
+    "CREATE TRIGGER pp_v227_receipt_update BEFORE UPDATE ON pp_protocol_migration_v227 "
+    "BEGIN SELECT RAISE(ABORT, 'migration receipt immutable'); END",
+    "CREATE TRIGGER pp_v227_receipt_delete BEFORE DELETE ON pp_protocol_migration_v227 "
+    "BEGIN SELECT RAISE(ABORT, 'migration receipt immutable'); END",
+    "CREATE TRIGGER pp_v227_receipt_insert BEFORE INSERT ON pp_protocol_migration_v227 "
+    "BEGIN SELECT CASE WHEN pp_v227_migration() IS NOT 1 THEN RAISE(ABORT, 'migration fenced') END; END",
+)
+
+
+def migrate_with_signed_execution_receipt(
+    database: str, previous_schema_digest: bytes, successor_schema_digest: bytes,
+    signatures: tuple, governance_keys: tuple, *, initial_registry: bytes,
+    initial_digest: bytes, initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Atomically migrate and store the exact signed statement; never authorize."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_protocol_migration(
+                previous_schema_digest, successor_schema_digest, expected_final_digest,
+                signatures, governance_keys, governance_pins,
+                checkpoint_generation=expected_final_generation,
+                registry_id=expected_registry_id) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v224_schema_locked(connection, previous_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            for sql in _V222_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V225_FENCE_SQL + _V227_RECEIPT_SQL:
+                connection.execute(sql)
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            pairs = sorted(zip(governance_pins, governance_keys, signatures))
+            connection.create_function("pp_v227_migration", 0, lambda: 1)
+            connection.execute(
+                "INSERT INTO pp_protocol_migration_v227 VALUES (?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, expected_final_generation, expected_final_digest,
+                 previous_schema_digest, successor_schema_digest, pairs[0][1], pairs[1][1],
+                 pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def audit_signed_migration_execution_receipt(
+    database: str, previous_schema_digest: bytes, successor_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Read-only receipt, catalog and history reconciliation in one snapshot."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(initial_generation) is not int
+                or type(expected_final_generation) is not int
+                or type(migration_generation) is not int
+                or not initial_generation <= migration_generation <= expected_final_generation):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            rows = connection.execute(
+                "SELECT registry_id,generation,checkpoint,source_schema,target_schema,"
+                "key_a,key_b,signature_a,signature_b FROM pp_protocol_migration_v227 LIMIT 2"
+                ).fetchall()
+            if len(rows) != 1:
+                return False
+            rid, generation, checkpoint, source, target, ka, kb, sa, sb = rows[0]
+            if (rid, generation, checkpoint, source, target) != (
+                    expected_registry_id, migration_generation, migration_digest,
+                    previous_schema_digest, successor_schema_digest):
+                return False
+            if verify_signed_protocol_migration(
+                    source, target, checkpoint, (sa, sb), (ka, kb),
+                    tuple(sorted(governance_pins)), checkpoint_generation=generation,
+                    registry_id=rid) is not True:
+                return False
+            if _v222_audit_locked(connection, rid, initial_registry, initial_digest,
+                                  initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if generation == initial_generation:
+                return checkpoint == initial_digest
+            return connection.execute(
+                "SELECT successor_digest FROM pp_governance_journal_v219 "
+                "WHERE registry_id=? AND generation=?", (rid, generation)
+                ).fetchone() == (checkpoint,)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
