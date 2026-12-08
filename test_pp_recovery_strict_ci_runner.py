@@ -9984,11 +9984,11 @@ class GlobalCallbackClosureContinuityV185Tests(unittest.TestCase):
 
     def test_empty_closure_cell_fails_closed(self):
         def outer():
+            captured = 185
             def callback():
                 return captured
             del captured
             return callback
-            captured = 185
         callback = outer()
         target = self.referencing(callback)
         self.assertIsNone(self.freeze(target))
