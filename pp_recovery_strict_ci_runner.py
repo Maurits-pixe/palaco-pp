@@ -1153,8 +1153,15 @@ def snapshot_function_global_bindings(fn: object, *, max_names: int = 256) -> tu
             or any(type(name) is not str for name in names)
             or len(set(names)) != len(names)):
         raise ValueError("invalid function global names")
+    # v179: a global function object can retain identity while its code
+    # changes in place. Bind its exact code object without invoking it.
     entries = tuple(
-        (name, name in namespace, namespace.get(name))
+        (
+            name, name in namespace, namespace.get(name),
+            (namespace[name].__code__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+        )
         for name in names
     )
     return (namespace, entries)
@@ -1176,7 +1183,7 @@ def verify_function_global_bindings(fn: object, proof: object) -> bool:
         return False
     namespace = fn.__globals__
     for name, entry in zip(names, proof[1]):
-        if (type(entry) is not tuple or len(entry) != 3
+        if (type(entry) is not tuple or len(entry) != 4
                 or type(entry[0]) is not str or entry[0] != name
                 or type(entry[1]) is not bool):
             return False
@@ -1184,6 +1191,12 @@ def verify_function_global_bindings(fn: object, proof: object) -> bool:
         if present is not entry[1]:
             return False
         if present and namespace[name] is not entry[2]:
+            return False
+        if present and type(namespace[name]) is types.FunctionType:
+            if (type(entry[3]) is not types.CodeType
+                    or namespace[name].__code__ is not entry[3]):
+                return False
+        elif entry[3] is not None:
             return False
     return True
 
