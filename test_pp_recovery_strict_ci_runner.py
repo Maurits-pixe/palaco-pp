@@ -9617,5 +9617,102 @@ class GlobalCallbackNestedMetadataContinuityV181Tests(unittest.TestCase):
         callback.__defaults__ = tuple([181])
         self.assertFalse(self.verify(target, snap))
 
+
+class GlobalCallbackNestedIdentityV182Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_global_callback_metadata_tree,
+            verify_global_callback_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_callback = snapshot_global_callback_metadata_tree
+        self.verify_callback = verify_global_callback_metadata_tree
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    def test_unchanged_nested_callback_metadata_accepted(self):
+        def callback(value=None, *, options=None):
+            return value
+        callback.__defaults__ = ({"rows": [[182]]},)
+        callback.__kwdefaults__ = {"options": {"flags": [True]}}
+        callback.__annotations__ = {"value": {"kinds": ["safe"]}}
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_equal_nested_list_in_defaults_replacement_rejected(self):
+        def callback(value=None):
+            return value
+        callback.__defaults__ = ({"rows": [[182]]},)
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        rows = callback.__defaults__[0]["rows"]
+        rows[0] = list(rows[0])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_nested_dict_in_keyword_defaults_replacement_rejected(self):
+        def callback(*, options=None):
+            return options
+        callback.__kwdefaults__ = {"options": {"flags": [True]}}
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        options = callback.__kwdefaults__["options"]
+        callback.__kwdefaults__["options"] = dict(options)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_nested_list_in_annotations_replacement_rejected(self):
+        def callback(value):
+            return value
+        callback.__annotations__ = {"value": {"types": ["safe"]}}
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        types_list = callback.__annotations__["value"]["types"]
+        callback.__annotations__["value"]["types"] = list(types_list)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_same_change_detected_in_nested_metadata(self):
+        def callback(value=None):
+            return value
+        callback.__defaults__ = ({"flags": [[182]]},)
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        callback.__defaults__[0]["flags"][0] = [182]
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_forged_or_truncated_graph_evidence_rejected(self):
+        def callback(value=None):
+            return value
+        callback.__defaults__ = ([182],)
+        proof = self.snapshot_callback(callback)
+        self.assertTrue(self.verify_callback(callback, proof))
+        self.assertFalse(self.verify_callback(callback, proof[0]))
+        forged_graphs = (None, proof[1][1], proof[1][2])
+        self.assertFalse(self.verify_callback(callback, (proof[0], forged_graphs)))
+
+    def test_prior_inplace_mutation_protection_retained(self):
+        def callback(value=None):
+            return value
+        callback.__defaults__ = ([182],)
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        callback.__defaults__[0].append(183)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_cycle_in_global_callback_metadata_fails_closed(self):
+        def callback(value=None):
+            return value
+        cycle = []
+        cycle.append(cycle)
+        callback.__defaults__ = (cycle,)
+        target = self.referencing(callback)
+        self.assertIsNone(self.freeze(target))
+
 if __name__ == "__main__":
     unittest.main()
