@@ -15321,5 +15321,51 @@ class LegacyWriterGuardV246Tests(unittest.TestCase):
         self.assertEqual(self.store.head(), 2)
 
 
+
+class CatalogBoundaryV247Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        import sqlite3
+        self.runner = runner
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+
+    def fill(self, count):
+        for i in range(count):
+            self.db.execute("CREATE TABLE t%d (value INTEGER)" % i)
+
+    def test_legacy_manifest_bytes_unchanged(self):
+        self.fill(32)
+        self.assertEqual(self.runner._v223_storage_schema_manifest(self.db),
+                         self.runner._v247_storage_schema_manifest(self.db))
+
+    def test_legacy_limit_preserved(self):
+        self.fill(33)
+        with self.assertRaises(ValueError):
+            self.runner._v223_storage_schema_manifest(self.db)
+        self.assertTrue(self.runner._v247_storage_schema_manifest(self.db))
+
+    def test_successor_exact_upper_boundary(self):
+        import json
+        self.fill(35)
+        manifest = self.runner._v247_storage_schema_manifest(self.db)
+        self.assertEqual(len(json.loads(manifest)["objects"]), 35)
+
+    def test_successor_overflow_rejected(self):
+        self.fill(36)
+        with self.assertRaises(ValueError):
+            self.runner._v247_storage_schema_manifest(self.db)
+
+    def test_empty_catalog_rejected(self):
+        with self.assertRaises(ValueError):
+            self.runner._v247_storage_schema_manifest(self.db)
+
+    def test_unsupported_object_rejected(self):
+        self.fill(1)
+        self.db.execute("CREATE VIEW unsupported AS SELECT * FROM t0")
+        with self.assertRaises(ValueError):
+            self.runner._v247_storage_schema_manifest(self.db)
+
+
 if __name__ == "__main__":
     unittest.main()
