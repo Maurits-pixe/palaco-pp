@@ -1156,14 +1156,21 @@ def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
         raise ValueError("unsupported one-hop dependency metadata")
     identities = tuple(snapshot_container_identity_tree(channel)
                        for channel in channels)
-    return (frozen, identities)
+    # v190: pin one-hop dependency custom attributes as well as defaults.
+    attributes = vars(dependency)
+    attributes_frozen = freeze_factory_metadata_tree(attributes)
+    if attributes_frozen is None:
+        raise ValueError("unsupported one-hop dependency attributes")
+    attributes_graph = snapshot_container_identity_tree(attributes)
+    return (frozen, identities, attributes, attributes_frozen,
+            attributes_graph)
 
 
 def verify_one_hop_dependency_metadata(
         dependency: object, proof: object) -> bool:
     """Require both current contents and nested object identities."""
     if (type(dependency) is not types.FunctionType
-            or type(proof) is not tuple or len(proof) != 2
+            or type(proof) is not tuple or len(proof) != 5
             or type(proof[0]) is not tuple or len(proof[0]) != 3
             or type(proof[1]) is not tuple or len(proof[1]) != 3):
         return False
@@ -1171,10 +1178,16 @@ def verify_one_hop_dependency_metadata(
         dependency.__defaults__, dependency.__kwdefaults__,
         dependency.__annotations__,
     )
-    return all(
-        verify_factory_metadata_tree(channel, frozen)
-        and verify_container_identity_tree(channel, graph)
-        for channel, frozen, graph in zip(channels, proof[0], proof[1])
+    attributes = vars(dependency)
+    return (
+        all(
+            verify_factory_metadata_tree(channel, frozen)
+            and verify_container_identity_tree(channel, graph)
+            for channel, frozen, graph in zip(channels, proof[0], proof[1])
+        )
+        and attributes is proof[2]
+        and verify_factory_metadata_tree(attributes, proof[3])
+        and verify_container_identity_tree(attributes, proof[4])
     )
 
 
