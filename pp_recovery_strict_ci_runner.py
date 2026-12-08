@@ -1154,19 +1154,27 @@ def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
     snapshots = tuple(freeze_factory_metadata_tree(item) for item in channels)
     if any(snapshot is None for snapshot in snapshots):
         raise ValueError("unsafe global callback metadata state")
-    return snapshots
+    # v182: structural equality alone misses replacement of a nested
+    # container by an equal-content object. Require original identities.
+    graphs = tuple(snapshot_container_identity_tree(item) for item in channels)
+    return (snapshots, graphs)
 
 
 def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
     """Validate metadata contents without executing the referenced callback."""
     if (type(callback) is not types.FunctionType or type(proof) is not tuple
-            or len(proof) != 3):
+            or len(proof) != 2 or type(proof[0]) is not tuple
+            or type(proof[1]) is not tuple
+            or len(proof[0]) != 3 or len(proof[1]) != 3):
         return False
+    channels = (
+        callback.__defaults__, callback.__kwdefaults__,
+        callback.__annotations__,
+    )
     return all(
         verify_factory_metadata_tree(value, snapshot)
-        for value, snapshot in zip(
-            (callback.__defaults__, callback.__kwdefaults__,
-             callback.__annotations__), proof)
+        and verify_container_identity_tree(value, graph)
+        for value, snapshot, graph in zip(channels, proof[0], proof[1])
     )
 
 
