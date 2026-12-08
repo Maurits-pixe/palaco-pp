@@ -1211,6 +1211,95 @@ def verify_leaf_nested_containers(value, proof, budget, active, depth=0):
         active.remove(id(value))
 
 
+def independently_verify_leaf_evidence(dependency: object, proof: object) -> bool:
+    """Second, iterative verifier for the bounded in-process leaf evidence."""
+    if type(dependency) is not types.FunctionType:
+        return False
+    if type(proof) is not tuple or len(proof) != 5:
+        return False
+    namespace, entries, builtin_namespace, code, owner = proof
+    if (owner is not dependency or code is not dependency.__code__
+            or namespace is not dependency.__globals__
+            or builtin_namespace is not dependency.__builtins__
+            or type(namespace) is not dict or type(builtin_namespace) is not dict
+            or type(entries) is not tuple):
+        return False
+    names = code.co_names
+    if (len(names) != len(entries) or len(names) > 256
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    remaining = 256
+    try:
+        for index, name in enumerate(names):
+            entry = entries[index]
+            if (type(entry) is not tuple or len(entry) != 8
+                    or type(entry[0]) is not str or entry[0] != name):
+                return False
+            present = name in namespace
+            fallback = not present and name in builtin_namespace
+            if (entry[1] is not present or entry[3] is not fallback
+                    or entry[2] is not (namespace[name] if present else None)
+                    or entry[4] is not (builtin_namespace[name] if fallback else None)):
+                return False
+            root = entry[2] if present else entry[4]
+            root_kind = type(root)
+            if root_kind is not list and entry[5] is not None:
+                return False
+            if root_kind is not dict and entry[6] is not None:
+                return False
+            stack = [(root, entry[7], 0, ())]
+            while stack:
+                value, node, depth, ancestors = stack.pop()
+                kind = type(value)
+                if kind is not list and kind is not dict and kind is not tuple:
+                    if node is not None:
+                        return False
+                    continue
+                if (depth > 8 or id(value) in ancestors
+                        or type(node) is not tuple or len(node) != 2
+                        or node[0] is not value or type(node[1]) is not tuple):
+                    return False
+                count = len(node[1])
+                if count > remaining or count != len(value):
+                    return False
+                remaining -= count
+                shallow = entry[5] if depth == 0 and kind is list else (
+                    entry[6] if depth == 0 and kind is dict else None)
+                if depth == 0 and (kind is list or kind is dict):
+                    if type(shallow) is not tuple or len(shallow) != count:
+                        return False
+                source = iter(value.items() if kind is dict else value)
+                path = ancestors + (id(value),)
+                for pos, saved in enumerate(node[1]):
+                    current = next(source)
+                    if type(saved) is not tuple:
+                        return False
+                    if kind is dict:
+                        key, child = current
+                        if len(saved) != 3 or saved[0] is not key or saved[1] is not child:
+                            return False
+                        if depth == 0:
+                            pair = shallow[pos]
+                            if (type(pair) is not tuple or len(pair) != 2
+                                    or pair[0] is not key or pair[1] is not child):
+                                return False
+                        stack.append((child, saved[2], depth + 1, path))
+                    else:
+                        if len(saved) != 2 or saved[0] is not current:
+                            return False
+                        if depth == 0 and kind is list and shallow[pos] is not current:
+                            return False
+                        stack.append((current, saved[1], depth + 1, path))
+                sentinel = object()
+                if next(source, sentinel) is not sentinel or len(value) != count:
+                    return False
+        return (dependency.__code__ is code and dependency.__globals__ is namespace
+                and dependency.__builtins__ is builtin_namespace)
+    except (RuntimeError, StopIteration, KeyError, IndexError):
+        return False
+
+
 def snapshot_leaf_global_bindings(dependency: object) -> tuple:
     """Bind bounded leaf globals and effective builtins without traversal."""
     if type(dependency) is not types.FunctionType:
@@ -1245,7 +1334,8 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
                         builtin_value,
                         list_proof, dict_proof, nested))
     proof = (namespace, tuple(entries), builtin_namespace, code, dependency)
-    if not verify_leaf_global_bindings(dependency, proof):
+    if (not verify_leaf_global_bindings(dependency, proof)
+            or not independently_verify_leaf_evidence(dependency, proof)):
         raise ValueError("leaf bindings changed during snapshot")
     return proof
 
