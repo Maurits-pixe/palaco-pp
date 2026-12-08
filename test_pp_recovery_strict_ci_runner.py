@@ -11813,5 +11813,98 @@ class SignedExternalEvidenceV213Tests(unittest.TestCase):
             self.assertFalse(self.check())
 
 
+class RegisteredExternalEvidenceV214Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.hashlib = hashlib
+        self.json = json
+        self.verify = runner.verify_registered_external_evidence
+        key = Ed25519PrivateKey.generate()
+        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        artifact = b"synthetic registry evidence"
+        manifest = self.encode({
+            "schema": "palaco-pp-evidence-v1", "revision": "a" * 40,
+            "purpose": "recovery-ci", "artifact_id": "receipt-python311",
+            "size": len(artifact), "sha256": hashlib.sha256(artifact).hexdigest(),
+        })
+        self.entry = {"sha256": hashlib.sha256(public).hexdigest(),
+                      "status": "active", "purposes": ["recovery-ci"]}
+        self.record = {"schema": "palaco-pp-signer-registry-v1",
+                       "generation": 2, "signers": [self.entry]}
+        self.args = dict(artifact=artifact, manifest=manifest,
+                         expected_manifest_digest=hashlib.sha256(manifest).digest(),
+                         signature=key.sign(b"PALACO-PP:EXTERNAL-EVIDENCE-MANIFEST:v1\x00" + manifest),
+                         public_key=public, expected_generation=2,
+                         expected_revision="a" * 40, expected_purpose="recovery-ci",
+                         expected_artifact_id="receipt-python311")
+
+    def encode(self, value):
+        return self.json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    def check(self, record=None, raw=None, **changes):
+        if raw is None:
+            raw = self.encode(self.record if record is None else record)
+        args = dict(self.args, registry=raw,
+                    expected_registry_digest=self.hashlib.sha256(raw).digest())
+        return self.verify(**dict(args, **changes))
+
+    def test_registered_active_signer(self):
+        self.assertIs(self.check(), True)
+
+    def test_revoked_signer(self):
+        self.entry["status"] = "revoked"
+        self.assertFalse(self.check())
+
+    def test_unregistered_signer(self):
+        self.entry["sha256"] = "0" * 64
+        self.assertFalse(self.check())
+
+    def test_wrong_purpose(self):
+        self.entry["purposes"] = ["other"]
+        self.assertFalse(self.check())
+
+    def test_stale_and_future_generation(self):
+        for generation in (1, 3, True, 0):
+            self.assertFalse(self.check(expected_generation=generation))
+
+    def test_wrong_registry_digest(self):
+        self.assertFalse(self.check(expected_registry_digest=bytes(32)))
+
+    def test_duplicate_signer_even_if_revoked(self):
+        self.record["signers"].append(dict(self.entry, status="revoked"))
+        self.assertFalse(self.check())
+
+    def test_duplicate_purposes(self):
+        self.entry["purposes"].append("recovery-ci")
+        self.assertFalse(self.check())
+
+    def test_malformed_unrelated_entry_rejects_entire_registry(self):
+        self.record["signers"].append({"sha256": "0" * 64, "status": "unknown",
+                                       "purposes": ["other"]})
+        self.assertFalse(self.check())
+
+    def test_noncanonical_and_duplicate_json_keys(self):
+        self.assertFalse(self.check(raw=self.json.dumps(self.record).encode("ascii")))
+        self.assertFalse(self.check(raw=b'{"generation":2,' + self.encode(self.record)[1:]))
+
+    def test_registry_bounds_and_schema(self):
+        for record in (dict(self.record, schema="other"),
+                       dict(self.record, generation=True),
+                       dict(self.record, signers=[]),
+                       dict(self.record, signers=[self.entry] * 257),
+                       dict(self.record, extra=True)):
+            self.assertFalse(self.check(record=record))
+        self.assertFalse(self.check(raw=b" " * 65537))
+
+    def test_signature_and_manifest_checks_remain_required(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+        self.assertFalse(self.check(expected_revision="b" * 40))
+        self.assertFalse(self.check(artifact=b"tampered"))
+
+
 if __name__ == "__main__":
     unittest.main()
