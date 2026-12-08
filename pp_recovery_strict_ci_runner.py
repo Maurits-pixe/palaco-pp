@@ -80,6 +80,56 @@ def verify_external_integrity_evidence(
         return False
 
 
+# v212: bind a canonical evidence manifest to independently expected context.
+def verify_external_evidence_manifest(
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes, *,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Verify exact canonical manifest bytes and artifact, never authorize.
+
+    The expected manifest digest and context must be provisioned independently.
+    A matching manifest does not prove signer identity, freshness or authority.
+    """
+    try:
+        if (type(expected_revision) is not str
+                or re.fullmatch(r"[0-9a-f]{40}", expected_revision) is None
+                or type(expected_purpose) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", expected_purpose) is None
+                or type(expected_artifact_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_artifact_id) is None
+                or type(artifact) is not bytes
+                or not 1 <= len(artifact) <= 16 * 1024 * 1024):
+            return False
+        if verify_external_integrity_evidence(
+                manifest, expected_manifest_digest, max_bytes=4096) is not True:
+            return False
+        record = json.loads(manifest.decode("ascii"))
+        if type(record) is not dict or set(record) != {
+                "schema", "revision", "purpose", "artifact_id", "size", "sha256"}:
+            return False
+        if (type(record["schema"]) is not str
+                or record["schema"] != "palaco-pp-evidence-v1"
+                or type(record["revision"]) is not str
+                or record["revision"] != expected_revision
+                or type(record["purpose"]) is not str
+                or record["purpose"] != expected_purpose
+                or type(record["artifact_id"]) is not str
+                or record["artifact_id"] != expected_artifact_id
+                or type(record["size"]) is not int
+                or record["size"] != len(artifact)
+                or type(record["sha256"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None):
+            return False
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False).encode("ascii")
+        if canonical != manifest:
+            return False
+        return verify_external_integrity_evidence(
+            artifact, bytes.fromhex(record["sha256"])) is True
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
