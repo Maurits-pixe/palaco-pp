@@ -9714,5 +9714,98 @@ class GlobalCallbackNestedIdentityV182Tests(unittest.TestCase):
         target = self.referencing(callback)
         self.assertIsNone(self.freeze(target))
 
+
+class GlobalCallbackAttributeDictionaryV183Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_global_callback_metadata_tree,
+            verify_global_callback_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_callback = snapshot_global_callback_metadata_tree
+        self.verify_callback = verify_global_callback_metadata_tree
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    def test_unchanged_global_callback_attributes_accepted(self):
+        def callback():
+            return 183
+        callback.settings = {"enabled": [True]}
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_added_callback_attribute_rejected(self):
+        def callback():
+            return 183
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        callback.new_flag = True
+        self.assertFalse(self.verify(target, proof))
+
+    def test_removed_callback_attribute_rejected(self):
+        def callback():
+            return 183
+        callback.label = "before"
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        del callback.label
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_content_attribute_dictionary_replacement_rejected(self):
+        def callback():
+            return 183
+        callback.settings = [183]
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        old_dict = vars(callback)
+        callback.__dict__ = dict(old_dict)
+        self.assertIsNot(vars(callback), old_dict)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_content_nested_attribute_container_replacement_rejected(self):
+        def callback():
+            return 183
+        callback.settings = {"items": [[183]]}
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        callback.settings["items"][0] = list(callback.settings["items"][0])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_inplace_nested_callback_attribute_mutation_rejected(self):
+        def callback():
+            return 183
+        callback.settings = {"items": [183]}
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        callback.settings["items"].append(184)
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_unsupported_callback_attribute_fails_closed(self):
+        import decimal
+        def callback():
+            return 183
+        callback.opaque = decimal.Decimal("1.83")
+        target = self.referencing(callback)
+        self.assertIsNone(self.freeze(target))
+
+    def test_truncated_or_forged_callback_attribute_proof_rejected(self):
+        def callback():
+            return 183
+        callback.settings = [183]
+        proof = self.snapshot_callback(callback)
+        self.assertEqual(len(proof), 5)
+        self.assertTrue(self.verify_callback(callback, proof))
+        self.assertFalse(self.verify_callback(callback, proof[:2]))
+        forged = (*proof[:2], dict(vars(callback)), *proof[3:])
+        self.assertFalse(self.verify_callback(callback, forged))
+
 if __name__ == "__main__":
     unittest.main()
