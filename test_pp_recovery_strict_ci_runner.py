@@ -8762,7 +8762,7 @@ class NestedClosureCellIntegrityV171Tests(unittest.TestCase):
             return right
         snapshot = self.freeze(original)
         self.assertIsNotNone(snapshot)
-        substituted = ("function_closure", types.FunctionType,
+        substituted = (snapshot[0], types.FunctionType,
                        (*snapshot[2][:-1],
                         ((original.__code__.co_freevars[0], other.__closure__[0], snapshot[2][-1][0][2]),)))
         self.assertFalse(self.verify(original, substituted))
@@ -8869,6 +8869,76 @@ class ClosureBindingCardinalityV172Tests(unittest.TestCase):
         self.assertIsNotNone(proof)
         items.append(173)
         self.assertFalse(self.verify(target, proof))
+
+
+class FunctionIdentityMetadataV173Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_function_identity_labels_accepted(self):
+        def target():
+            """Stable function metadata."""
+            return 173
+        snapshot = self.freeze({"function": target})
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify({"function": target}, snapshot))
+
+    def test_function_name_reassignment_detected(self):
+        def target():
+            return 173
+        snapshot = self.freeze(target)
+        target.__name__ = "substituted"
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_function_qualname_reassignment_detected(self):
+        def target():
+            return 173
+        snapshot = self.freeze(target)
+        target.__qualname__ = "forged.Target"
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_function_module_reassignment_detected(self):
+        def target():
+            return 173
+        snapshot = self.freeze(target)
+        target.__module__ = "untrusted.module"
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_function_doc_reassignment_detected(self):
+        def target():
+            """Original documentation."""
+            return 173
+        snapshot = self.freeze(target)
+        target.__doc__ = "Changed documentation."
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_nested_function_name_mutation_detected(self):
+        def target():
+            return 173
+        payload = {"callbacks": [{"handler": target}]}
+        snapshot = self.freeze(payload)
+        target.__name__ = "renamed"
+        self.assertFalse(self.verify(payload, snapshot))
+
+    def test_unsupported_module_metadata_fails_closed(self):
+        import decimal
+        def target():
+            return 173
+        target.__module__ = decimal.Decimal("1.73")
+        self.assertIsNone(self.freeze(target))
+
+    def test_existing_closure_integrity_preserved(self):
+        number = 173
+        def target():
+            return number
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(target, snapshot))
+        target.__closure__[0].cell_contents = 174
+        self.assertFalse(self.verify(target, snapshot))
 
 if __name__ == "__main__":
     unittest.main()
