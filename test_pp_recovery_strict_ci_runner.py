@@ -12319,5 +12319,104 @@ class DurableGovernanceCheckpointV218Tests(unittest.TestCase):
         self.assertEqual(self.head(), before)
 
 
+class GovernanceJournalV219Tests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import pathlib
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.database = str(pathlib.Path(self.temp.name) / "journal.sqlite")
+        self.fixture = DualGovernanceRegistryTransitionV217Tests()
+        self.fixture.setUp()
+        self.args, _ = self.fixture.arguments()
+        self.assertTrue(runner.initialize_governance_checkpoint(
+            self.database, "recovery", self.args["previous"],
+            self.args["previous_digest"], generation=2,
+            governance_pins=self.fixture.pins))
+
+    def advance(self, **changes):
+        return self.runner.advance_governance_checkpoint(
+            **dict(self.args, database=self.database, **changes))
+
+    def reconcile(self, **changes):
+        return self.runner.reconcile_governance_transition(
+            **dict(self.args, database=self.database, **changes))
+
+    def sql(self, statement, params=()):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.database)) as db:
+            result = db.execute(statement, params).fetchall()
+            db.commit()
+            return result
+
+    def test_before_commit(self):
+        self.assertEqual(self.reconcile(), "NOT_COMMITTED")
+
+    def test_after_commit(self):
+        self.assertTrue(self.advance())
+        self.assertEqual(self.reconcile(), "COMMITTED")
+
+    def test_replay_does_not_duplicate_journal(self):
+        self.assertTrue(self.advance())
+        self.assertFalse(self.advance())
+        self.assertEqual(self.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(1,)])
+        self.assertEqual(self.reconcile(), "COMMITTED")
+
+    def test_missing_proof_is_unknown(self):
+        self.assertTrue(self.advance())
+        self.sql("DELETE FROM pp_governance_journal_v219")
+        self.assertEqual(self.reconcile(), "UNKNOWN")
+
+    def test_tampered_signature_is_unknown(self):
+        self.assertTrue(self.advance())
+        self.sql("UPDATE pp_governance_journal_v219 SET signature_a=?", (bytes(64),))
+        self.assertEqual(self.reconcile(), "UNKNOWN")
+
+    def test_missing_journal_table_is_unknown(self):
+        self.sql("DROP TABLE pp_governance_journal_v219")
+        self.assertEqual(self.reconcile(), "UNKNOWN")
+
+    def test_invalid_quorum_is_unknown(self):
+        self.assertEqual(self.reconcile(signatures=(bytes(64), bytes(64))), "UNKNOWN")
+
+    def test_insert_failure_rolls_back_head(self):
+        self.sql("CREATE TRIGGER reject_journal BEFORE INSERT ON pp_governance_journal_v219 "
+                 "BEGIN SELECT RAISE(ABORT, 'synthetic journal failure'); END")
+        self.assertFalse(self.advance())
+        self.assertEqual(self.sql("SELECT generation FROM pp_governance_checkpoint_v218"), [(2,)])
+        self.assertEqual(self.reconcile(), "NOT_COMMITTED")
+
+    def test_competing_writers_leave_one_proof(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(1,)])
+        self.assertEqual(self.reconcile(), "COMMITTED")
+
+    def test_conflicting_head_is_unknown(self):
+        self.assertTrue(self.advance())
+        self.fixture.new["signers"].append(
+            {"sha256": "b" * 64, "status": "active", "purposes": ["ci"]})
+        alternate, _ = self.fixture.arguments()
+        self.assertEqual(self.reconcile(**alternate), "UNKNOWN")
+
+    def test_reordered_complete_quorum_reconciles(self):
+        self.assertTrue(self.advance())
+        self.assertEqual(self.reconcile(
+            signatures=self.args["signatures"][::-1],
+            governance_keys=self.args["governance_keys"][::-1],
+            expected_governance_digests=self.args["expected_governance_digests"][::-1]),
+            "COMMITTED")
+
+    def test_head_tampering_is_unknown(self):
+        self.assertTrue(self.advance())
+        self.sql("UPDATE pp_governance_checkpoint_v218 SET digest=?", (bytes(32),))
+        self.assertEqual(self.reconcile(), "UNKNOWN")
+
+
 if __name__ == "__main__":
     unittest.main()
