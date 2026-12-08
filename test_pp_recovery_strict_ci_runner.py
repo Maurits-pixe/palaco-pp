@@ -13404,5 +13404,99 @@ class MandatoryMigrationReceiptV228Tests(unittest.TestCase):
                 self.assertIs(audit.call_args.args[0], receipt.call_args.args[0])
 
 
+class WriterReceiptContinuityV229Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = AtomicMigrationReceiptV227Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.assertTrue(self.fixture.migrate())
+        self.args = dict(self.store.args, database=self.store.database,
+                         initial_registry=self.store.args["previous"],
+                         initial_digest=self.store.args["previous_digest"],
+                         initial_generation=2, expected_schema_digest=self.fixture.target,
+                         previous_schema_digest=self.fixture.source,
+                         migration_generation=2,
+                         migration_digest=self.store.args["previous_digest"])
+
+    def advance(self, **changes):
+        return self.runner.advance_receipt_bound_governance_checkpoint(**dict(self.args, **changes))
+
+    def receipt(self):
+        return self.store.sql("SELECT * FROM pp_protocol_migration_v227")
+
+    def test_valid_writer_preserves_receipt(self):
+        before = self.receipt()
+        self.assertTrue(self.advance())
+        self.assertEqual(self.store.head(), 3)
+        self.assertEqual(self.receipt(), before)
+        self.assertTrue(self.fixture.audit(expected_final_generation=3,
+                                          expected_final_digest=self.args["successor_digest"]))
+
+    def test_wrong_migration_digest_denied(self):
+        self.assertFalse(self.advance(migration_digest=bytes(32)))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_future_migration_generation_denied(self):
+        self.assertFalse(self.advance(migration_generation=3))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_wrong_source_schema_denied(self):
+        self.assertFalse(self.advance(previous_schema_digest=bytes(32)))
+
+    def test_wrong_target_schema_denied(self):
+        self.assertFalse(self.advance(expected_schema_digest=bytes(32)))
+
+    def test_missing_receipt_denied(self):
+        self.store.sql("DROP TRIGGER pp_v227_receipt_delete")
+        self.store.sql("DELETE FROM pp_protocol_migration_v227")
+        self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+
+    def test_precheck_failure_denies_write(self):
+        with patch.object(self.runner, "_v228_receipt_locked", return_value=False):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+
+    def test_postcheck_failure_rolls_back_both(self):
+        before = self.receipt()
+        with patch.object(self.runner, "_v228_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.receipt(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_non_boolean_receipt_verdict_denied(self):
+        with patch.object(self.runner, "_v228_receipt_locked", return_value=1):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+
+    def test_same_transaction_for_both_receipt_checks(self):
+        with patch.object(self.runner, "_v228_receipt_locked",
+                          wraps=self.runner._v228_receipt_locked) as check:
+            self.assertTrue(self.advance())
+            self.assertEqual(check.call_count, 2)
+            self.assertIs(check.call_args_list[0].args[0], check.call_args_list[1].args[0])
+            self.assertEqual([call.kwargs["expected_generation"]
+                              for call in check.call_args_list], [2, 3])
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        before = self.receipt()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.receipt(), before)
+
+    def test_replay_denied(self):
+        self.assertTrue(self.advance())
+        self.assertFalse(self.advance())
+
+    def test_invalid_quorum_denied(self):
+        self.assertFalse(self.advance(signatures=(bytes(64), bytes(64))))
+        self.assertEqual(self.store.head(), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
