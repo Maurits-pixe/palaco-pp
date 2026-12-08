@@ -1142,6 +1142,53 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_callback_own_global_bindings(
+        callback: object, *, max_names: int = 256) -> tuple:
+    """Bind callback's own global names without recursive callback inspection."""
+    if type(callback) is not types.FunctionType:
+        raise ValueError("callback must be an exact Python function")
+    namespace = callback.__globals__
+    names = callback.__code__.co_names
+    if (type(namespace) is not dict or type(names) is not tuple
+            or len(names) > max_names
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid callback global names")
+    return (namespace, tuple(
+        (name, name in namespace, namespace[name] if name in namespace else None)
+        for name in names
+    ))
+
+
+def verify_callback_own_global_bindings(
+        callback: object, proof: object) -> bool:
+    """Reject presence or reference changes without following transitive functions."""
+    if (type(callback) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 2
+            or type(proof[0]) is not dict
+            or callback.__globals__ is not proof[0]
+            or type(proof[1]) is not tuple
+            or len(proof[1]) > 256):
+        return False
+    names = callback.__code__.co_names
+    if (type(names) is not tuple or len(names) != len(proof[1])
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    namespace = callback.__globals__
+    for name, saved in zip(names, proof[1]):
+        if (type(saved) is not tuple or len(saved) != 3
+                or type(saved[0]) is not str or saved[0] != name
+                or type(saved[1]) is not bool
+                or (name in namespace) is not saved[1]):
+            return False
+        if saved[1] and namespace[name] is not saved[2]:
+            return False
+        if not saved[1] and saved[2] is not None:
+            return False
+    return True
+
+
 def snapshot_global_callback_closure(callback: object) -> tuple | None:
     """Bind the exact closure cells, captured objects and bounded content."""
     if type(callback) is not types.FunctionType:
@@ -1206,13 +1253,14 @@ def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
         raise ValueError("unsafe global callback identity labels")
     return (snapshots, graphs, attributes, attributes_snapshot,
             attributes_graph, label_proofs,
-            snapshot_global_callback_closure(callback))
+            snapshot_global_callback_closure(callback),
+            snapshot_callback_own_global_bindings(callback))
 
 
 def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
     """Validate metadata contents without executing the referenced callback."""
     if (type(callback) is not types.FunctionType or type(proof) is not tuple
-            or len(proof) != 7 or type(proof[0]) is not tuple
+            or len(proof) != 8 or type(proof[0]) is not tuple
             or type(proof[1]) is not tuple
             or len(proof[0]) != 3 or len(proof[1]) != 3
             or type(proof[5]) is not tuple or len(proof[5]) != 4):
@@ -1239,6 +1287,7 @@ def verify_global_callback_metadata_tree(callback: object, proof: object) -> boo
         )
         and verify_function_closure_cells(
             callback.__closure__, callback.__code__.co_freevars, proof[6])
+        and verify_callback_own_global_bindings(callback, proof[7])
     )
 
 
