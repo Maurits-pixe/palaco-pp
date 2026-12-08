@@ -10756,5 +10756,70 @@ class LeafGlobalInputBoundaryV194Tests(unittest.TestCase):
         self.assertTrue(verify_leaf_global_bindings(
             fn, snapshot_leaf_global_bindings(fn)))
 
+
+
+class LeafBuiltinsFallbackV195Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    @staticmethod
+    def make_leaf(builtins, **globals_):
+        namespace = {"__builtins__": builtins, **globals_}
+        exec("def dependency(): return VALUE", namespace)
+        return namespace, namespace["dependency"]
+
+    def test_unchanged_fallback(self):
+        _, fn = self.make_leaf({"VALUE": object()})
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+
+    def test_fallback_replacement(self):
+        builtins = {"VALUE": []}
+        _, fn = self.make_leaf(builtins)
+        proof = self.snapshot(fn)
+        builtins["VALUE"] = []
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_fallback_removal(self):
+        builtins = {"VALUE": None}
+        _, fn = self.make_leaf(builtins)
+        proof = self.snapshot(fn)
+        del builtins["VALUE"]
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_fallback_insertion(self):
+        builtins = {}
+        _, fn = self.make_leaf(builtins)
+        proof = self.snapshot(fn)
+        builtins["VALUE"] = None
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_shadowed_fallback_not_effective(self):
+        builtins = {"VALUE": object()}
+        namespace, fn = self.make_leaf(builtins, VALUE=None)
+        proof = self.snapshot(fn)
+        builtins["VALUE"] = object()
+        self.assertTrue(self.verify(fn, proof))
+        del namespace["VALUE"]
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_effective_builtins_not_reassigned_global_label(self):
+        builtins = {"VALUE": object()}
+        namespace, fn = self.make_leaf(builtins)
+        proof = self.snapshot(fn)
+        namespace["__builtins__"] = {"VALUE": object()}
+        self.assertTrue(self.verify(fn, proof))
+        builtins["VALUE"] = object()
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_legacy_and_foreign_namespace_proofs_rejected(self):
+        _, fn = self.make_leaf({"VALUE": None})
+        proof = self.snapshot(fn)
+        self.assertFalse(self.verify(fn, proof[:2]))
+        self.assertFalse(self.verify(fn, (*proof[:2], dict(proof[2]))))
+        self.assertFalse(self.verify(fn, (proof[0], (proof[1][0][:3],), proof[2])))
+
 if __name__ == "__main__":
     unittest.main()
