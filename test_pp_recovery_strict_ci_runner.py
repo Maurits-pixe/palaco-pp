@@ -9801,10 +9801,97 @@ class GlobalCallbackAttributeDictionaryV183Tests(unittest.TestCase):
             return 183
         callback.settings = [183]
         proof = self.snapshot_callback(callback)
-        self.assertEqual(len(proof), 5)
+        self.assertEqual(len(proof), 6)
         self.assertTrue(self.verify_callback(callback, proof))
         self.assertFalse(self.verify_callback(callback, proof[:2]))
         forged = (*proof[:2], dict(vars(callback)), *proof[3:])
+        self.assertFalse(self.verify_callback(callback, forged))
+
+
+class GlobalCallbackIdentityLabelsV184Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_global_callback_metadata_tree,
+            verify_global_callback_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_callback = snapshot_global_callback_metadata_tree
+        self.verify_callback = verify_global_callback_metadata_tree
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    def test_unchanged_callback_identity_labels_accepted(self):
+        def callback():
+            """original callback"""
+            return 184
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(target, snap))
+
+    def test_changed_name_rejected(self):
+        def callback():
+            return 184
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__name__ = "redirected"
+        self.assertFalse(self.verify(target, snap))
+
+    def test_changed_qualname_rejected(self):
+        def callback():
+            return 184
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__qualname__ = "Spoofed.callback"
+        self.assertFalse(self.verify(target, snap))
+
+    def test_changed_module_rejected(self):
+        def callback():
+            return 184
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__module__ = "alternate.module"
+        self.assertFalse(self.verify(target, snap))
+
+    def test_changed_doc_rejected(self):
+        def callback():
+            """original"""
+            return 184
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__doc__ = "altered"
+        self.assertFalse(self.verify(target, snap))
+
+    def test_nested_function_callback_identity_change_rejected(self):
+        def callback():
+            return 184
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        snap = self.freeze(payload)
+        callback.__name__ = "renamed"
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_unsupported_identity_label_fails_closed(self):
+        import decimal
+        def callback():
+            return 184
+        callback.__doc__ = decimal.Decimal("1.84")
+        target = self.referencing(callback)
+        self.assertIsNone(self.freeze(target))
+
+    def test_forged_and_legacy_label_proof_rejected(self):
+        def callback():
+            return 184
+        proof = self.snapshot_callback(callback)
+        self.assertEqual(len(proof), 6)
+        self.assertTrue(self.verify_callback(callback, proof))
+        self.assertFalse(self.verify_callback(callback, proof[:5]))
+        forged = (*proof[:5], proof[5][:3])
         self.assertFalse(self.verify_callback(callback, forged))
 
 if __name__ == "__main__":
