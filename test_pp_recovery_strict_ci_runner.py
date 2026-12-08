@@ -12643,5 +12643,126 @@ class MandatoryHistoricalAuditV221Tests(unittest.TestCase):
             self.assertFalse(self.check())
 
 
+class StorageWriterFencingV222Tests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import pathlib
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.database = str(pathlib.Path(self.temp.name) / "fenced.sqlite")
+        self.fixture = DualGovernanceRegistryTransitionV217Tests()
+        self.fixture.setUp()
+        self.args, _ = self.fixture.arguments()
+        self.assertTrue(runner.initialize_governance_checkpoint(
+            self.database, "recovery", self.args["previous"],
+            self.args["previous_digest"], generation=2,
+            governance_pins=self.fixture.pins))
+
+    def install(self, **changes):
+        args = dict(database=self.database, initial_registry=self.args["previous"],
+                    initial_digest=self.args["previous_digest"], initial_generation=2,
+                    expected_final_generation=2, expected_final_digest=self.args["previous_digest"],
+                    expected_registry_id="recovery", governance_pins=self.fixture.pins)
+        return self.runner.install_governance_writer_fence(**dict(args, **changes))
+
+    def advance(self, **changes):
+        args = dict(self.args, database=self.database, initial_registry=self.args["previous"],
+                    initial_digest=self.args["previous_digest"], initial_generation=2)
+        return self.runner.advance_fenced_governance_checkpoint(**dict(args, **changes))
+
+    def sql(self, statement, params=()):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.database)) as db:
+            result = db.execute(statement, params).fetchall()
+            db.commit()
+            return result
+
+    def head(self):
+        return self.sql("SELECT generation FROM pp_governance_checkpoint_v218")[0][0]
+
+    def test_explicit_migration_and_valid_fenced_advance(self):
+        self.assertTrue(self.install())
+        self.assertTrue(self.advance())
+        self.assertEqual(self.head(), 3)
+        self.assertEqual(self.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(1,)])
+
+    def test_unfenced_store_denies_new_writer(self):
+        self.assertFalse(self.advance())
+        self.assertEqual(self.head(), 2)
+
+    def test_legacy_writer_denied_after_migration(self):
+        self.assertTrue(self.install())
+        self.assertFalse(self.runner.advance_governance_checkpoint(
+            **dict(self.args, database=self.database)))
+        self.assertEqual(self.head(), 2)
+
+    def test_legacy_bootstrap_denied(self):
+        self.assertTrue(self.install())
+        self.assertFalse(self.runner.initialize_governance_checkpoint(
+            self.database, "other", self.args["previous"], self.args["previous_digest"],
+            generation=2, governance_pins=self.fixture.pins))
+
+    def test_direct_head_update_and_delete_denied(self):
+        import sqlite3
+        self.assertTrue(self.install())
+        for statement in ("UPDATE pp_governance_checkpoint_v218 SET generation=9",
+                          "DELETE FROM pp_governance_checkpoint_v218"):
+            with self.assertRaises(sqlite3.Error):
+                self.sql(statement)
+        self.assertEqual(self.head(), 2)
+
+    def test_journal_insert_update_and_delete_denied(self):
+        import sqlite3
+        self.assertTrue(self.install())
+        self.assertTrue(self.advance())
+        for statement in (
+                "INSERT INTO pp_governance_journal_v219 SELECT registry_id,4,"
+                "previous_digest,successor_digest,previous_registry,successor_registry,"
+                "key_a,key_b,signature_a,signature_b FROM pp_governance_journal_v219",
+                "UPDATE pp_governance_journal_v219 SET signature_a=zeroblob(64)",
+                "DELETE FROM pp_governance_journal_v219"):
+            with self.assertRaises(sqlite3.Error):
+                self.sql(statement)
+
+    def test_wrong_migration_anchor_denied_without_triggers(self):
+        self.assertFalse(self.install(expected_final_digest=bytes(32)))
+        self.assertEqual(self.sql("SELECT count(*) FROM sqlite_master WHERE type='trigger'"), [(0,)])
+
+    def test_missing_trigger_denies_fenced_writer(self):
+        self.assertTrue(self.install())
+        self.sql("DROP TRIGGER pp_v222_head_update")
+        self.assertFalse(self.advance())
+        self.assertEqual(self.head(), 2)
+
+    def test_invalid_quorum_denied(self):
+        self.assertTrue(self.install())
+        self.assertFalse(self.advance(signatures=(bytes(64), bytes(64))))
+        self.assertEqual(self.head(), 2)
+
+    def test_post_write_audit_failure_rolls_back_both(self):
+        self.assertTrue(self.install())
+        with patch.object(self.runner, "_v222_audit_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.head(), 2)
+        self.assertEqual(self.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_concurrent_fenced_writers_only_one_succeeds(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertTrue(self.install())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.head(), 3)
+
+    def test_migration_rejects_multiple_registries(self):
+        self.assertTrue(self.runner.initialize_governance_checkpoint(
+            self.database, "other", self.args["previous"], self.args["previous_digest"],
+            generation=2, governance_pins=self.fixture.pins))
+        self.assertFalse(self.install())
+
+
 if __name__ == "__main__":
     unittest.main()
