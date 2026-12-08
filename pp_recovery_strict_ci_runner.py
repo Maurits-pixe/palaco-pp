@@ -1012,6 +1012,12 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                 freeze(item.__qualname__, depth + 1),
                 freeze(item.__module__, depth + 1),
                 freeze(item.__doc__, depth + 1),
+                # v174: reject replacement by equal-content metadata objects.
+                # Preserve the final closure proof slot for v171-v173 tests.
+                item.__defaults__,
+                item.__kwdefaults__,
+                item.__annotations__,
+                vars(item),
                 cell_proofs,
             ))
         if kind in (types.CodeType, type,
@@ -1089,7 +1095,7 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
         return False
     if tag == "function_identity_metadata":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 11
+                and type(saved) is tuple and len(saved) == 15
                 and saved[0] is value and type(saved[1]) is types.CodeType
                 and value.__code__ is saved[1]
                 and verify_factory_metadata_tree(value.__defaults__, saved[2])
@@ -1100,8 +1106,12 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
                 and verify_factory_metadata_tree(value.__qualname__, saved[7])
                 and verify_factory_metadata_tree(value.__module__, saved[8])
                 and verify_factory_metadata_tree(value.__doc__, saved[9])
+                and value.__defaults__ is saved[10]
+                and value.__kwdefaults__ is saved[11]
+                and value.__annotations__ is saved[12]
+                and vars(value) is saved[13]
                 and verify_function_closure_cells(
-                    value.__closure__, value.__code__.co_freevars, saved[10]))
+                    value.__closure__, value.__code__.co_freevars, saved[14]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
