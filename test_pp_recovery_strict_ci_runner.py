@@ -10951,7 +10951,81 @@ class LeafListContinuityV198Tests(unittest.TestCase):
         self.assertFalse(self.verify(
             fn, (proof[0], (entry[:5],), *proof[2:])))
         self.assertFalse(self.verify(
-            fn, (proof[0], ((*entry[:5], None),), *proof[2:])))
+            fn, (proof[0], ((*entry[:5], None, entry[6]),), *proof[2:])))
+
+
+
+class LeafDictionaryContinuityV200Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    def test_unchanged_dictionary_accepted(self):
+        fn = LeafListContinuityV198Tests.make_leaf({"key": []})
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+
+    def test_dictionary_insertion_rejected(self):
+        values = {}
+        fn = LeafListContinuityV198Tests.make_leaf(values)
+        proof = self.snapshot(fn)
+        values["key"] = None
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_dictionary_removal_rejected(self):
+        values = {"key": None}
+        fn = LeafListContinuityV198Tests.make_leaf(values)
+        proof = self.snapshot(fn)
+        del values["key"]
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_equal_value_replacement_rejected(self):
+        values = {"key": []}
+        fn = LeafListContinuityV198Tests.make_leaf(values, fallback=True)
+        proof = self.snapshot(fn)
+        values["key"] = []
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_dictionary_order_rejected(self):
+        values = {"a": None, "b": None}
+        fn = LeafListContinuityV198Tests.make_leaf(values)
+        proof = self.snapshot(fn)
+        values["a"] = values.pop("a")
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_dictionary_key_identity_without_equality_hooks(self):
+        class Key:
+            def __hash__(self):
+                return 1
+            def __eq__(self, other):
+                raise AssertionError("unexpected key equality")
+        key = Key()
+        values = {key: None}
+        fn = LeafListContinuityV198Tests.make_leaf(values)
+        proof = self.snapshot(fn)
+        self.assertTrue(self.verify(fn, proof))
+        values.clear()
+        values[Key()] = None
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_shared_container_budget(self):
+        namespace = {"A": [None] * 128, "B": dict.fromkeys(range(128))}
+        exec("def dependency(): return A, B", namespace)
+        fn = namespace["dependency"]
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+        namespace["B"][128] = None
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_malformed_dictionary_proof_rejected(self):
+        fn = LeafListContinuityV198Tests.make_leaf({"a": None})
+        proof = self.snapshot(fn)
+        entry = proof[1][0]
+        for invalid in (entry[:6], (*entry[:6], None),
+                        (*entry[:6], (("a",),))):
+            self.assertFalse(self.verify(
+                fn, (proof[0], (invalid,), *proof[2:])))
 
 if __name__ == "__main__":
     unittest.main()
