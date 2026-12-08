@@ -10745,7 +10745,7 @@ class LeafGlobalInputBoundaryV194Tests(unittest.TestCase):
                 raise AssertionError("unexpected attribute access")
         for value in (None, 42, Trap(), len):
             with self.subTest(kind=type(value)):
-                self.assertFalse(verify_leaf_global_bindings(value, ({}, ())))
+                self.assertFalse(verify_leaf_global_bindings(value, ({}, (), {}, self.test_verifier_rejects_nonfunction_without_attribute_access.__code__)))
 
     def test_exact_function_still_accepted(self):
         from pp_recovery_strict_ci_runner import (
@@ -10818,8 +10818,52 @@ class LeafBuiltinsFallbackV195Tests(unittest.TestCase):
         _, fn = self.make_leaf({"VALUE": None})
         proof = self.snapshot(fn)
         self.assertFalse(self.verify(fn, proof[:2]))
-        self.assertFalse(self.verify(fn, (*proof[:2], dict(proof[2]))))
-        self.assertFalse(self.verify(fn, (proof[0], (proof[1][0][:3],), proof[2])))
+        self.assertFalse(self.verify(fn, (*proof[:2], dict(proof[2]), proof[3])))
+        self.assertFalse(self.verify(fn, (proof[0], (proof[1][0][:3],), proof[2], proof[3])))
+
+
+
+class LeafExecutableCodeBindingV196Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    @staticmethod
+    def make_leaf():
+        namespace = {"VALUE": 196}
+        exec("def dependency(): return VALUE", namespace)
+        return namespace["dependency"]
+
+    def test_exact_code_accepted(self):
+        fn = self.make_leaf()
+        proof = self.snapshot(fn)
+        self.assertIs(proof[3], fn.__code__)
+        self.assertTrue(self.verify(fn, proof))
+
+    def test_equal_code_copy_rejected(self):
+        fn = self.make_leaf()
+        proof = self.snapshot(fn)
+        fn.__code__ = fn.__code__.replace()
+        self.assertEqual(fn.__code__.co_names, proof[3].co_names)
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_changed_code_with_same_names_rejected(self):
+        fn = self.make_leaf()
+        proof = self.snapshot(fn)
+        namespace = {}
+        exec("def replacement(): return VALUE + 1", namespace)
+        fn.__code__ = namespace["replacement"].__code__
+        self.assertEqual(fn.__code__.co_names, proof[3].co_names)
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_legacy_and_invalid_code_proofs_rejected(self):
+        fn = self.make_leaf()
+        proof = self.snapshot(fn)
+        self.assertFalse(self.verify(fn, proof[:3]))
+        self.assertFalse(self.verify(fn, (*proof[:3], None)))
+        self.assertFalse(self.verify(fn, (*proof[:3], fn.__code__.replace())))
 
 if __name__ == "__main__":
     unittest.main()
