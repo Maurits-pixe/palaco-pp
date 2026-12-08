@@ -230,6 +230,71 @@ def verify_registered_external_evidence(
         return False
 
 
+# v215: validate both snapshots before evaluating a consecutive transition.
+def _decode_transition_registry(raw: bytes, digest: bytes, generation: int):
+    if (type(generation) is not int or not 1 <= generation <= 2**63 - 1
+            or verify_external_integrity_evidence(raw, digest, max_bytes=65536) is not True):
+        raise ValueError("invalid registry anchor")
+    record = json.loads(raw.decode("ascii"))
+    if (type(record) is not dict or set(record) != {"schema", "generation", "signers"}
+            or record["schema"] != "palaco-pp-signer-registry-v1"
+            or type(record["generation"]) is not int or record["generation"] != generation
+            or type(record["signers"]) is not list
+            or not 1 <= len(record["signers"]) <= 256
+            or json.dumps(record, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True, allow_nan=False).encode("ascii") != raw):
+        raise ValueError("invalid registry schema")
+    entries = {}
+    for entry in record["signers"]:
+        if (type(entry) is not dict or set(entry) != {"sha256", "status", "purposes"}
+                or type(entry["sha256"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                or entry["sha256"] in entries
+                or type(entry["status"]) is not str
+                or entry["status"] not in ("active", "revoked")
+                or type(entry["purposes"]) is not list
+                or not 1 <= len(entry["purposes"]) <= 32):
+            raise ValueError("invalid signer entry")
+        purposes = entry["purposes"]
+        if (any(type(value) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", value) is None
+                for value in purposes) or len(set(purposes)) != len(purposes)):
+            raise ValueError("invalid signer purposes")
+        entries[entry["sha256"]] = (entry["status"], frozenset(purposes))
+    return entries
+
+
+def verify_signer_registry_transition(
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, *, previous_generation: int,
+    successor_generation: int
+) -> bool:
+    """Check anchored adjacent snapshots, preserving all historical key IDs.
+
+    No persistence or authorization: callers must independently authenticate
+    both anchors and retain the accepted head outside this process.
+    """
+    try:
+        if (type(previous_generation) is not int
+                or type(successor_generation) is not int
+                or not 1 <= previous_generation < 2**63 - 1
+                or successor_generation != previous_generation + 1):
+            return False
+        old = _decode_transition_registry(previous, previous_digest, previous_generation)
+        new = _decode_transition_registry(successor, successor_digest, successor_generation)
+        for fingerprint, (status, purposes) in old.items():
+            if fingerprint not in new:
+                return False
+            new_status, new_purposes = new[fingerprint]
+            if status == "revoked" and (new_status != "revoked" or new_purposes != purposes):
+                return False
+            if not new_purposes.issubset(purposes):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
