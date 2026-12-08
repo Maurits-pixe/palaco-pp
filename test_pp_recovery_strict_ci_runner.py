@@ -8624,5 +8624,82 @@ class FunctionAnnotationIntegrityV169Tests(unittest.TestCase):
         self.assertFalse(self.verify({"fn": target}, snap))
 
 
+
+class FunctionAttributeDictionaryIntegrityV170Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_function_attribute_dictionary_accepted(self):
+        def target():
+            return 170
+        target.description = "safe"
+        snap = self.freeze({"function": target})
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify({"function": target}, snap))
+
+    def test_new_function_attribute_rejected(self):
+        def target():
+            return 170
+        snap = self.freeze({"fn": target})
+        target.extra = 1
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_removed_function_attribute_rejected(self):
+        def target():
+            return 170
+        target.version = 1
+        snap = self.freeze({"fn": target})
+        del target.version
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_replaced_function_attribute_rejected(self):
+        def target():
+            return 170
+        target.mode = "original"
+        snap = self.freeze({"fn": target})
+        target.mode = "replaced"
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_nested_function_attribute_mutation_rejected(self):
+        def target():
+            return 170
+        target.flags = {"enabled": [True]}
+        payload = {"callbacks": [{"handler": target}]}
+        snap = self.freeze(payload)
+        target.flags["enabled"].append(False)
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_unsupported_opaque_function_attribute_fails_closed(self):
+        import decimal
+        def target():
+            return 170
+        target.opaque = decimal.Decimal("1.7")
+        self.assertIsNone(self.freeze({"fn": target}))
+
+    def test_self_referential_function_attribute_fails_closed(self):
+        def target():
+            return 170
+        target.self_reference = target
+        self.assertIsNone(self.freeze({"fn": target}))
+
+    def test_code_defaults_annotations_guards_remain_effective(self):
+        def target(value: int = 1):
+            return value
+        def other(value: int = 1):
+            return value + 1
+        snapshot = self.freeze({"fn": target})
+        target.__code__ = other.__code__
+        self.assertFalse(self.verify({"fn": target}, snapshot))
+        target.__code__ = other.__code__
+        target.__defaults__ = (2,)
+        self.assertFalse(self.verify({"fn": target}, snapshot))
+        target.__defaults__ = (1,)
+        target.__annotations__["value"] = str
+        self.assertFalse(self.verify({"fn": target}, snapshot))
+
+
 if __name__ == "__main__":
     unittest.main()
