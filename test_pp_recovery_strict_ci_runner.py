@@ -11185,5 +11185,50 @@ class LeafSnapshotRevalidationV203Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.runner.snapshot_leaf_global_bindings(fn)
 
+
+
+class LeafIndependentEvidenceV204Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+
+    def test_independent_verifier_accepts_valid_nested_evidence(self):
+        fn = LeafListContinuityV198Tests.make_leaf({"k": ([None],)})
+        proof = self.runner.snapshot_leaf_global_bindings(fn)
+        self.assertTrue(self.runner.independently_verify_leaf_evidence(fn, proof))
+
+    def test_independent_verifier_detects_mutation(self):
+        value = {"k": [None]}
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        proof = self.runner.snapshot_leaf_global_bindings(fn)
+        value["k"].append(None)
+        self.assertFalse(self.runner.independently_verify_leaf_evidence(fn, proof))
+
+    def test_independent_verifier_rejects_malformed_shallow_evidence(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        proof = self.runner.snapshot_leaf_global_bindings(fn)
+        entry = proof[1][0]
+        forged = (*entry[:5], (object(),), *entry[6:])
+        self.assertFalse(self.runner.independently_verify_leaf_evidence(
+            fn, (proof[0], (forged,), *proof[2:])))
+
+    def test_primary_verifier_false_accept_does_not_bypass_second_path(self):
+        value = [None]
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        def accept_and_mutate(dependency, proof):
+            value.append(None)
+            return True
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          side_effect=accept_and_mutate):
+            with self.assertRaises(ValueError):
+                self.runner.snapshot_leaf_global_bindings(fn)
+
+    def test_independent_rejection_blocks_snapshot(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        with patch.object(self.runner, "independently_verify_leaf_evidence",
+                          return_value=False):
+            with self.assertRaises(ValueError):
+                self.runner.snapshot_leaf_global_bindings(fn)
+
 if __name__ == "__main__":
     unittest.main()
