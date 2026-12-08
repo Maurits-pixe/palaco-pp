@@ -10745,7 +10745,7 @@ class LeafGlobalInputBoundaryV194Tests(unittest.TestCase):
                 raise AssertionError("unexpected attribute access")
         for value in (None, 42, Trap(), len):
             with self.subTest(kind=type(value)):
-                self.assertFalse(verify_leaf_global_bindings(value, ({}, (), {}, self.test_verifier_rejects_nonfunction_without_attribute_access.__code__)))
+                self.assertFalse(verify_leaf_global_bindings(value, ({}, (), {}, self.test_verifier_rejects_nonfunction_without_attribute_access.__code__, value)))
 
     def test_exact_function_still_accepted(self):
         from pp_recovery_strict_ci_runner import (
@@ -10818,8 +10818,8 @@ class LeafBuiltinsFallbackV195Tests(unittest.TestCase):
         _, fn = self.make_leaf({"VALUE": None})
         proof = self.snapshot(fn)
         self.assertFalse(self.verify(fn, proof[:2]))
-        self.assertFalse(self.verify(fn, (*proof[:2], dict(proof[2]), proof[3])))
-        self.assertFalse(self.verify(fn, (proof[0], (proof[1][0][:3],), proof[2], proof[3])))
+        self.assertFalse(self.verify(fn, (*proof[:2], dict(proof[2]), *proof[3:])))
+        self.assertFalse(self.verify(fn, (proof[0], (proof[1][0][:3],), *proof[2:])))
 
 
 
@@ -10862,8 +10862,41 @@ class LeafExecutableCodeBindingV196Tests(unittest.TestCase):
         fn = self.make_leaf()
         proof = self.snapshot(fn)
         self.assertFalse(self.verify(fn, proof[:3]))
-        self.assertFalse(self.verify(fn, (*proof[:3], None)))
-        self.assertFalse(self.verify(fn, (*proof[:3], fn.__code__.replace())))
+        self.assertFalse(self.verify(fn, (*proof[:3], None, proof[4])))
+        self.assertFalse(self.verify(fn, (*proof[:3], fn.__code__.replace(), proof[4])))
+
+
+
+class LeafFunctionInstanceBindingV197Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    def test_exact_instance_accepted(self):
+        fn = LeafExecutableCodeBindingV196Tests.make_leaf()
+        proof = self.snapshot(fn)
+        self.assertIs(proof[4], fn)
+        self.assertTrue(self.verify(fn, proof))
+
+    def test_distinct_function_with_shared_code_and_namespace_rejected(self):
+        fn = LeafExecutableCodeBindingV196Tests.make_leaf()
+        clone = FunctionType(fn.__code__, fn.__globals__)
+        self.assertIs(clone.__code__, fn.__code__)
+        self.assertIs(clone.__globals__, fn.__globals__)
+        self.assertIs(clone.__builtins__, fn.__builtins__)
+        proof = self.snapshot(fn)
+        self.assertFalse(self.verify(clone, proof))
+        self.assertTrue(self.verify(clone, self.snapshot(clone)))
+
+    def test_missing_and_foreign_function_evidence_rejected(self):
+        fn = LeafExecutableCodeBindingV196Tests.make_leaf()
+        proof = self.snapshot(fn)
+        clone = FunctionType(fn.__code__, fn.__globals__)
+        self.assertFalse(self.verify(fn, proof[:4]))
+        self.assertFalse(self.verify(fn, (*proof[:4], None)))
+        self.assertFalse(self.verify(fn, (*proof[:4], clone)))
 
 if __name__ == "__main__":
     unittest.main()
