@@ -9522,5 +9522,100 @@ class GlobalCallbackExecutionMetadataV180Tests(unittest.TestCase):
         callback.__code__ = replacement.__code__
         self.assertFalse(self.verify(target, snapshot))
 
+
+class GlobalCallbackNestedMetadataContinuityV181Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_function_global_bindings, verify_function_global_bindings)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_globals = snapshot_function_global_bindings
+        self.verify_globals = verify_function_global_bindings
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    def test_unchanged_nested_callback_metadata_accepted(self):
+        def callback(value=None, *, options=None):
+            return value
+        callback.__defaults__ = ({"rows": [181]},)
+        callback.__kwdefaults__ = {"options": {"flags": [True]}}
+        callback.__annotations__ = {"value": {"allowed": ["safe"]}}
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(target, snap))
+
+    def test_inplace_positional_default_mutation_rejected(self):
+        def callback(value=None):
+            return value
+        callback.__defaults__ = ([181],)
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__defaults__[0].append(182)
+        self.assertFalse(self.verify(target, snap))
+
+    def test_inplace_keyword_default_mutation_rejected(self):
+        def callback(*, options=None):
+            return options
+        callback.__kwdefaults__ = {"options": {"flags": [True]}}
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__kwdefaults__["options"]["flags"].append(False)
+        self.assertFalse(self.verify(target, snap))
+
+    def test_inplace_annotation_mutation_rejected(self):
+        def callback(value):
+            return value
+        callback.__annotations__ = {"value": {"types": ["original"]}}
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__annotations__["value"]["types"][0] = "changed"
+        self.assertFalse(self.verify(target, snap))
+
+    def test_nested_function_reference_metadata_mutation_rejected(self):
+        def callback(value=None):
+            return value
+        callback.__defaults__ = ({"items": [181]},)
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        snap = self.freeze(payload)
+        callback.__defaults__[0]["items"][0] = 182
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_unsupported_callback_metadata_fails_closed(self):
+        import decimal
+        def callback(value=None):
+            return value
+        callback.__defaults__ = (decimal.Decimal("1.81"),)
+        target = self.referencing(callback)
+        self.assertIsNone(self.freeze(target))
+
+    def test_truncated_legacy_global_binding_proof_rejected(self):
+        def callback(value=181):
+            return value
+        target = self.referencing(callback)
+        proof = self.snapshot_globals(target)
+        entry = proof[1][0]
+        self.assertEqual(len(entry), 8)
+        self.assertFalse(self.verify_globals(target, (proof[0], (entry[:7],))))
+
+    def test_global_code_and_container_identity_controls_retained(self):
+        def callback(value=181):
+            return value
+        def replacement(value=181):
+            return value + 1
+        target = self.referencing(callback)
+        snap = self.freeze(target)
+        callback.__code__ = replacement.__code__
+        self.assertFalse(self.verify(target, snap))
+        callback.__code__ = replacement.__code__
+        callback.__defaults__ = tuple([181])
+        self.assertFalse(self.verify(target, snap))
+
 if __name__ == "__main__":
     unittest.main()
