@@ -12000,5 +12000,106 @@ class SignerRegistryTransitionV215Tests(unittest.TestCase):
         self.assertFalse(self.check(successor_generation=3.0))
 
 
+class SignedRegistryTransitionV216Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import copy
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.hashlib = hashlib
+        self.json = json
+        self.verify = runner.verify_signed_signer_registry_transition
+        self.key = Ed25519PrivateKey.generate()
+        self.public = self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.pin = hashlib.sha256(self.public).digest()
+        self.old = {"schema": "palaco-pp-signer-registry-v1", "generation": 2,
+                    "signers": [{"sha256": "a" * 64, "status": "revoked",
+                                 "purposes": ["ci"]}]}
+        self.new = copy.deepcopy(self.old)
+        self.new["generation"] = 3
+        self.domain = b"PALACO-PP:SIGNER-REGISTRY-TRANSITION:v1\x00"
+
+    def encode(self, value):
+        return self.json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    def arguments(self):
+        old, new = self.encode(self.old), self.encode(self.new)
+        od, nd = self.hashlib.sha256(old).digest(), self.hashlib.sha256(new).digest()
+        message = self.encode({
+            "schema": "palaco-pp-registry-transition-v1", "registry_id": "recovery",
+            "governance_sha256": self.pin.hex(), "previous_generation": 2,
+            "successor_generation": 3, "previous_sha256": od.hex(),
+            "successor_sha256": nd.hex(),
+        })
+        return dict(previous=old, successor=new, previous_digest=od, successor_digest=nd,
+                    signature=self.key.sign(self.domain + message),
+                    governance_key=self.public, expected_governance_digest=self.pin,
+                    previous_generation=2, successor_generation=3,
+                    expected_registry_id="recovery"), message
+
+    def check(self, **changes):
+        args, _ = self.arguments()
+        return self.verify(**dict(args, **changes))
+
+    def test_valid_transition(self):
+        self.assertIs(self.check(), True)
+
+    def test_bad_signature(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_bad_governance_pin(self):
+        self.assertFalse(self.check(expected_governance_digest=bytes(32)))
+
+    def test_cross_registry_replay(self):
+        self.assertFalse(self.check(expected_registry_id="other"))
+
+    def test_cross_domain_signature(self):
+        _, message = self.arguments()
+        self.assertFalse(self.check(signature=self.key.sign(b"OTHER\x00" + message)))
+
+    def test_unsigned_domain(self):
+        _, message = self.arguments()
+        self.assertFalse(self.check(signature=self.key.sign(message)))
+
+    def test_changed_successor_even_with_new_digest(self):
+        args, _ = self.arguments()
+        self.new["signers"].append({"sha256": "b" * 64, "status": "active",
+                                    "purposes": ["ci"]})
+        raw = self.encode(self.new)
+        args.update(successor=raw, successor_digest=self.hashlib.sha256(raw).digest())
+        self.assertFalse(self.verify(**args))
+
+    def test_signed_revocation_reactivation_rejected(self):
+        self.new["signers"][0]["status"] = "active"
+        self.assertFalse(self.check())
+
+    def test_governance_key_cannot_be_evidence_signer(self):
+        self.new["signers"].append({"sha256": self.pin.hex(), "status": "active",
+                                    "purposes": ["ci"]})
+        self.assertFalse(self.check())
+
+    def test_governance_key_cannot_be_historical_tombstone(self):
+        for record in (self.old, self.new):
+            record["signers"][0]["sha256"] = self.pin.hex()
+        self.assertFalse(self.check())
+
+    def test_wrong_generation_or_previous_anchor(self):
+        self.assertFalse(self.check(previous_generation=1))
+        self.assertFalse(self.check(previous_digest=bytes(32)))
+
+    def test_invalid_key_signature_and_registry_id(self):
+        for changes in (dict(governance_key=b""), dict(signature=b""),
+                        dict(governance_key=bytearray(self.public)),
+                        dict(expected_registry_id="../invalid")):
+            self.assertFalse(self.check(**changes))
+
+    def test_backend_failure_denied(self):
+        with patch("cryptography.hazmat.primitives.asymmetric.ed25519.Ed25519PublicKey.from_public_bytes",
+                   side_effect=RuntimeError):
+            self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()
