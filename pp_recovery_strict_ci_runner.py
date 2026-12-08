@@ -847,6 +847,29 @@ def _v223_storage_schema_manifest(connection):
     return manifest
 
 
+
+# v247: bounded catalog extension for the fifth receipt generation.
+def _v247_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 36").fetchall()
+    if not 1 <= len(rows) <= 35:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+
 def attest_governance_storage_schema(
     database: str, expected_schema_digest: bytes, *,
     initial_registry: bytes, initial_digest: bytes, initial_generation: int,
@@ -3651,7 +3674,9 @@ def _v242_schema_locked(connection, expected_schema_digest, registry_id):
         "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' OR name GLOB 'pp_v242_*')").fetchall()
     return (dict(rows) == expected
             and verify_external_integrity_evidence(
-                _v223_storage_schema_manifest(connection), expected_schema_digest,
+                (_v247_storage_schema_manifest(connection)
+                 if connection.execute("SELECT 1 FROM main.sqlite_schema WHERE name='pp_fifth_receipt_v244' AND type='table'").fetchone()
+                 else _v223_storage_schema_manifest(connection)), expected_schema_digest,
                 max_bytes=65536) is True
             and connection.execute(
                 "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
