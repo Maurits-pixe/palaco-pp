@@ -1,0 +1,5 @@
+# v216 — Cryptographically Signed Registry Transitions & Governance Binding
+
+Ed25519 authenticates canonical ASCII JSON containing schema palaco-pp-registry-transition-v1, registry_id, governance_sha256, previous_generation, successor_generation, previous_sha256 and successor_sha256. Domain prefix PALACO-PP:SIGNER-REGISTRY-TRANSITION:v1 followed by one NUL byte. Independently pinned governance key is mandatory and must not occur in either evidence signer registry, even as revoked. v215 structural continuity remains required before signature verification. Thirteen synthetic regressions use ephemeral keys.
+
+This separate read-only wrapper is not yet integrated with evidence admission or durable head storage. External provisioning of registry identity, prior head and governance pin remains mandatory. No production trust root, governance quorum, key succession, trusted timestamp, atomic CAS or persistent rollback prevention is established. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
