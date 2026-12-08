@@ -14350,5 +14350,159 @@ class AtomicFenceReceiptV236Tests(unittest.TestCase):
         self.assertFalse(self.audit(expected_schema_digest=self.fixture.new))
 
 
+class TripleLineageWriterV237Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = AtomicFenceReceiptV236Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.assertTrue(self.fixture.migrate())
+        self.args = dict(self.fixture.fixture.fixture.args,
+                         expected_schema_digest=self.fixture.target,
+                         epoch_schema_digest=self.fixture.args["epoch_schema_digest"],
+                         fence_generation=self.fixture.args["expected_final_generation"],
+                         fence_digest=self.fixture.args["expected_final_digest"])
+
+    def advance(self, **changes):
+        return self.runner.advance_triple_lineage_governance_checkpoint(**dict(self.args, **changes))
+
+    def receipts(self):
+        return self.fixture.fixture.receipts() + (
+            self.store.sql("SELECT * FROM pp_fence_receipt_v236"),)
+
+    def test_valid_writer_preserves_all_receipts(self):
+        before = self.receipts()
+        self.assertTrue(self.advance())
+        self.assertEqual(self.receipts(), before)
+        self.assertTrue(self.fixture.audit(expected_final_generation=3,
+                                          expected_final_digest=self.args["successor_digest"]))
+
+    def test_wrong_fence_digest_denied(self):
+        self.assertFalse(self.advance(fence_digest=bytes(32)))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_future_fence_denied(self):
+        self.assertFalse(self.advance(fence_generation=3))
+
+    def test_fence_postcheck_rollback(self):
+        before = self.receipts()
+        with patch.object(self.runner, "_v236_fence_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_epoch_postcheck_rollback(self):
+        with patch.object(self.runner, "_v232_epoch_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+
+    def test_non_boolean_fence_verdict_denied(self):
+        with patch.object(self.runner, "_v236_fence_receipt_locked", return_value=1):
+            self.assertFalse(self.advance())
+
+    def test_missing_fence_receipt_denied(self):
+        self.store.sql("DROP TRIGGER pp_v236_fence_delete")
+        self.store.sql("DELETE FROM pp_fence_receipt_v236")
+        self.assertFalse(self.advance())
+
+    def test_same_transaction_for_both_fence_checks(self):
+        with patch.object(self.runner, "_v236_fence_receipt_locked",
+                          wraps=self.runner._v236_fence_receipt_locked) as check:
+            self.assertTrue(self.advance())
+            self.assertEqual(check.call_count, 2)
+            self.assertIs(check.call_args_list[0].args[0], check.call_args_list[1].args[0])
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+
+class TripleLineageReaderV237Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = DualLineageReaderV233Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.args = dict(self.fixture.args)
+        source_pin = self.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.args["database"])) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V230_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V234_FENCE_SQL + self.runner._V236_RECEIPT_SQL:
+                    target.execute(sql)
+                target_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        gov = self.fixture.fixture.gov
+        record = {"schema": "palaco-pp-dual-lineage-fence-v1",
+                  "source_fence": 230, "target_fence": 234,
+                  "registry_id": self.args["expected_registry_id"],
+                  "generation": self.args["expected_generation"],
+                  "checkpoint_sha256": self.args["expected_registry_digest"].hex(),
+                  "migration_generation": self.args["migration_generation"],
+                  "migration_sha256": self.args["migration_digest"].hex(),
+                  "epoch_generation": self.args["epoch_generation"],
+                  "epoch_sha256": self.args["epoch_digest"].hex(),
+                  "source_schema_sha256": source_pin.hex(),
+                  "target_schema_sha256": target_pin.hex(),
+                  "governance_sha256": sorted(p.hex() for p in self.args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:DUAL-LINEAGE-FENCE:v1\x00" + gov.encode(record)
+        self.assertTrue(self.runner.migrate_with_signed_fence_receipt(
+            self.args["database"], source_pin, target_pin,
+            previous_schema_digest=self.args["previous_schema_digest"],
+            receipt_schema_digest=self.args["receipt_schema_digest"],
+            initial_registry=self.args["initial_registry"], initial_digest=self.args["initial_digest"],
+            initial_generation=self.args["initial_generation"],
+            expected_final_generation=self.args["expected_generation"],
+            expected_final_digest=self.args["expected_registry_digest"],
+            expected_registry_id=self.args["expected_registry_id"],
+            governance_pins=self.args["governance_pins"],
+            migration_generation=self.args["migration_generation"],
+            migration_digest=self.args["migration_digest"],
+            epoch_generation=self.args["epoch_generation"], epoch_digest=self.args["epoch_digest"],
+            fence_signatures=tuple(k.sign(message) for k in gov.keys), fence_keys=gov.public))
+        self.args.update(epoch_schema_digest=source_pin, expected_schema_digest=target_pin,
+                         fence_generation=self.args["expected_generation"],
+                         fence_digest=self.args["expected_registry_digest"])
+
+    def check(self, **changes):
+        return self.runner.verify_triple_lineage_external_evidence(**dict(self.args, **changes))
+
+    def test_valid_triple_lineage_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_wrong_fence_anchor(self):
+        self.assertFalse(self.check(fence_digest=bytes(32)))
+
+    def test_wrong_epoch_anchor(self):
+        self.assertFalse(self.check(epoch_digest=bytes(32)))
+
+    def test_fence_failure_precedes_evidence(self):
+        with patch.object(self.runner, "_v236_fence_receipt_locked", return_value=False):
+            with patch.object(self.runner, "verify_registered_external_evidence") as verify:
+                self.assertFalse(self.check())
+                verify.assert_not_called()
+
+    def test_invalid_evidence(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_shared_snapshot(self):
+        with patch.object(self.runner, "_v228_receipt_locked",
+                          wraps=self.runner._v228_receipt_locked) as first:
+            with patch.object(self.runner, "_v236_fence_receipt_locked",
+                              wraps=self.runner._v236_fence_receipt_locked) as third:
+                self.assertTrue(self.check())
+                self.assertIs(first.call_args.args[0], third.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
