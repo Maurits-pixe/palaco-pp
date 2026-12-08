@@ -10898,5 +10898,60 @@ class LeafFunctionInstanceBindingV197Tests(unittest.TestCase):
         self.assertFalse(self.verify(fn, (*proof[:4], None)))
         self.assertFalse(self.verify(fn, (*proof[:4], clone)))
 
+
+
+class LeafListContinuityV198Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    @staticmethod
+    def make_leaf(values, fallback=False):
+        namespace = {"__builtins__": {"VALUE": values}} if fallback else {
+            "VALUE": values}
+        exec("def dependency(): return VALUE", namespace)
+        return namespace["dependency"]
+
+    def test_unchanged_list_accepted(self):
+        fn = self.make_leaf([object(), object()])
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+
+    def test_global_list_append_rejected(self):
+        values = []
+        fn = self.make_leaf(values)
+        proof = self.snapshot(fn)
+        values.append(None)
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_equal_nested_element_replacement_rejected(self):
+        values = [[]]
+        fn = self.make_leaf(values)
+        proof = self.snapshot(fn)
+        values[0] = []
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_builtin_list_reorder_rejected(self):
+        values = [object(), object()]
+        fn = self.make_leaf(values, fallback=True)
+        proof = self.snapshot(fn)
+        values.reverse()
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_list_budget_rejected(self):
+        fn = self.make_leaf([None] * 257)
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_legacy_and_missing_list_proof_rejected(self):
+        fn = self.make_leaf([])
+        proof = self.snapshot(fn)
+        entry = proof[1][0]
+        self.assertFalse(self.verify(
+            fn, (proof[0], (entry[:5],), *proof[2:])))
+        self.assertFalse(self.verify(
+            fn, (proof[0], ((*entry[:5], None),), *proof[2:])))
+
 if __name__ == "__main__":
     unittest.main()
