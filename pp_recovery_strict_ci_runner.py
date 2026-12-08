@@ -1307,7 +1307,7 @@ def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
         secondary = independently_verify_leaf_evidence
         # Pin code for exact Python functions; other callable references
         # receive identity-only checks without reading their attributes.
-        if primary is secondary:
+        if primary is secondary or verify_leaf_verifier_baseline(primary, secondary) is not True:
             return False
         primary_is_function = type(primary) is types.FunctionType
         secondary_is_function = type(secondary) is types.FunctionType
@@ -1315,7 +1315,8 @@ def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
         secondary_code = secondary.__code__ if secondary_is_function else None
 
         def unchanged():
-            return (verify_leaf_global_bindings is primary
+            return (verify_leaf_verifier_baseline(primary, secondary) is True
+                    and verify_leaf_global_bindings is primary
                     and independently_verify_leaf_evidence is secondary
                     and (not primary_is_function or primary.__code__ is primary_code)
                     and (not secondary_is_function or secondary.__code__ is secondary_code))
@@ -1436,6 +1437,24 @@ def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
         if not verify_leaf_nested_containers(value, entry[7], nested_budget, set()):
             return False
     return True
+
+
+# v208: capture the module-initialization identities before any gateway use.
+_LEAF_VERIFIER_BASELINE = (
+    verify_leaf_global_bindings, verify_leaf_global_bindings.__code__,
+    independently_verify_leaf_evidence, independently_verify_leaf_evidence.__code__,
+)
+
+
+def verify_leaf_verifier_baseline(primary: object, secondary: object) -> bool:
+    """Reject substitutions predating gateway entry against the local baseline."""
+    baseline = _LEAF_VERIFIER_BASELINE
+    return (type(baseline) is tuple and len(baseline) == 4
+            and type(primary) is types.FunctionType
+            and type(secondary) is types.FunctionType
+            and primary is not secondary
+            and primary is baseline[0] and primary.__code__ is baseline[1]
+            and secondary is baseline[2] and secondary.__code__ is baseline[3])
 
 
 def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
