@@ -11128,6 +11128,12 @@ class LeafSnapshotRevalidationV203Tests(unittest.TestCase):
     def setUp(self):
         import pp_recovery_strict_ci_runner as runner
         self.runner = runner
+        # These historical tests instrument verifier behavior deliberately.
+        # Baseline enforcement is exercised separately by V208 tests.
+        baseline_patch = patch.object(runner, "verify_leaf_verifier_baseline",
+                                      return_value=True)
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
 
     def test_completed_snapshot_revalidated(self):
         fn = LeafListContinuityV198Tests.make_leaf([None])
@@ -11191,6 +11197,12 @@ class LeafIndependentEvidenceV204Tests(unittest.TestCase):
     def setUp(self):
         import pp_recovery_strict_ci_runner as runner
         self.runner = runner
+        # These historical tests instrument verifier behavior deliberately.
+        # Baseline enforcement is exercised separately by V208 tests.
+        baseline_patch = patch.object(runner, "verify_leaf_verifier_baseline",
+                                      return_value=True)
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
 
     def test_independent_verifier_accepts_valid_nested_evidence(self):
         fn = LeafListContinuityV198Tests.make_leaf({"k": ([None],)})
@@ -11236,6 +11248,12 @@ class LeafEvidenceLifecycleV205Tests(unittest.TestCase):
     def setUp(self):
         import pp_recovery_strict_ci_runner as runner
         self.runner = runner
+        # These historical tests instrument verifier behavior deliberately.
+        # Baseline enforcement is exercised separately by V208 tests.
+        baseline_patch = patch.object(runner, "verify_leaf_verifier_baseline",
+                                      return_value=True)
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
 
     def test_dependency_reverification_requires_both_paths(self):
         fn = LeafListContinuityV198Tests.make_leaf([None])
@@ -11279,6 +11297,12 @@ class LeafVerificationGatewayV206Tests(unittest.TestCase):
     def setUp(self):
         import pp_recovery_strict_ci_runner as runner
         self.runner = runner
+        # These historical tests instrument verifier behavior deliberately.
+        # Baseline enforcement is exercised separately by V208 tests.
+        baseline_patch = patch.object(runner, "verify_leaf_verifier_baseline",
+                                      return_value=True)
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
         self.fn = LeafListContinuityV198Tests.make_leaf([None])
         self.proof = runner.snapshot_leaf_global_bindings(self.fn)
 
@@ -11334,6 +11358,12 @@ class LeafGatewayContinuityV207Tests(unittest.TestCase):
     def setUp(self):
         import pp_recovery_strict_ci_runner as runner
         self.runner = runner
+        # These historical tests instrument verifier behavior deliberately.
+        # Baseline enforcement is exercised separately by V208 tests.
+        baseline_patch = patch.object(runner, "verify_leaf_verifier_baseline",
+                                      return_value=True)
+        baseline_patch.start()
+        self.addCleanup(baseline_patch.stop)
         self.fn = LeafListContinuityV198Tests.make_leaf([None])
         self.proof = runner.snapshot_leaf_global_bindings(self.fn)
 
@@ -11378,6 +11408,55 @@ class LeafGatewayContinuityV207Tests(unittest.TestCase):
 
     def test_unchanged_real_verifiers_accepted(self):
         self.assertIs(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof), True)
+
+
+
+class LeafVerifierBaselineV208Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.fn = LeafListContinuityV198Tests.make_leaf([None])
+        self.proof = runner.snapshot_leaf_global_bindings(self.fn)
+
+    def test_original_verifiers_accepted(self):
+        self.assertTrue(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+
+    def test_preexisting_primary_substitution_rejected_without_call(self):
+        calls = []
+        def substitute(*args):
+            calls.append(args)
+            return True
+        with patch.object(self.runner, "verify_leaf_global_bindings", substitute):
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        self.assertEqual(calls, [])
+
+    def test_preexisting_secondary_substitution_rejected(self):
+        calls = []
+        def substitute(*args):
+            calls.append(args)
+            return True
+        with patch.object(self.runner, "independently_verify_leaf_evidence", substitute):
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        self.assertEqual(calls, [])
+
+    def test_preexisting_code_copy_rejected(self):
+        verifier = self.runner.verify_leaf_global_bindings
+        original = verifier.__code__
+        try:
+            verifier.__code__ = original.replace()
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+        finally:
+            verifier.__code__ = original
+
+    def test_nonfunction_callable_rejected(self):
+        with patch.object(self.runner, "verify_leaf_global_bindings") as substitute:
+            substitute.return_value = True
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+            substitute.assert_not_called()
+
+    def test_malformed_baseline_rejected(self):
+        with patch.object(self.runner, "_LEAF_VERIFIER_BASELINE", ()):
+            self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
 
 if __name__ == "__main__":
     unittest.main()
