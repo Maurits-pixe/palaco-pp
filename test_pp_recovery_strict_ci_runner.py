@@ -10691,5 +10691,39 @@ class OneHopDependencyClosureV192Tests(unittest.TestCase):
         target = self.referencing(outer())
         self.assertIsNone(self.freeze(target))
 
+
+
+class OneHopLeafGlobalsV193Tests(unittest.TestCase):
+    setUp = OneHopDependencyClosureV192Tests.setUp
+    referencing = staticmethod(OneHopDependencyClosureV192Tests.referencing)
+
+    def test_leaf_global_replacement_detected(self):
+        namespace = {"VALUE": []}
+        exec("def dependency(): return VALUE", namespace)
+        target = self.referencing(namespace["dependency"])
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+        namespace["VALUE"] = []
+        self.assertFalse(self.verify(target, proof))
+
+    def test_leaf_global_insertion_detected(self):
+        namespace = {}
+        exec("def dependency(): return VALUE", namespace)
+        target = self.referencing(namespace["dependency"])
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        namespace["VALUE"] = None
+        self.assertFalse(self.verify(target, proof))
+
+    def test_leaf_global_removal_detected(self):
+        namespace = {"VALUE": None}
+        exec("def dependency(): return VALUE", namespace)
+        target = self.referencing(namespace["dependency"])
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        del namespace["VALUE"]
+        self.assertFalse(self.verify(target, proof))
+
 if __name__ == "__main__":
     unittest.main()
