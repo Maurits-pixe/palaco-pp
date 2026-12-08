@@ -1161,6 +1161,17 @@ def snapshot_function_global_bindings(fn: object, *, max_names: int = 256) -> tu
             (namespace[name].__code__
              if name in namespace and type(namespace[name]) is types.FunctionType
              else None),
+            # v180: identity-pin referenced global function execution metadata.
+            # Do not recurse into global callbacks or invoke their hooks.
+            (namespace[name].__defaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__kwdefaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__annotations__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
         )
         for name in names
     )
@@ -1183,7 +1194,7 @@ def verify_function_global_bindings(fn: object, proof: object) -> bool:
         return False
     namespace = fn.__globals__
     for name, entry in zip(names, proof[1]):
-        if (type(entry) is not tuple or len(entry) != 4
+        if (type(entry) is not tuple or len(entry) != 7
                 or type(entry[0]) is not str or entry[0] != name
                 or type(entry[1]) is not bool):
             return False
@@ -1193,10 +1204,14 @@ def verify_function_global_bindings(fn: object, proof: object) -> bool:
         if present and namespace[name] is not entry[2]:
             return False
         if present and type(namespace[name]) is types.FunctionType:
+            target = namespace[name]
             if (type(entry[3]) is not types.CodeType
-                    or namespace[name].__code__ is not entry[3]):
+                    or target.__code__ is not entry[3]
+                    or target.__defaults__ is not entry[4]
+                    or target.__kwdefaults__ is not entry[5]
+                    or target.__annotations__ is not entry[6]):
                 return False
-        elif entry[3] is not None:
+        elif any(item is not None for item in entry[3:]):
             return False
     return True
 
