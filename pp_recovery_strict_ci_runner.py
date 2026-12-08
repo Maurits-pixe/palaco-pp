@@ -1156,11 +1156,23 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
             or len(set(names)) != len(names)):
         raise ValueError("invalid leaf global names or namespace")
     entries = []
+    remaining_list_items = 256
     for name in names:
         present = name in namespace
         fallback = not present and name in builtin_namespace
+        value = namespace.get(name) if present else (
+            builtin_namespace.get(name) if fallback else None)
+        list_proof = None
+        if type(value) is list:
+            if len(value) > remaining_list_items:
+                raise ValueError("leaf list evidence budget exceeded")
+            list_proof = tuple(value)
+            remaining_list_items -= len(list_proof)
+            if remaining_list_items < 0:
+                raise ValueError("leaf list evidence budget exceeded")
         entries.append((name, present, namespace.get(name), fallback,
-                        builtin_namespace.get(name) if fallback else None))
+                        builtin_namespace.get(name) if fallback else None,
+                        list_proof))
     return (namespace, tuple(entries), builtin_namespace, code, dependency)
 
 
@@ -1183,16 +1195,30 @@ def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
             or any(type(name) is not str for name in names)
             or len(set(names)) != len(names)):
         return False
+    remaining_list_items = 256
     for name, entry in zip(names, proof[1]):
         present = name in namespace
         fallback = not present and name in builtin_namespace
-        if (type(entry) is not tuple or len(entry) != 5
+        if (type(entry) is not tuple or len(entry) != 6
                 or type(entry[0]) is not str or entry[0] != name
                 or type(entry[1]) is not bool or present is not entry[1]
                 or namespace.get(name) is not entry[2]
                 or type(entry[3]) is not bool or fallback is not entry[3]
                 or (builtin_namespace.get(name) if fallback else None)
                 is not entry[4]):
+            return False
+        value = entry[2] if present else entry[4]
+        saved_list = entry[5]
+        if type(value) is list:
+            if (type(saved_list) is not tuple
+                    or len(saved_list) > remaining_list_items
+                    or len(value) != len(saved_list)
+                    or any(current is not saved
+                           for current, saved in zip(value, saved_list))
+                    or len(value) != len(saved_list)):
+                return False
+            remaining_list_items -= len(saved_list)
+        elif saved_list is not None:
             return False
     return True
 
