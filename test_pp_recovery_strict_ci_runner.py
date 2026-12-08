@@ -9801,7 +9801,7 @@ class GlobalCallbackAttributeDictionaryV183Tests(unittest.TestCase):
             return 183
         callback.settings = [183]
         proof = self.snapshot_callback(callback)
-        self.assertEqual(len(proof), 6)
+        self.assertEqual(len(proof), 7)
         self.assertTrue(self.verify_callback(callback, proof))
         self.assertFalse(self.verify_callback(callback, proof[:2]))
         forged = (*proof[:2], dict(vars(callback)), *proof[3:])
@@ -9888,11 +9888,110 @@ class GlobalCallbackIdentityLabelsV184Tests(unittest.TestCase):
         def callback():
             return 184
         proof = self.snapshot_callback(callback)
-        self.assertEqual(len(proof), 6)
+        self.assertEqual(len(proof), 7)
         self.assertTrue(self.verify_callback(callback, proof))
         self.assertFalse(self.verify_callback(callback, proof[:5]))
         forged = (*proof[:5], proof[5][:3])
         self.assertFalse(self.verify_callback(callback, forged))
+
+
+class GlobalCallbackClosureContinuityV185Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_global_callback_metadata_tree,
+            verify_global_callback_metadata_tree,
+            snapshot_global_callback_closure)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_callback = snapshot_global_callback_metadata_tree
+        self.verify_callback = verify_global_callback_metadata_tree
+        self.snapshot_closure = snapshot_global_callback_closure
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    def test_unchanged_captured_callback_value_accepted(self):
+        captured = [185]
+        def callback():
+            return captured
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_equal_content_closure_value_rebinding_rejected(self):
+        captured = [185]
+        def callback():
+            return captured
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        captured = list(captured)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_inplace_captured_list_mutation_rejected(self):
+        captured = [185]
+        def callback():
+            return captured
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        captured.append(186)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_nested_container_substitution_rejected(self):
+        captured = {"items": [[185]]}
+        def callback():
+            return captured
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        captured["items"][0] = list(captured["items"][0])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_nested_function_reference_captured_mutation_rejected(self):
+        captured = {"items": [185]}
+        def callback():
+            return captured
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        captured["items"][0] = 186
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_no_closure_still_accepted(self):
+        def callback():
+            return 185
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+        self.assertIsNone(self.snapshot_closure(callback))
+
+    def test_forged_or_truncated_closure_proof_rejected(self):
+        captured = [185]
+        def callback():
+            return captured
+        target = self.referencing(callback)
+        proof = self.snapshot_callback(callback)
+        self.assertEqual(len(proof), 7)
+        self.assertTrue(self.verify_callback(callback, proof))
+        self.assertFalse(self.verify_callback(callback, proof[:6]))
+        forged_entry = (*proof[6][0][:3], list(captured), proof[6][0][4])
+        forged = (*proof[:6], (forged_entry,))
+        self.assertFalse(self.verify_callback(callback, forged))
+
+    def test_empty_closure_cell_fails_closed(self):
+        def outer():
+            def callback():
+                return captured
+            del captured
+            return callback
+            captured = 185
+        callback = outer()
+        target = self.referencing(callback)
+        self.assertIsNone(self.freeze(target))
 
 if __name__ == "__main__":
     unittest.main()
