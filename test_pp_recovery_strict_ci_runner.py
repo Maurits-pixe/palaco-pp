@@ -11607,5 +11607,54 @@ class LeafAnchorContinuityV210Tests(unittest.TestCase):
             cell.cell_contents = original
 
 
+class ExternalIntegrityEvidenceV211Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.verify = runner.verify_external_integrity_evidence
+        self.artifact = b"synthetic external evidence"
+        self.digest = hashlib.sha256(self.artifact).digest()
+
+    def test_exact_bytes_match(self):
+        self.assertIs(self.verify(self.artifact, self.digest), True)
+
+    def test_changed_artifact_rejected(self):
+        self.assertIs(self.verify(self.artifact + b"!", self.digest), False)
+
+    def test_wrong_digest_rejected(self):
+        self.assertFalse(self.verify(self.artifact, bytes(32)))
+
+    def test_invalid_digest_length_rejected(self):
+        for value in (b"", self.digest[:-1], self.digest + b"x"):
+            self.assertFalse(self.verify(self.artifact, value))
+
+    def test_mutable_input_rejected(self):
+        self.assertFalse(self.verify(bytearray(self.artifact), self.digest))
+        self.assertFalse(self.verify(self.artifact, bytearray(self.digest)))
+
+    def test_bytes_subclass_rejected(self):
+        class Derived(bytes):
+            pass
+        self.assertFalse(self.verify(Derived(self.artifact), self.digest))
+        self.assertFalse(self.verify(self.artifact, Derived(self.digest)))
+
+    def test_size_bound(self):
+        self.assertTrue(self.verify(self.artifact, self.digest, max_bytes=len(self.artifact)))
+        self.assertFalse(self.verify(self.artifact, self.digest, max_bytes=len(self.artifact)-1))
+
+    def test_invalid_limit_rejected(self):
+        for value in (True, 0, -1, 16 * 1024 * 1024 + 1, None):
+            self.assertFalse(self.verify(self.artifact, self.digest, max_bytes=value))
+
+    def test_empty_artifact_rejected(self):
+        import hashlib
+        self.assertFalse(self.verify(b"", hashlib.sha256(b"").digest()))
+
+    def test_digest_failure_denied(self):
+        with patch.object(self.runner.hashlib, "sha256", side_effect=RuntimeError):
+            self.assertFalse(self.verify(self.artifact, self.digest))
+
+
 if __name__ == "__main__":
     unittest.main()
