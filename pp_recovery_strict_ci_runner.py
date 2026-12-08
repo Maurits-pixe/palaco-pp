@@ -668,6 +668,163 @@ def verify_historically_audited_external_evidence(
         return False
 
 
+# v222: opt-in storage fence for a verified existing checkpoint.
+# A connection-local function is deliberately absent from legacy writers.
+_V222_FENCE_SQL = (
+    "CREATE TRIGGER pp_v222_head_update BEFORE UPDATE ON pp_governance_checkpoint_v218 "
+    "BEGIN SELECT CASE WHEN pp_v222_writer() IS NOT 1 THEN RAISE(ABORT, 'writer fenced') END; END",
+    "CREATE TRIGGER pp_v222_head_insert BEFORE INSERT ON pp_governance_checkpoint_v218 "
+    "BEGIN SELECT CASE WHEN pp_v222_writer() IS NOT 1 THEN RAISE(ABORT, 'writer fenced') END; END",
+    "CREATE TRIGGER pp_v222_head_delete BEFORE DELETE ON pp_governance_checkpoint_v218 "
+    "BEGIN SELECT RAISE(ABORT, 'checkpoint deletion forbidden'); END",
+    "CREATE TRIGGER pp_v222_journal_insert BEFORE INSERT ON pp_governance_journal_v219 "
+    "BEGIN SELECT CASE WHEN pp_v222_writer() IS NOT 1 THEN RAISE(ABORT, 'writer fenced') END; END",
+    "CREATE TRIGGER pp_v222_journal_update BEFORE UPDATE ON pp_governance_journal_v219 "
+    "BEGIN SELECT RAISE(ABORT, 'journal immutable'); END",
+    "CREATE TRIGGER pp_v222_journal_delete BEFORE DELETE ON pp_governance_journal_v219 "
+    "BEGIN SELECT RAISE(ABORT, 'journal immutable'); END",
+)
+
+
+def _v222_fence_intact(connection):
+    expected = {sql.split()[2]: sql for sql in _V222_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+        "AND name GLOB 'pp_v222_*'").fetchall()
+    return dict(rows) == expected
+
+
+def _v222_audit_locked(connection, registry_id, initial_registry, initial_digest,
+                       initial_generation, final_generation, final_digest, pins):
+    """Replay using the very connection holding the write reservation."""
+    if (type(initial_generation) is not int or type(final_generation) is not int
+            or not 1 <= initial_generation <= final_generation <= 2**63 - 1
+            or final_generation - initial_generation > 4096
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(pin) is not bytes or len(pin) != 32 for pin in pins)
+            or pins[0] == pins[1]):
+        return False
+    pins = tuple(sorted(pins))
+    entries = _decode_transition_registry(initial_registry, initial_digest, initial_generation)
+    if any(pin.hex() in entries for pin in pins):
+        return False
+    head = connection.execute(
+        "SELECT generation,digest,registry,pin_a,pin_b FROM pp_governance_checkpoint_v218 "
+        "WHERE registry_id=?", (registry_id,)).fetchone()
+    generation, digest, registry = initial_generation, initial_digest, initial_registry
+    for g, od, nd, old, new, ka, kb, sa, sb in connection.execute(
+            "SELECT generation,previous_digest,successor_digest,previous_registry,"
+            "successor_registry,key_a,key_b,signature_a,signature_b "
+            "FROM pp_governance_journal_v219 WHERE registry_id=? ORDER BY generation",
+            (registry_id,)):
+        if generation >= final_generation or g != generation + 1 or od != digest or old != registry:
+            return False
+        if verify_dual_governance_registry_transition(
+                old, new, od, nd, (sa, sb), (ka, kb), pins,
+                previous_generation=generation, successor_generation=g,
+                expected_registry_id=registry_id) is not True:
+            return False
+        generation, digest, registry = g, nd, new
+    return (generation == final_generation and digest == final_digest
+            and head == (generation, digest, registry, *pins))
+
+
+def install_governance_writer_fence(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Explicit, database-wide migration after auditing its sole registry."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if type(expected_registry_id) is not str or re.fullmatch(
+                r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                    "SELECT registry_id FROM pp_governance_checkpoint_v218").fetchall() != [(expected_registry_id,)]:
+                return False
+            if connection.execute(
+                    "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                    (expected_registry_id,)).fetchone() is not None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            for sql in _V222_FENCE_SQL:
+                connection.execute(sql)
+            if _v222_fence_intact(connection) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_fenced_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Audit and advance under one write reservation; no authorization."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v222_fence_intact(connection) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            connection.create_function("pp_v222_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
