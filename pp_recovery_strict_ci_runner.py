@@ -568,6 +568,70 @@ def reconcile_governance_transition(
         return "UNKNOWN"
 
 
+# v220: read-only historical replay from externally supplied start and end anchors.
+def audit_governance_journal(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str,
+    governance_pins: tuple
+) -> bool:
+    """Verify a bounded complete journal against independently supplied anchors."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None
+                or type(initial_generation) is not int
+                or type(expected_final_generation) is not int
+                or not 1 <= initial_generation <= expected_final_generation <= 2**63 - 1
+                or expected_final_generation - initial_generation > 4096
+                or type(expected_final_digest) is not bytes or len(expected_final_digest) != 32
+                or type(governance_pins) is not tuple or len(governance_pins) != 2
+                or any(type(pin) is not bytes or len(pin) != 32 for pin in governance_pins)
+                or governance_pins[0] == governance_pins[1]):
+            return False
+        pins = tuple(sorted(governance_pins))
+        entries = _decode_transition_registry(initial_registry, initial_digest, initial_generation)
+        if any(pin.hex() in entries for pin in pins):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            head = connection.execute(
+                "SELECT generation, digest, registry, pin_a, pin_b "
+                "FROM pp_governance_checkpoint_v218 WHERE registry_id=?",
+                (expected_registry_id,)).fetchone()
+            if head is None or head[0] != expected_final_generation or head[1] != expected_final_digest:
+                return False
+            cursor = connection.execute(
+                "SELECT generation, previous_digest, successor_digest, previous_registry, "
+                "successor_registry, key_a, key_b, signature_a, signature_b "
+                "FROM pp_governance_journal_v219 WHERE registry_id=? ORDER BY generation",
+                (expected_registry_id,))
+            generation, digest, registry = initial_generation, initial_digest, initial_registry
+            for row in cursor:
+                next_generation, od, nd, old, new, ka, kb, sa, sb = row
+                if (generation >= expected_final_generation
+                        or next_generation != generation + 1
+                        or od != digest or old != registry):
+                    return False
+                if verify_dual_governance_registry_transition(
+                        old, new, od, nd, (sa, sb), (ka, kb), pins,
+                        previous_generation=generation,
+                        successor_generation=next_generation,
+                        expected_registry_id=expected_registry_id) is not True:
+                    return False
+                generation, digest, registry = next_generation, nd, new
+            return (generation == expected_final_generation
+                    and digest == expected_final_digest
+                    and head == (generation, digest, registry, *pins))
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
