@@ -14734,5 +14734,147 @@ class SignedTripleFenceSuccessionV239Tests(unittest.TestCase):
             verify.assert_not_called()
 
 
+class AtomicSuccessionReceiptV240Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = TripleLineageFenceV238Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.gov = self.store.fixture
+        old = self.fixture.fixture.args
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V234_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V238_FENCE_SQL + self.runner._V240_RECEIPT_SQL:
+                    target.execute(sql)
+                self.target = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        self.args = dict(database=self.store.database,
+                         fence_schema_digest=self.fixture.old,
+                         successor_schema_digest=self.target,
+                         previous_schema_digest=old["previous_schema_digest"],
+                         receipt_schema_digest=old["receipt_schema_digest"],
+                         epoch_schema_digest=old["epoch_schema_digest"],
+                         initial_registry=old["initial_registry"], initial_digest=old["initial_digest"],
+                         initial_generation=old["initial_generation"],
+                         expected_final_generation=old["previous_generation"],
+                         expected_final_digest=old["previous_digest"],
+                         expected_registry_id=old["expected_registry_id"],
+                         governance_pins=old["expected_governance_digests"],
+                         migration_generation=old["migration_generation"],
+                         migration_digest=old["migration_digest"],
+                         epoch_generation=old["epoch_generation"], epoch_digest=old["epoch_digest"],
+                         fence_generation=old["fence_generation"], fence_digest=old["fence_digest"])
+        self.signatures = self.sign()
+
+    def sign(self, **changes):
+        args = dict(self.args, **changes)
+        record = {"schema": "palaco-pp-triple-lineage-fence-v1",
+                  "source_fence": 234, "target_fence": 238,
+                  "registry_id": args["expected_registry_id"],
+                  "generation": args["expected_final_generation"],
+                  "checkpoint_sha256": args["expected_final_digest"].hex(),
+                  "migration_generation": args["migration_generation"],
+                  "migration_sha256": args["migration_digest"].hex(),
+                  "epoch_generation": args["epoch_generation"],
+                  "epoch_sha256": args["epoch_digest"].hex(),
+                  "fence_generation": args["fence_generation"],
+                  "fence_sha256": args["fence_digest"].hex(),
+                  "source_schema_sha256": args["fence_schema_digest"].hex(),
+                  "target_schema_sha256": args["successor_schema_digest"].hex(),
+                  "governance_sha256": sorted(p.hex() for p in args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:TRIPLE-LINEAGE-FENCE:v1\x00" + self.gov.encode(record)
+        return tuple(k.sign(message) for k in self.gov.keys)
+
+    def migrate(self, **changes):
+        args = dict(self.args, succession_signatures=self.signatures, succession_keys=self.gov.public)
+        return self.runner.migrate_with_signed_succession_receipt(**dict(args, **changes))
+
+    def audit(self, **changes):
+        args = dict(self.args)
+        args["expected_schema_digest"] = args.pop("successor_schema_digest")
+        args.update(succession_generation=args["expected_final_generation"],
+                    succession_digest=args["expected_final_digest"])
+        return self.runner.audit_quadruple_migration_lineage(**dict(args, **changes))
+
+    def test_atomic_migration_and_quadruple_lineage(self):
+        before = self.fixture.fixture.receipts()
+        self.assertTrue(self.migrate())
+        self.assertTrue(self.audit())
+        self.assertEqual(self.fixture.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_succession_receipt_v240"), [(1,)])
+
+    def test_unmigrated_store_denied(self):
+        self.assertFalse(self.audit())
+
+    def test_invalid_quorum_preserves_source(self):
+        before = self.fixture.fixture.receipts()
+        self.assertFalse(self.migrate(succession_signatures=(bytes(64), self.signatures[1])))
+        self.assertEqual(self.fixture.fixture.receipts(), before)
+        self.assertTrue(self.fixture.fixture.advance())
+
+    def test_signed_wrong_target_rolls_back(self):
+        changes = dict(successor_schema_digest=bytes(32))
+        self.assertFalse(self.migrate(**changes, succession_signatures=self.sign(**changes)))
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM sqlite_master WHERE name='pp_succession_receipt_v240'"), [(0,)])
+        self.assertTrue(self.fixture.fixture.advance())
+
+    def test_receipt_postcheck_failure_rolls_back(self):
+        with patch.object(self.runner, "_v240_succession_receipt_locked", return_value=False):
+            self.assertFalse(self.migrate())
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM sqlite_master WHERE name='pp_succession_receipt_v240'"), [(0,)])
+        self.assertTrue(self.fixture.fixture.advance())
+
+    def test_repeat_migration_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.migrate())
+        self.assertTrue(self.audit())
+
+    def test_receipt_mutation_and_deletion_blocked(self):
+        import sqlite3
+        self.assertTrue(self.migrate())
+        for sql in ("UPDATE pp_succession_receipt_v240 SET generation=9",
+                    "DELETE FROM pp_succession_receipt_v240"):
+            with self.assertRaises(sqlite3.Error):
+                self.store.sql(sql)
+        self.assertTrue(self.audit())
+
+    def test_wrong_expected_succession_digest_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.audit(succession_digest=bytes(32)))
+
+    def test_wrong_expected_fence_digest_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.audit(fence_digest=bytes(32)))
+
+    def test_missing_receipt_trigger_denied(self):
+        self.assertTrue(self.migrate())
+        self.store.sql("DROP TRIGGER pp_v240_succession_update")
+        self.assertFalse(self.audit())
+
+    def test_all_receipts_survive_valid_advancement(self):
+        self.assertTrue(self.migrate())
+        before = self.fixture.fixture.receipts()
+        fourth = self.store.sql("SELECT * FROM pp_succession_receipt_v240")
+        self.assertTrue(self.fixture.advance(expected_schema_digest=self.target))
+        self.assertEqual(self.fixture.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v240"), fourth)
+        self.assertTrue(self.audit(expected_final_generation=3,
+                                   expected_final_digest=self.store.args["successor_digest"]))
+
+    def test_unsigned_succession_migration_not_sufficient(self):
+        self.assertTrue(self.fixture.migrate())
+        self.assertFalse(self.audit(expected_schema_digest=self.fixture.new))
+
+
 if __name__ == "__main__":
     unittest.main()
