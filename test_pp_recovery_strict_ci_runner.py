@@ -9435,5 +9435,92 @@ class GlobalFunctionCodeContinuityV179Tests(unittest.TestCase):
         fn.__globals__["GLOBAL_CALLBACK"] = lambda: 179
         self.assertFalse(self.verify(fn, snap))
 
+
+class GlobalCallbackExecutionMetadataV180Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_function_global_bindings, verify_function_global_bindings)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_globals = snapshot_function_global_bindings
+        self.verify_globals = verify_function_global_bindings
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    def test_unchanged_global_execution_metadata_accepted(self):
+        def callback(value: int = 180, *, enabled=True):
+            return value
+        target = self.referencing(callback)
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(target, snapshot))
+
+    def test_positional_defaults_replacement_rejected(self):
+        def callback(value=180):
+            return value
+        target = self.referencing(callback)
+        snapshot = self.freeze(target)
+        replacement = tuple([180])
+        self.assertIsNot(replacement, callback.__defaults__)
+        callback.__defaults__ = replacement
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_keyword_defaults_replacement_rejected(self):
+        def callback(*, enabled=True):
+            return enabled
+        target = self.referencing(callback)
+        snapshot = self.freeze(target)
+        callback.__kwdefaults__ = dict(callback.__kwdefaults__)
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_annotations_dictionary_replacement_rejected(self):
+        def callback(value: int) -> int:
+            return value
+        target = self.referencing(callback)
+        snapshot = self.freeze(target)
+        callback.__annotations__ = dict(callback.__annotations__)
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_referenced_global_function_nested_in_metadata_rejected(self):
+        def callback(value=180):
+            return value
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        snapshot = self.freeze(payload)
+        callback.__defaults__ = tuple([180])
+        self.assertFalse(self.verify(payload, snapshot))
+
+    def test_nonfunction_global_binding_still_supported(self):
+        namespace = {"GLOBAL_CALLBACK": 180}
+        exec("def target(): return GLOBAL_CALLBACK", namespace)
+        target = namespace["target"]
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(target, snapshot))
+
+    def test_truncated_legacy_global_binding_proof_rejected(self):
+        def callback(value=180):
+            return value
+        target = self.referencing(callback)
+        proof = self.snapshot_globals(target)
+        entry = proof[1][0]
+        self.assertEqual(len(entry), 7)
+        self.assertFalse(self.verify_globals(target, (proof[0], (entry[:4],))))
+
+    def test_global_code_replacement_remains_detected(self):
+        def callback():
+            return 180
+        def replacement():
+            return 181
+        target = self.referencing(callback)
+        snapshot = self.freeze(target)
+        callback.__code__ = replacement.__code__
+        self.assertFalse(self.verify(target, snapshot))
+
 if __name__ == "__main__":
     unittest.main()
