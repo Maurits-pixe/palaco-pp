@@ -13062,5 +13062,110 @@ class WriterProtocolRevocationV225Tests(unittest.TestCase):
         self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
 
 
+class ProtocolAwareEvidenceV226Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = SchemaAttestedEvidenceV224Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.args = dict(self.fixture.args)
+        self.gov = self.fixture.fixture.fixture
+        old_pin = self.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.args["database"])) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V222_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V225_FENCE_SQL:
+                    target.execute(sql)
+                new_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        self.assertTrue(self.runner.migrate_governance_writer_protocol(
+            self.args["database"], old_pin, new_pin,
+            initial_registry=self.args["initial_registry"],
+            initial_digest=self.args["initial_digest"],
+            initial_generation=self.args["initial_generation"],
+            expected_final_generation=self.args["expected_generation"],
+            expected_final_digest=self.args["expected_registry_digest"],
+            expected_registry_id=self.args["expected_registry_id"],
+            governance_pins=self.args["governance_pins"]))
+        self.args.update(previous_schema_digest=old_pin, expected_schema_digest=new_pin,
+                         migration_generation=self.args["expected_generation"],
+                         migration_digest=self.args["expected_registry_digest"],
+                         migration_keys=self.gov.public)
+        self.args["migration_signatures"] = self.sign_migration()
+
+    def sign_migration(self, **changes):
+        args = dict(self.args, **changes)
+        record = {"schema": "palaco-pp-protocol-migration-v1",
+                  "source_protocol": 222, "target_protocol": 225,
+                  "registry_id": args["expected_registry_id"],
+                  "generation": args["migration_generation"],
+                  "checkpoint_sha256": args["migration_digest"].hex(),
+                  "source_schema_sha256": args["previous_schema_digest"].hex(),
+                  "target_schema_sha256": args["expected_schema_digest"].hex(),
+                  "governance_sha256": sorted(p.hex() for p in args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:PROTOCOL-MIGRATION:v1\x00" + self.gov.encode(record)
+        return tuple(k.sign(message) for k in self.gov.keys)
+
+    def check(self, **changes):
+        return self.runner.verify_protocol_bound_external_evidence(**dict(self.args, **changes))
+
+    def test_valid_migrated_store_and_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_old_reader_denies_migrated_store(self):
+        self.assertFalse(self.fixture.check(expected_schema_digest=self.args["expected_schema_digest"]))
+
+    def test_missing_signature_denied(self):
+        self.assertFalse(self.check(migration_signatures=self.args["migration_signatures"][:1]))
+
+    def test_either_bad_signature_denied(self):
+        a, b = self.args["migration_signatures"]
+        self.assertFalse(self.check(migration_signatures=(bytes(64), b)))
+        self.assertFalse(self.check(migration_signatures=(a, bytes(64))))
+
+    def test_duplicate_governance_key_denied(self):
+        self.assertFalse(self.check(migration_keys=(self.gov.public[0],) * 2))
+
+    def test_source_schema_binding(self):
+        self.assertFalse(self.check(previous_schema_digest=bytes(32)))
+
+    def test_target_schema_binding(self):
+        self.assertFalse(self.check(expected_schema_digest=bytes(32)))
+
+    def test_registry_identity_binding(self):
+        self.assertFalse(self.check(expected_registry_id="other"))
+
+    def test_signed_wrong_checkpoint_denied(self):
+        changes = dict(migration_digest=bytes(32))
+        self.assertFalse(self.check(**changes, migration_signatures=self.sign_migration(**changes)))
+
+    def test_signed_future_generation_denied(self):
+        changes = dict(migration_generation=4)
+        self.assertFalse(self.check(**changes, migration_signatures=self.sign_migration(**changes)))
+
+    def test_signed_initial_checkpoint_accepted(self):
+        changes = dict(migration_generation=self.args["initial_generation"],
+                       migration_digest=self.args["initial_digest"])
+        self.assertTrue(self.check(**changes, migration_signatures=self.sign_migration(**changes)))
+
+    def test_missing_protocol_trigger_denied(self):
+        self.fixture.fixture.sql("DROP TRIGGER pp_v225_head_update")
+        self.assertFalse(self.check())
+
+    def test_tampered_evidence_denied(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_tampered_history_denied(self):
+        self.fixture.fixture.sql("DROP TRIGGER pp_v225_journal_update")
+        self.fixture.fixture.sql("UPDATE pp_governance_journal_v219 SET signature_a=zeroblob(64)")
+        self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()
