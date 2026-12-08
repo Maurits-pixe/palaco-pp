@@ -1,0 +1,5 @@
+# v217 — Independent Governance Quorum & Dual-Signature Transition Verification
+
+Fixed 2-of-2 Ed25519 verification requires two distinct raw public keys and separately expected SHA-256 pins. Both signatures authenticate identical canonical ASCII JSON containing schema palaco-pp-registry-quorum-v1, registry_id, sorted governance_sha256 pins, threshold 2, both generations and both registry digests. Domain prefix PALACO-PP:SIGNER-REGISTRY-QUORUM:v1 followed by one NUL byte. v215 structural continuity remains mandatory; neither governance fingerprint may occur in either evidence registry. Sixteen synthetic regressions use ephemeral keys.
+
+This wrapper is separate from the v216 single-signature function and the existing evidence/authorization gateway. Distinct keys do not establish independent custody; external provisioning of both pins, registry identity and prior head is required. No production trust roots, durable head, atomic CAS, rotation, or persistent rollback prevention are installed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
