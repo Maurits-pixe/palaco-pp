@@ -1,0 +1,5 @@
+# v225 — Schema-Bound Writer Protocol & Legacy Interface Revocation
+
+Explicit migration under BEGIN IMMEDIATE audits the old pinned schema and history, replaces six v222 triggers with v225 equivalents requiring a distinct connection-local writer function, and validates the externally expected successor schema and history before commit. The new writer verifies v225 schema and history before and after the atomic checkpoint/journal write. Thirteen synthetic tests include migration rollback, legacy interfaces and concurrency.
+
+This is compatibility fencing, not cryptographic writer authentication or privilege isolation. A privileged client can alter schema or register the new function. Existing unmigrated databases and legacy APIs are unchanged; migration is opt-in. The v223/v224 evidence attestation expects v222 triggers and therefore rejects migrated stores until a protocol-aware reader is added. No signed migration proof or independent external pin provisioning is installed. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
