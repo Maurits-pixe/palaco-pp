@@ -10951,7 +10951,7 @@ class LeafListContinuityV198Tests(unittest.TestCase):
         self.assertFalse(self.verify(
             fn, (proof[0], (entry[:5],), *proof[2:])))
         self.assertFalse(self.verify(
-            fn, (proof[0], ((*entry[:5], None, entry[6]),), *proof[2:])))
+            fn, (proof[0], ((*entry[:5], None, *entry[6:]),), *proof[2:])))
 
 
 
@@ -11022,10 +11022,66 @@ class LeafDictionaryContinuityV200Tests(unittest.TestCase):
         fn = LeafListContinuityV198Tests.make_leaf({"a": None})
         proof = self.snapshot(fn)
         entry = proof[1][0]
-        for invalid in (entry[:6], (*entry[:6], None),
-                        (*entry[:6], (("a",),))):
+        for invalid in (entry[:6], (*entry[:6], None, entry[7]),
+                        (*entry[:6], (("a",),), entry[7])):
             self.assertFalse(self.verify(
                 fn, (proof[0], (invalid,), *proof[2:])))
+
+
+
+class LeafNestedContainerV201Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    def test_unchanged_nested_containers(self):
+        fn = LeafListContinuityV198Tests.make_leaf({"key": ([None],)})
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+
+    def test_nested_list_mutation(self):
+        value = {"key": [None]}
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        proof = self.snapshot(fn)
+        value["key"].append(None)
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_nested_dict_mutation_through_tuple(self):
+        value = ({"key": None},)
+        fn = LeafListContinuityV198Tests.make_leaf(value, fallback=True)
+        proof = self.snapshot(fn)
+        value[0]["key"] = object()
+        self.assertFalse(self.verify(fn, proof))
+
+    def test_cycles_rejected(self):
+        value = []
+        value.append(value)
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_nested_budget_rejected(self):
+        fn = LeafListContinuityV198Tests.make_leaf([[None] * 256])
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_nested_depth_rejected(self):
+        value = []
+        for _ in range(9):
+            value = [value]
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_missing_nested_proof_rejected(self):
+        fn = LeafListContinuityV198Tests.make_leaf([[]])
+        proof = self.snapshot(fn)
+        entry = proof[1][0]
+        self.assertFalse(self.verify(
+            fn, (proof[0], (entry[:7],), *proof[2:])))
+        self.assertFalse(self.verify(
+            fn, (proof[0], ((*entry[:7], None),), *proof[2:])))
 
 if __name__ == "__main__":
     unittest.main()
