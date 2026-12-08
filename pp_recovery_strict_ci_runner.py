@@ -1345,6 +1345,94 @@ def audit_signed_migration_execution_receipt(
         return False
 
 
+# v228: require durable migration execution evidence in the same read snapshot.
+def _v228_receipt_locked(connection, previous_schema_digest, successor_schema_digest, *,
+                         initial_digest, initial_generation, expected_generation,
+                         expected_registry_id, governance_pins, migration_generation,
+                         migration_digest):
+    if (type(initial_generation) is not int or type(expected_generation) is not int
+            or type(migration_generation) is not int
+            or not initial_generation <= migration_generation <= expected_generation):
+        return False
+    expected = {sql.split()[2]: sql for sql in _V227_RECEIPT_SQL}
+    objects = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name='pp_protocol_migration_v227' "
+        "OR name GLOB 'pp_v227_receipt_*'").fetchall()
+    if dict(objects) != expected:
+        return False
+    rows = connection.execute(
+        "SELECT registry_id,generation,checkpoint,source_schema,target_schema,"
+        "key_a,key_b,signature_a,signature_b FROM pp_protocol_migration_v227 LIMIT 2"
+        ).fetchall()
+    if len(rows) != 1:
+        return False
+    rid, generation, checkpoint, source, target, ka, kb, sa, sb = rows[0]
+    if (rid, generation, checkpoint, source, target) != (
+            expected_registry_id, migration_generation, migration_digest,
+            previous_schema_digest, successor_schema_digest):
+        return False
+    if verify_signed_protocol_migration(
+            source, target, checkpoint, (sa, sb), (ka, kb),
+            tuple(sorted(governance_pins)), checkpoint_generation=generation,
+            registry_id=rid) is not True:
+        return False
+    if generation == initial_generation:
+        return checkpoint == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=?", (rid, generation)
+        ).fetchone() == (checkpoint,)
+
+
+def verify_receipt_bound_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Require the stored receipt, schema and history in a single snapshot."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, expected_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
