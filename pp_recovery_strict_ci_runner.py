@@ -1142,6 +1142,40 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_leaf_global_bindings(dependency: object) -> tuple:
+    """Bind bounded leaf namespace references without recursive traversal."""
+    namespace = dependency.__globals__
+    names = dependency.__code__.co_names
+    if (type(namespace) is not dict or type(names) is not tuple
+            or len(names) > 256 or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid leaf global names")
+    return (namespace, tuple((name, name in namespace, namespace.get(name))
+                             for name in names))
+
+
+def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
+    if (type(proof) is not tuple or len(proof) != 2
+            or type(proof[0]) is not dict
+            or dependency.__globals__ is not proof[0]
+            or type(proof[1]) is not tuple or len(proof[1]) > 256):
+        return False
+    names = dependency.__code__.co_names
+    namespace = dependency.__globals__
+    if (type(names) is not tuple or len(names) != len(proof[1])
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    for name, entry in zip(names, proof[1]):
+        if (type(entry) is not tuple or len(entry) != 3
+                or type(entry[0]) is not str or entry[0] != name
+                or type(entry[1]) is not bool
+                or (name in namespace) is not entry[1]
+                or namespace.get(name) is not entry[2]):
+            return False
+    return True
+
+
 def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
     """Bounded structural and nested identity evidence for one-hop defaults."""
     if type(dependency) is not types.FunctionType:
@@ -1174,14 +1208,15 @@ def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
     # This is a one-hop snapshot; it never recursively follows global names.
     closure_proof = snapshot_global_callback_closure(dependency)
     return (frozen, identities, attributes, attributes_frozen,
-            attributes_graph, label_proofs, closure_proof)
+            attributes_graph, label_proofs, closure_proof,
+            snapshot_leaf_global_bindings(dependency))
 
 
 def verify_one_hop_dependency_metadata(
         dependency: object, proof: object) -> bool:
     """Require both current contents and nested object identities."""
     if (type(dependency) is not types.FunctionType
-            or type(proof) is not tuple or len(proof) != 7
+            or type(proof) is not tuple or len(proof) != 8
             or type(proof[0]) is not tuple or len(proof[0]) != 3
             or type(proof[1]) is not tuple or len(proof[1]) != 3
             or type(proof[5]) is not tuple or len(proof[5]) != 4):
@@ -1208,6 +1243,7 @@ def verify_one_hop_dependency_metadata(
         )
         and verify_function_closure_cells(
             dependency.__closure__, dependency.__code__.co_freevars, proof[6])
+        and verify_leaf_global_bindings(dependency, proof[7])
     )
 
 
