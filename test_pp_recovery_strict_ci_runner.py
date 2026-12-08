@@ -12221,5 +12221,103 @@ class DualGovernanceRegistryTransitionV217Tests(unittest.TestCase):
             self.assertFalse(self.check())
 
 
+class DurableGovernanceCheckpointV218Tests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import pathlib
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.database = str(pathlib.Path(self.temp.name) / "checkpoint.sqlite")
+        self.fixture = DualGovernanceRegistryTransitionV217Tests()
+        self.fixture.setUp()
+        self.args, _ = self.fixture.arguments()
+
+    def initialize(self, **changes):
+        args = dict(database=self.database, registry_id="recovery",
+                    registry=self.args["previous"], digest=self.args["previous_digest"],
+                    generation=2, governance_pins=self.fixture.pins)
+        return self.runner.initialize_governance_checkpoint(**dict(args, **changes))
+
+    def advance(self, **changes):
+        args = dict(self.args, database=self.database)
+        return self.runner.advance_governance_checkpoint(**dict(args, **changes))
+
+    def head(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute(
+                "SELECT generation, digest, registry FROM pp_governance_checkpoint_v218 "
+                "WHERE registry_id='recovery'").fetchone()
+
+    def test_bootstrap_and_durable_advance(self):
+        self.assertTrue(self.initialize())
+        self.assertTrue(self.advance())
+        self.assertEqual(self.head(), (3, self.args["successor_digest"], self.args["successor"]))
+
+    def test_bootstrap_cannot_overwrite(self):
+        self.assertTrue(self.initialize())
+        self.assertTrue(self.advance())
+        self.assertFalse(self.initialize())
+        self.assertEqual(self.head()[0], 3)
+
+    def test_replay_rejected(self):
+        self.assertTrue(self.initialize())
+        self.assertTrue(self.advance())
+        self.assertFalse(self.advance())
+        self.assertEqual(self.head()[0], 3)
+
+    def test_invalid_quorum_leaves_head_unchanged(self):
+        self.assertTrue(self.initialize())
+        before = self.head()
+        self.assertFalse(self.advance(signatures=(bytes(64), bytes(64))))
+        self.assertEqual(self.head(), before)
+
+    def test_uninitialized_store_not_created_on_advance(self):
+        import pathlib
+        self.assertFalse(self.advance())
+        self.assertFalse(pathlib.Path(self.database).exists())
+
+    def test_wrong_registry_id_denied(self):
+        self.assertTrue(self.initialize())
+        self.assertFalse(self.advance(expected_registry_id="other"))
+        self.assertEqual(self.head()[0], 2)
+
+    def test_mismatched_bootstrap_anchor_denied(self):
+        self.assertFalse(self.initialize(digest=bytes(32)))
+
+    def test_duplicate_bootstrap_pins_denied(self):
+        self.assertFalse(self.initialize(governance_pins=(self.fixture.pins[0],) * 2))
+
+    def test_different_stored_pins_denied(self):
+        self.assertTrue(self.initialize(governance_pins=(bytes(32), self.fixture.pins[1])))
+        self.assertFalse(self.advance())
+        self.assertEqual(self.head()[0], 2)
+
+    def test_memory_database_denied(self):
+        self.assertFalse(self.initialize(database=":memory:"))
+        self.assertFalse(self.advance(database=":memory:"))
+
+    def test_concurrent_replay_only_one_writer_succeeds(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertTrue(self.initialize())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.head()[0], 3)
+
+    def test_conflicting_successor_cannot_replace_accepted_head(self):
+        self.assertTrue(self.initialize())
+        self.assertTrue(self.advance())
+        before = self.head()
+        self.fixture.new["signers"].append(
+            {"sha256": "b" * 64, "status": "active", "purposes": ["ci"]})
+        alternate, _ = self.fixture.arguments()
+        self.assertFalse(self.advance(**alternate))
+        self.assertEqual(self.head(), before)
+
+
 if __name__ == "__main__":
     unittest.main()
