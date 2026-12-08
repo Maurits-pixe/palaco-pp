@@ -11230,5 +11230,48 @@ class LeafIndependentEvidenceV204Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.runner.snapshot_leaf_global_bindings(fn)
 
+
+
+class LeafEvidenceLifecycleV205Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+
+    def test_dependency_reverification_requires_both_paths(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        proof = self.runner.snapshot_one_hop_dependency_metadata(fn)
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          wraps=self.runner.verify_leaf_global_bindings) as primary:
+            with patch.object(self.runner, "independently_verify_leaf_evidence",
+                              wraps=self.runner.independently_verify_leaf_evidence) as second:
+                self.assertTrue(self.runner.verify_one_hop_dependency_metadata(fn, proof))
+                primary.assert_called_once_with(fn, proof[7])
+                second.assert_called_once_with(fn, proof[7])
+
+    def test_secondary_rejection_after_snapshot_blocks_dependency(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        proof = self.runner.snapshot_one_hop_dependency_metadata(fn)
+        with patch.object(self.runner, "independently_verify_leaf_evidence",
+                          return_value=False):
+            self.assertFalse(self.runner.verify_one_hop_dependency_metadata(fn, proof))
+
+    def test_primary_false_accept_after_snapshot_cannot_bypass_secondary(self):
+        value = [None]
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        proof = self.runner.snapshot_one_hop_dependency_metadata(fn)
+        value.append(None)
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          return_value=True):
+            self.assertFalse(self.runner.verify_one_hop_dependency_metadata(fn, proof))
+
+    def test_primary_rejection_blocks_dependency_even_if_secondary_accepts(self):
+        fn = LeafListContinuityV198Tests.make_leaf([None])
+        proof = self.runner.snapshot_one_hop_dependency_metadata(fn)
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          return_value=False):
+            with patch.object(self.runner, "independently_verify_leaf_evidence",
+                              return_value=True):
+                self.assertFalse(self.runner.verify_one_hop_dependency_metadata(fn, proof))
+
 if __name__ == "__main__":
     unittest.main()
