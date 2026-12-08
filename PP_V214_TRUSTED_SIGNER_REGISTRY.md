@@ -1,0 +1,5 @@
+# v214 — Trusted Signer Registry & Revocation Enforcement
+
+A canonical ASCII JSON registry is checked against an independently provisioned SHA-256 digest and exact expected generation. Registry schema palaco-pp-signer-registry-v1 contains generation and signers; each signer binds a unique lowercase SHA-256 raw Ed25519 public key digest, active/revoked status and unique allowed purposes. Entire registry is validated before signature verification. Unknown, revoked, ambiguous or wrong-purpose signers fail closed. Limits: 64 KiB, 256 signers, 32 purposes per signer. Existing v213 signature and v212 context checks remain mandatory in the new wrapper.
+
+Twelve synthetic regression methods use ephemeral keys. No production trust root or registry is installed. Registry digest and expected generation must be independently authenticated and current. This does not implement persistent rollback protection, registry signatures, irreversible revocation across generations, trusted time or process isolation. Existing authorization gateway unchanged. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
