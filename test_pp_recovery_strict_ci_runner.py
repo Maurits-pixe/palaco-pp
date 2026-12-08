@@ -11736,5 +11736,82 @@ class ExternalEvidenceManifestV212Tests(unittest.TestCase):
             self.assertFalse(self.check(**context))
 
 
+class SignedExternalEvidenceV213Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.runner = runner
+        self.hashlib = hashlib
+        self.key = Ed25519PrivateKey.generate()
+        self.other = Ed25519PrivateKey.generate()
+        self.public = self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.other_public = self.other.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.artifact = b"synthetic signed evidence"
+        self.manifest = json.dumps({
+            "schema": "palaco-pp-evidence-v1", "revision": "a" * 40,
+            "purpose": "recovery-ci", "artifact_id": "receipt-python311",
+            "size": len(self.artifact), "sha256": hashlib.sha256(self.artifact).hexdigest(),
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        self.domain = b"PALACO-PP:EXTERNAL-EVIDENCE-MANIFEST:v1\x00"
+        self.signature = self.key.sign(self.domain + self.manifest)
+        self.args = dict(artifact=self.artifact, manifest=self.manifest,
+                         expected_manifest_digest=hashlib.sha256(self.manifest).digest(),
+                         signature=self.signature, public_key=self.public,
+                         expected_signer_digest=hashlib.sha256(self.public).digest(),
+                         expected_revision="a" * 40, expected_purpose="recovery-ci",
+                         expected_artifact_id="receipt-python311")
+
+    def check(self, **changes):
+        return self.runner.verify_signed_external_evidence_manifest(**dict(self.args, **changes))
+
+    def test_valid_signed_manifest(self):
+        self.assertIs(self.check(), True)
+
+    def test_wrong_signature(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_wrong_signer(self):
+        self.assertFalse(self.check(public_key=self.other_public,
+                                    signature=self.other.sign(self.domain + self.manifest)))
+
+    def test_wrong_signer_pin(self):
+        self.assertFalse(self.check(expected_signer_digest=bytes(32)))
+
+    def test_cross_domain_signature(self):
+        self.assertFalse(self.check(signature=self.key.sign(b"OTHER\x00" + self.manifest)))
+
+    def test_unsigned_domain_signature(self):
+        self.assertFalse(self.check(signature=self.key.sign(self.manifest)))
+
+    def test_wrong_context(self):
+        self.assertFalse(self.check(expected_revision="b" * 40))
+        self.assertFalse(self.check(expected_purpose="other"))
+        self.assertFalse(self.check(expected_artifact_id="receipt-python312"))
+
+    def test_artifact_tampering(self):
+        self.assertFalse(self.check(artifact=b"x" * len(self.artifact)))
+
+    def test_manifest_tampering_even_with_updated_digest(self):
+        changed = self.manifest.replace(b"recovery-ci", b"recovery-cj")
+        self.assertFalse(self.check(manifest=changed,
+                                    expected_manifest_digest=self.hashlib.sha256(changed).digest(),
+                                    expected_purpose="recovery-cj"))
+
+    def test_invalid_key_signature_and_pin_types_or_lengths(self):
+        for change in (dict(signature=b""), dict(signature=bytearray(self.signature)),
+                       dict(public_key=b""), dict(public_key=bytearray(self.public)),
+                       dict(expected_signer_digest=b""),
+                       dict(expected_signer_digest=bytearray(self.args["expected_signer_digest"]))):
+            self.assertFalse(self.check(**change))
+
+    def test_backend_failure_denied(self):
+        with patch("cryptography.hazmat.primitives.asymmetric.ed25519.Ed25519PublicKey.from_public_bytes",
+                   side_effect=RuntimeError):
+            self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()
