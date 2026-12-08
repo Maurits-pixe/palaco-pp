@@ -8760,12 +8760,13 @@ class NestedClosureCellIntegrityV171Tests(unittest.TestCase):
             return left
         def other():
             return right
-        snapshot = self.freeze({"fn": original})
+        snapshot = self.freeze(original)
+        self.assertIsNotNone(snapshot)
         substituted = ("function_closure", types.FunctionType,
                        (*snapshot[2][:-1],
                         ((other.__closure__[0], snapshot[2][-1][0][1]),)))
         self.assertFalse(self.verify(original, substituted))
-        self.assertTrue(self.verify({"fn": original}, snapshot))
+        self.assertTrue(self.verify(original, snapshot))
 
     def test_malformed_closure_proof_rejected(self):
         value = 2
