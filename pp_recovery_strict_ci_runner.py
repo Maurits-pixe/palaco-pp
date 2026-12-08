@@ -435,6 +435,14 @@ def initialize_governance_checkpoint(
                 "digest BLOB NOT NULL, registry BLOB NOT NULL, "
                 "pin_a BLOB NOT NULL, pin_b BLOB NOT NULL)")
             connection.execute(
+                "CREATE TABLE IF NOT EXISTS pp_governance_journal_v219 ("
+                "registry_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+                "previous_digest BLOB NOT NULL, successor_digest BLOB NOT NULL, "
+                "previous_registry BLOB NOT NULL, successor_registry BLOB NOT NULL, "
+                "key_a BLOB NOT NULL, key_b BLOB NOT NULL, "
+                "signature_a BLOB NOT NULL, signature_b BLOB NOT NULL, "
+                "PRIMARY KEY (registry_id, generation))")
+            connection.execute(
                 "INSERT INTO pp_governance_checkpoint_v218 VALUES (?, ?, ?, ?, ?, ?)",
                 (registry_id, generation, digest, registry, *pins))
             connection.commit()
@@ -479,12 +487,85 @@ def advance_governance_checkpoint(
             if result.rowcount != 1:
                 connection.rollback()
                 return False
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS pp_governance_journal_v219 ("
+                "registry_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+                "previous_digest BLOB NOT NULL, successor_digest BLOB NOT NULL, "
+                "previous_registry BLOB NOT NULL, successor_registry BLOB NOT NULL, "
+                "key_a BLOB NOT NULL, key_b BLOB NOT NULL, "
+                "signature_a BLOB NOT NULL, signature_b BLOB NOT NULL, "
+                "PRIMARY KEY (registry_id, generation))")
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (expected_registry_id, successor_generation, previous_digest,
+                 successor_digest, previous, successor, pairs[0][1], pairs[1][1],
+                 pairs[0][2], pairs[1][2]))
             connection.commit()
             return True
         finally:
             connection.close()
     except Exception:
         return False
+
+
+# v219: conservative read-only reconciliation of the exact attempted transition.
+def reconcile_governance_transition(
+    database: str, previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> str:
+    """Return COMMITTED, NOT_COMMITTED, or UNKNOWN; never grant authority.
+
+    Only reconcile an exact attempted transition against the current head.
+    A later head, missing proof, or inconsistent storage is UNKNOWN.
+    """
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return "UNKNOWN"
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return "UNKNOWN"
+        pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+        pins = tuple(item[0] for item in pairs)
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            head = connection.execute(
+                "SELECT generation, digest, registry, pin_a, pin_b "
+                "FROM pp_governance_checkpoint_v218 WHERE registry_id=?",
+                (expected_registry_id,)).fetchone()
+            exists = connection.execute(
+                "SELECT type FROM sqlite_master WHERE name='pp_governance_journal_v219'"
+            ).fetchone()
+            if exists is None:
+                # A pre-journal store cannot establish whether a proof was lost.
+                return "UNKNOWN"
+            if exists != ("table",):
+                return "UNKNOWN"
+            row = connection.execute(
+                "SELECT previous_digest, successor_digest, previous_registry, "
+                "successor_registry, key_a, key_b, signature_a, signature_b "
+                "FROM pp_governance_journal_v219 WHERE registry_id=? AND generation=?",
+                (expected_registry_id, successor_generation)).fetchone()
+            expected_row = (previous_digest, successor_digest, previous, successor,
+                            pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2])
+            if head == (successor_generation, successor_digest, successor, *pins):
+                return "COMMITTED" if row == expected_row else "UNKNOWN"
+            if head == (previous_generation, previous_digest, previous, *pins) and row is None:
+                return "NOT_COMMITTED"
+            return "UNKNOWN"
+        finally:
+            connection.close()
+    except Exception:
+        return "UNKNOWN"
 
 
 class TrackingTextTestResult(unittest.TextTestResult):
