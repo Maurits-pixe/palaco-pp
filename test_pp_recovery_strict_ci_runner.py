@@ -15239,5 +15239,59 @@ class FifthLineageReceiptV244Tests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), [False, True])
 
 
+
+class QuintupleLineageWriterV245Tests(unittest.TestCase):
+    setUp = FifthLineageReceiptV244Tests.setUp
+    migration_args = FifthLineageReceiptV244Tests.migration_args
+    migrate = FifthLineageReceiptV244Tests.migrate
+
+    def advance_fifth(self, **changes):
+        a = dict(self.fixture.args, expected_schema_digest=self.new,
+                 succession_schema_digest=self.old,
+                 fifth_schema_digest=self.new,
+                 fifth_generation=self.fixture.args["previous_generation"],
+                 fifth_digest=self.fixture.args["previous_digest"])
+        return self.runner.advance_quintuple_lineage_fenced_checkpoint(**dict(a, **changes))
+
+    def test_fifth_writer_preserves_all_receipts(self):
+        self.assertTrue(self.migrate())
+        before = self.fixture.receipts()
+        fifth = self.store.sql("SELECT * FROM pp_fifth_receipt_v244")
+        self.assertTrue(self.advance_fifth())
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_fifth_receipt_v244"), fifth)
+
+    def test_wrong_fifth_digest_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.advance_fifth(fifth_digest=bytes(32)))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_future_fifth_generation_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.advance_fifth(fifth_generation=3))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_wrong_fifth_schema_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.advance_fifth(fifth_schema_digest=bytes(32)))
+
+    def test_fifth_postcheck_rollback(self):
+        self.assertTrue(self.migrate())
+        before = self.fixture.receipts()
+        with patch.object(self.runner, "_v245_fifth_receipt_locked",
+                          side_effect=[self.store.sql("SELECT * FROM pp_fifth_receipt_v244")[0], None]):
+            self.assertFalse(self.advance_fifth())
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_concurrent_fifth_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertTrue(self.migrate())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance_fifth(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+
 if __name__ == "__main__":
     unittest.main()
