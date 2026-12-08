@@ -1147,12 +1147,12 @@ def snapshot_leaf_nested_containers(value, budget, active, depth=0):
     kind = type(value)
     if kind is not list and kind is not dict and kind is not tuple:
         return None
-    if depth > 8 or id(value) in active or len(value) > budget[0]:
+    count = len(value)
+    if depth > 8 or id(value) in active or count > budget[0]:
         raise ValueError("invalid or over-budget nested leaf container")
     active.add(id(value))
     try:
         # Charge before copying, and cap iteration even if the object grows.
-        count = len(value)
         budget[0] -= count
         source = value.items() if kind is dict else value
         children = []
@@ -1223,33 +1223,24 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
             or len(set(names)) != len(names)):
         raise ValueError("invalid leaf global names or namespace")
     entries = []
-    remaining_container_items = 256
     nested_budget = [256]
     for name in names:
         present = name in namespace
         fallback = not present and name in builtin_namespace
         value = namespace.get(name) if present else (
             builtin_namespace.get(name) if fallback else None)
+        # Derive shallow evidence from the bounded nested snapshot; do not
+        # independently copy the same mutable container a second time.
+        nested = snapshot_leaf_nested_containers(value, nested_budget, set())
         list_proof = None
-        if type(value) is list:
-            if len(value) > remaining_container_items:
-                raise ValueError("leaf list evidence budget exceeded")
-            list_proof = tuple(value)
-            remaining_container_items -= len(list_proof)
-            if remaining_container_items < 0:
-                raise ValueError("leaf list evidence budget exceeded")
         dict_proof = None
-        if type(value) is dict:
-            if len(value) > remaining_container_items:
-                raise ValueError("leaf dictionary evidence budget exceeded")
-            dict_proof = tuple(value.items())
-            remaining_container_items -= len(dict_proof)
-            if remaining_container_items < 0:
-                raise ValueError("leaf dictionary evidence budget exceeded")
+        if type(value) is list:
+            list_proof = tuple(child[0] for child in nested[1])
+        elif type(value) is dict:
+            dict_proof = tuple((child[0], child[1]) for child in nested[1])
         entries.append((name, present, namespace.get(name), fallback,
                         builtin_namespace.get(name) if fallback else None,
-                        list_proof, dict_proof,
-                        snapshot_leaf_nested_containers(value, nested_budget, set())))
+                        list_proof, dict_proof, nested))
     return (namespace, tuple(entries), builtin_namespace, code, dependency)
 
 
