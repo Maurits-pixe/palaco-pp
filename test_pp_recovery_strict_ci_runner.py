@@ -13167,5 +13167,130 @@ class ProtocolAwareEvidenceV226Tests(unittest.TestCase):
         self.assertFalse(self.check())
 
 
+class AtomicMigrationReceiptV227Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = WriterProtocolRevocationV225Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.gov = self.store.fixture
+        self.source = self.fixture.old_pin
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V222_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V225_FENCE_SQL + self.runner._V227_RECEIPT_SQL:
+                    target.execute(sql)
+                self.target = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        self.args = dict(database=self.store.database,
+                         previous_schema_digest=self.source,
+                         successor_schema_digest=self.target,
+                         initial_registry=self.store.args["previous"],
+                         initial_digest=self.store.args["previous_digest"],
+                         initial_generation=2, expected_final_generation=2,
+                         expected_final_digest=self.store.args["previous_digest"],
+                         expected_registry_id="recovery", governance_pins=self.gov.pins)
+        self.signatures = self.sign()
+
+    def sign(self, **changes):
+        args = dict(self.args, **changes)
+        record = {"schema": "palaco-pp-protocol-migration-v1",
+                  "source_protocol": 222, "target_protocol": 225,
+                  "registry_id": args["expected_registry_id"],
+                  "generation": args["expected_final_generation"],
+                  "checkpoint_sha256": args["expected_final_digest"].hex(),
+                  "source_schema_sha256": args["previous_schema_digest"].hex(),
+                  "target_schema_sha256": args["successor_schema_digest"].hex(),
+                  "governance_sha256": sorted(p.hex() for p in args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:PROTOCOL-MIGRATION:v1\x00" + self.gov.encode(record)
+        return tuple(k.sign(message) for k in self.gov.keys)
+
+    def migrate(self, **changes):
+        args = dict(self.args, signatures=self.signatures, governance_keys=self.gov.public)
+        return self.runner.migrate_with_signed_execution_receipt(**dict(args, **changes))
+
+    def audit(self, **changes):
+        args = dict(self.args, migration_generation=2,
+                    migration_digest=self.args["expected_final_digest"])
+        return self.runner.audit_signed_migration_execution_receipt(**dict(args, **changes))
+
+    def test_atomic_migration_and_receipt(self):
+        self.assertTrue(self.migrate())
+        self.assertTrue(self.audit())
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_protocol_migration_v227"), [(1,)])
+
+    def test_unmigrated_store_denied(self):
+        self.assertFalse(self.audit())
+
+    def test_invalid_quorum_leaves_old_schema(self):
+        before = self.fixture.triggers()
+        self.assertFalse(self.migrate(signatures=(bytes(64), self.signatures[1])))
+        self.assertEqual(self.fixture.triggers(), before)
+
+    def test_signed_wrong_target_rolls_back(self):
+        changes = dict(successor_schema_digest=bytes(32))
+        before = self.fixture.triggers()
+        self.assertFalse(self.migrate(**changes, signatures=self.sign(**changes)))
+        self.assertEqual(self.fixture.triggers(), before)
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM sqlite_master WHERE name='pp_protocol_migration_v227'"), [(0,)])
+
+    def test_postcheck_failure_rolls_back_receipt_and_schema(self):
+        before = self.fixture.triggers()
+        with patch.object(self.runner, "_v225_schema_locked", side_effect=[True, False]):
+            self.assertFalse(self.migrate())
+        self.assertEqual(self.fixture.triggers(), before)
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM sqlite_master WHERE name='pp_protocol_migration_v227'"), [(0,)])
+
+    def test_repeat_migration_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.migrate())
+        self.assertTrue(self.audit())
+
+    def test_receipt_mutation_and_deletion_blocked(self):
+        import sqlite3
+        self.assertTrue(self.migrate())
+        for sql in ("UPDATE pp_protocol_migration_v227 SET generation=9",
+                    "DELETE FROM pp_protocol_migration_v227"):
+            with self.assertRaises(sqlite3.Error):
+                self.store.sql(sql)
+        self.assertTrue(self.audit())
+
+    def test_wrong_expected_migration_checkpoint(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.audit(migration_digest=bytes(32)))
+
+    def test_wrong_expected_source_schema(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.audit(previous_schema_digest=bytes(32)))
+
+    def test_missing_receipt_trigger_denied(self):
+        self.assertTrue(self.migrate())
+        self.store.sql("DROP TRIGGER pp_v227_receipt_update")
+        self.assertFalse(self.audit())
+
+    def test_receipt_survives_subsequent_valid_transition(self):
+        self.assertTrue(self.migrate())
+        self.assertTrue(self.fixture.advance(expected_schema_digest=self.target))
+        self.assertTrue(self.audit(expected_final_generation=3,
+                                   expected_final_digest=self.store.args["successor_digest"]))
+
+    def test_missing_or_changed_history_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertTrue(self.fixture.advance(expected_schema_digest=self.target))
+        self.store.sql("DROP TRIGGER pp_v225_journal_delete")
+        self.store.sql("DELETE FROM pp_governance_journal_v219")
+        self.assertFalse(self.audit(expected_final_generation=3,
+                                    expected_final_digest=self.store.args["successor_digest"]))
+
+
 if __name__ == "__main__":
     unittest.main()
