@@ -8550,5 +8550,79 @@ class FunctionDefaultsContinuityV168Tests(unittest.TestCase):
         self.assertFalse(self.verify({"fn": target}, snap))
 
 
+
+class FunctionAnnotationIntegrityV169Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_function_annotations_accepted(self):
+        def target(value: int = 169) -> str:
+            return str(value)
+        snap = self.freeze({"function": target})
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify({"function": target}, snap))
+
+    def test_reassigned_annotation_dictionary_rejected(self):
+        def target(value: int):
+            return value
+        snap = self.freeze({"fn": target})
+        target.__annotations__ = {"value": str}
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_inplace_annotation_change_rejected(self):
+        def target(value: int):
+            return value
+        snap = self.freeze({"fn": target})
+        target.__annotations__["value"] = str
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_nested_mutable_annotation_change_rejected(self):
+        def target(value):
+            return value
+        target.__annotations__ = {"value": {"options": ["original"]}}
+        snap = self.freeze({"fn": target})
+        target.__annotations__["value"]["options"].append("changed")
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+    def test_nested_function_annotation_change_rejected(self):
+        def target(value: int):
+            return value
+        payload = {"callbacks": [{"handler": target}]}
+        snap = self.freeze(payload)
+        target.__annotations__["value"] = str
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_opaque_annotation_fails_closed(self):
+        import decimal
+        def target(value):
+            return value
+        target.__annotations__ = {"value": decimal.Decimal("3.14")}
+        self.assertIsNone(self.freeze({"fn": target}))
+
+    def test_annotation_callable_is_not_evaluated(self):
+        class Hostile:
+            def __call__(self):
+                raise AssertionError("annotation invoked")
+        def target(value):
+            return value
+        target.__annotations__ = {"value": Hostile()}
+        self.assertIsNone(self.freeze({"fn": target}))
+
+    def test_code_and_defaults_guards_remain_effective(self):
+        def target(value: int = 1):
+            return value
+        def replacement(value: int = 1):
+            return value + 1
+        snap = self.freeze({"fn": target})
+        target.__defaults__ = (2,)
+        self.assertFalse(self.verify({"fn": target}, snap))
+        target.__defaults__ = (1,)
+        target.__code__ = replacement.__code__
+        self.assertFalse(self.verify({"fn": target}, snap))
+
+
 if __name__ == "__main__":
     unittest.main()
