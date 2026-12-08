@@ -1164,15 +1164,26 @@ def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
     if attributes_snapshot is None:
         raise ValueError("unsafe global callback attributes")
     attributes_graph = snapshot_container_identity_tree(attributes)
-    return (snapshots, graphs, attributes, attributes_snapshot, attributes_graph)
+    # v184: mutable public identity labels can be edited without changing
+    # a referenced callback's code, defaults or attribute dictionary.
+    labels = (
+        callback.__name__, callback.__qualname__,
+        callback.__module__, callback.__doc__,
+    )
+    label_proofs = tuple(freeze_factory_metadata_tree(label) for label in labels)
+    if any(proof is None for proof in label_proofs):
+        raise ValueError("unsafe global callback identity labels")
+    return (snapshots, graphs, attributes, attributes_snapshot,
+            attributes_graph, label_proofs)
 
 
 def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
     """Validate metadata contents without executing the referenced callback."""
     if (type(callback) is not types.FunctionType or type(proof) is not tuple
-            or len(proof) != 5 or type(proof[0]) is not tuple
+            or len(proof) != 6 or type(proof[0]) is not tuple
             or type(proof[1]) is not tuple
-            or len(proof[0]) != 3 or len(proof[1]) != 3):
+            or len(proof[0]) != 3 or len(proof[1]) != 3
+            or type(proof[5]) is not tuple or len(proof[5]) != 4):
         return False
     channels = (
         callback.__defaults__, callback.__kwdefaults__,
@@ -1188,6 +1199,12 @@ def verify_global_callback_metadata_tree(callback: object, proof: object) -> boo
         and attributes is proof[2]
         and verify_factory_metadata_tree(attributes, proof[3])
         and verify_container_identity_tree(attributes, proof[4])
+        and all(
+            verify_factory_metadata_tree(value, saved)
+            for value, saved in zip(
+                (callback.__name__, callback.__qualname__,
+                 callback.__module__, callback.__doc__), proof[5])
+        )
     )
 
 
