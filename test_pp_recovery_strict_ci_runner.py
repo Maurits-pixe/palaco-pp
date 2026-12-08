@@ -14504,5 +14504,113 @@ class TripleLineageReaderV237Tests(unittest.TestCase):
                 self.assertIs(first.call_args.args[0], third.call_args.args[0])
 
 
+class TripleLineageFenceV238Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = TripleLineageWriterV237Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.old = self.fixture.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V234_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V238_FENCE_SQL:
+                    target.execute(sql)
+                self.new = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+
+    def migrate(self, **changes):
+        old = self.fixture.args
+        args = dict(database=self.store.database, fence_schema_digest=self.old,
+                    successor_schema_digest=self.new, previous_schema_digest=old["previous_schema_digest"],
+                    receipt_schema_digest=old["receipt_schema_digest"], epoch_schema_digest=old["epoch_schema_digest"],
+                    initial_registry=old["initial_registry"], initial_digest=old["initial_digest"],
+                    initial_generation=old["initial_generation"], expected_final_generation=old["previous_generation"],
+                    expected_final_digest=old["previous_digest"], expected_registry_id=old["expected_registry_id"],
+                    governance_pins=old["expected_governance_digests"],
+                    migration_generation=old["migration_generation"], migration_digest=old["migration_digest"],
+                    epoch_generation=old["epoch_generation"], epoch_digest=old["epoch_digest"],
+                    fence_generation=old["fence_generation"], fence_digest=old["fence_digest"])
+        return self.runner.migrate_triple_lineage_writer_fence(**dict(args, **changes))
+
+    def advance(self, **changes):
+        args = dict(self.fixture.args, expected_schema_digest=self.new, fence_schema_digest=self.old)
+        return self.runner.advance_triple_lineage_fenced_checkpoint(**dict(args, **changes))
+
+    def test_migration_and_advance_preserve_all_receipts(self):
+        before = self.fixture.receipts()
+        self.assertTrue(self.migrate())
+        self.assertTrue(self.advance())
+        self.assertEqual(self.store.head(), 3)
+        self.assertEqual(self.fixture.receipts(), before)
+
+    def test_old_triple_lineage_writer_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.fixture.advance(expected_schema_digest=self.new))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_old_dual_lineage_writer_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.fixture.fixture.fixture.advance(expected_schema_digest=self.new))
+
+    def test_old_connection_capability_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertTrue(self.migrate())
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.create_function("pp_v234_writer", 0, lambda: 1)
+            with self.assertRaises(sqlite3.Error):
+                db.execute("UPDATE pp_governance_checkpoint_v218 SET generation=9")
+        self.assertEqual(self.store.head(), 2)
+
+    def test_unmigrated_store_denies_new_writer(self):
+        self.assertFalse(self.advance())
+
+    def test_bad_target_pin_rolls_back(self):
+        before = self.fixture.receipts()
+        self.assertFalse(self.migrate(successor_schema_digest=bytes(32)))
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertTrue(self.fixture.advance())
+
+    def test_bad_fence_anchor_denies_migration(self):
+        self.assertFalse(self.migrate(fence_digest=bytes(32)))
+        self.assertTrue(self.fixture.advance())
+
+    def test_repeat_migration_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.migrate())
+
+    def test_migration_postcheck_failure_rolls_back(self):
+        with patch.object(self.runner, "_v236_fence_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.migrate())
+        self.assertTrue(self.fixture.advance())
+
+    def test_writer_postcheck_failure_rolls_back(self):
+        self.assertTrue(self.migrate())
+        before = self.fixture.receipts()
+        with patch.object(self.runner, "_v236_fence_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_wrong_historical_schema_pin_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.advance(fence_schema_digest=bytes(32)))
+
+    def test_concurrent_new_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertTrue(self.migrate())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+
 if __name__ == "__main__":
     unittest.main()
