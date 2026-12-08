@@ -14612,5 +14612,127 @@ class TripleLineageFenceV238Tests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), [False, True])
 
 
+class SignedTripleFenceSuccessionV239Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = TripleLineageReaderV237Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.gov = self.fixture.fixture.fixture.gov
+        self.args = dict(self.fixture.args)
+        source_pin = self.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.args["database"])) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V234_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V238_FENCE_SQL:
+                    target.execute(sql)
+                target_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        self.assertTrue(self.runner.migrate_triple_lineage_writer_fence(
+            self.args["database"], source_pin, target_pin,
+            previous_schema_digest=self.args["previous_schema_digest"],
+            receipt_schema_digest=self.args["receipt_schema_digest"],
+            epoch_schema_digest=self.args["epoch_schema_digest"],
+            initial_registry=self.args["initial_registry"], initial_digest=self.args["initial_digest"],
+            initial_generation=self.args["initial_generation"],
+            expected_final_generation=self.args["expected_generation"],
+            expected_final_digest=self.args["expected_registry_digest"],
+            expected_registry_id=self.args["expected_registry_id"],
+            governance_pins=self.args["governance_pins"],
+            migration_generation=self.args["migration_generation"],
+            migration_digest=self.args["migration_digest"],
+            epoch_generation=self.args["epoch_generation"], epoch_digest=self.args["epoch_digest"],
+            fence_generation=self.args["fence_generation"], fence_digest=self.args["fence_digest"]))
+        self.args.update(fence_schema_digest=source_pin, expected_schema_digest=target_pin,
+                         succession_generation=self.args["expected_generation"],
+                         succession_digest=self.args["expected_registry_digest"],
+                         succession_keys=self.gov.public)
+        self.args["succession_signatures"] = self.sign()
+
+    def sign(self, **changes):
+        args = dict(self.args, **changes)
+        record = {"schema": "palaco-pp-triple-lineage-fence-v1",
+                  "source_fence": 234, "target_fence": 238,
+                  "registry_id": args["expected_registry_id"],
+                  "generation": args["succession_generation"],
+                  "checkpoint_sha256": args["succession_digest"].hex(),
+                  "migration_generation": args["migration_generation"],
+                  "migration_sha256": args["migration_digest"].hex(),
+                  "epoch_generation": args["epoch_generation"],
+                  "epoch_sha256": args["epoch_digest"].hex(),
+                  "fence_generation": args["fence_generation"],
+                  "fence_sha256": args["fence_digest"].hex(),
+                  "source_schema_sha256": args["fence_schema_digest"].hex(),
+                  "target_schema_sha256": args["expected_schema_digest"].hex(),
+                  "governance_sha256": sorted(p.hex() for p in args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:TRIPLE-LINEAGE-FENCE:v1\x00" + self.gov.encode(record)
+        return tuple(k.sign(message) for k in self.gov.keys)
+
+    def check(self, **changes):
+        return self.runner.verify_triple_fence_succession_external_evidence(**dict(self.args, **changes))
+
+    def test_valid_succession_and_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_old_reader_denies_new_fence(self):
+        self.assertFalse(self.fixture.check(expected_schema_digest=self.args["expected_schema_digest"]))
+
+    def test_missing_signature_denied(self):
+        self.assertFalse(self.check(succession_signatures=self.args["succession_signatures"][:1]))
+
+    def test_either_invalid_signature_denied(self):
+        a, b = self.args["succession_signatures"]
+        self.assertFalse(self.check(succession_signatures=(bytes(64), b)))
+        self.assertFalse(self.check(succession_signatures=(a, bytes(64))))
+
+    def test_duplicate_governance_key_denied(self):
+        self.assertFalse(self.check(succession_keys=(self.gov.public[0],) * 2))
+
+    def test_source_schema_binding(self):
+        self.assertFalse(self.check(fence_schema_digest=bytes(32)))
+
+    def test_target_schema_binding(self):
+        self.assertFalse(self.check(expected_schema_digest=bytes(32)))
+
+    def test_migration_digest_binding(self):
+        self.assertFalse(self.check(migration_digest=bytes(32)))
+
+    def test_epoch_digest_binding(self):
+        self.assertFalse(self.check(epoch_digest=bytes(32)))
+
+    def test_fence_digest_binding(self):
+        self.assertFalse(self.check(fence_digest=bytes(32)))
+
+    def test_signed_wrong_succession_checkpoint_denied(self):
+        changes = dict(succession_digest=bytes(32))
+        self.assertFalse(self.check(**changes, succession_signatures=self.sign(**changes)))
+
+    def test_signed_future_succession_denied(self):
+        changes = dict(succession_generation=self.args["expected_generation"] + 1)
+        self.assertFalse(self.check(**changes, succession_signatures=self.sign(**changes)))
+
+    def test_signed_succession_before_fence_denied(self):
+        changes = dict(succession_generation=self.args["fence_generation"] - 1)
+        self.assertFalse(self.check(**changes, succession_signatures=self.sign(**changes)))
+
+    def test_missing_third_receipt_denied(self):
+        with patch.object(self.runner, "_v236_fence_receipt_locked", return_value=False):
+            self.assertFalse(self.check())
+
+    def test_invalid_evidence_denied(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_failed_succession_precedes_evidence(self):
+        with patch.object(self.runner, "verify_registered_external_evidence") as verify:
+            self.assertFalse(self.check(succession_signatures=(bytes(64), bytes(64))))
+            verify.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
