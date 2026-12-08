@@ -10495,11 +10495,102 @@ class OneHopDependencyAttributeIntegrityV190Tests(unittest.TestCase):
             return 190
         dependency.flags = [190]
         proof = self.snapshot_dependency(dependency)
-        self.assertEqual(len(proof), 5)
+        self.assertEqual(len(proof), 6)
         self.assertTrue(self.verify_dependency(dependency, proof))
         self.assertFalse(self.verify_dependency(dependency, proof[:2]))
         forged = (*proof[:2], dict(vars(dependency)), *proof[3:])
         self.assertFalse(self.verify_dependency(dependency, forged))
+
+
+class OneHopDependencyIdentityLabelsV191Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_one_hop_dependency_metadata,
+            verify_one_hop_dependency_metadata)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_dependency = snapshot_one_hop_dependency_metadata
+        self.verify_dependency = verify_one_hop_dependency_metadata
+
+    @staticmethod
+    def referencing(dependency):
+        namespace = {"DEPENDENCY": dependency}
+        exec("def callback(): return DEPENDENCY()", namespace)
+        callback = namespace["callback"]
+        outer = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", outer)
+        return outer["target"]
+
+    def test_unchanged_one_hop_labels_accepted(self):
+        def dependency():
+            """original"""
+            return 191
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_name_change_rejected(self):
+        def dependency():
+            return 191
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.__name__ = "redirected"
+        self.assertFalse(self.verify(target, proof))
+
+    def test_qualname_change_rejected(self):
+        def dependency():
+            return 191
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.__qualname__ = "Spoofed.dependency"
+        self.assertFalse(self.verify(target, proof))
+
+    def test_module_change_rejected(self):
+        def dependency():
+            return 191
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.__module__ = "other.namespace"
+        self.assertFalse(self.verify(target, proof))
+
+    def test_doc_change_rejected_in_nested_metadata(self):
+        def dependency():
+            """original"""
+            return 191
+        target = self.referencing(dependency)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        dependency.__doc__ = "rewritten"
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_unsupported_identity_label_fails_closed(self):
+        import decimal
+        def dependency():
+            return 191
+        dependency.__doc__ = decimal.Decimal("1.91")
+        target = self.referencing(dependency)
+        self.assertIsNone(self.freeze(target))
+
+    def test_legacy_and_forged_one_hop_label_proofs_rejected(self):
+        def dependency():
+            return 191
+        proof = self.snapshot_dependency(dependency)
+        self.assertEqual(len(proof), 6)
+        self.assertTrue(self.verify_dependency(dependency, proof))
+        self.assertFalse(self.verify_dependency(dependency, proof[:5]))
+        forged = (*proof[:5], proof[5][:3])
+        self.assertFalse(self.verify_dependency(dependency, forged))
+
+    def test_existing_attribute_protection_retained(self):
+        def dependency():
+            return 191
+        dependency.flags = {"active": [True]}
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.flags["active"].append(False)
+        self.assertFalse(self.verify(target, proof))
 
 if __name__ == "__main__":
     unittest.main()
