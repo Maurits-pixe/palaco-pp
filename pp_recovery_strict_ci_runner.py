@@ -1169,6 +1169,8 @@ def snapshot_leaf_nested_containers(value, budget, active, depth=0):
         if len(children) != count or len(value) != count:
             raise ValueError("leaf container changed during snapshot")
         return (value, tuple(children))
+    except RuntimeError as exc:
+        raise ValueError("leaf container changed during snapshot") from exc
     finally:
         active.remove(id(value))
 
@@ -1227,8 +1229,9 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
     for name in names:
         present = name in namespace
         fallback = not present and name in builtin_namespace
-        value = namespace.get(name) if present else (
-            builtin_namespace.get(name) if fallback else None)
+        global_value = namespace.get(name) if present else None
+        builtin_value = builtin_namespace.get(name) if fallback else None
+        value = global_value if present else builtin_value
         # Derive shallow evidence from the bounded nested snapshot; do not
         # independently copy the same mutable container a second time.
         nested = snapshot_leaf_nested_containers(value, nested_budget, set())
@@ -1238,10 +1241,13 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
             list_proof = tuple(child[0] for child in nested[1])
         elif type(value) is dict:
             dict_proof = tuple((child[0], child[1]) for child in nested[1])
-        entries.append((name, present, namespace.get(name), fallback,
-                        builtin_namespace.get(name) if fallback else None,
+        entries.append((name, present, global_value, fallback,
+                        builtin_value,
                         list_proof, dict_proof, nested))
-    return (namespace, tuple(entries), builtin_namespace, code, dependency)
+    proof = (namespace, tuple(entries), builtin_namespace, code, dependency)
+    if not verify_leaf_global_bindings(dependency, proof):
+        raise ValueError("leaf bindings changed during snapshot")
+    return proof
 
 
 def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
