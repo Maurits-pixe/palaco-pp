@@ -8764,7 +8764,7 @@ class NestedClosureCellIntegrityV171Tests(unittest.TestCase):
         self.assertIsNotNone(snapshot)
         substituted = ("function_closure", types.FunctionType,
                        (*snapshot[2][:-1],
-                        ((other.__closure__[0], snapshot[2][-1][0][1]),)))
+                        ((original.__code__.co_freevars[0], other.__closure__[0], snapshot[2][-1][0][2]),)))
         self.assertFalse(self.verify(original, substituted))
         self.assertTrue(self.verify(original, snapshot))
 
@@ -8789,6 +8789,86 @@ class NestedClosureCellIntegrityV171Tests(unittest.TestCase):
         target.label = "unsafe"
         self.assertFalse(self.verify(target, snapshot))
 
+
+
+class ClosureBindingCardinalityV172Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            verify_function_closure_cells)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.verify_cells = verify_function_closure_cells
+
+    def test_one_freevar_binding_accepted(self):
+        label = "safe"
+        def target():
+            return label
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_two_distinct_freevars_accepted(self):
+        left, right = 1, 2
+        def target():
+            return left + right
+        proof = self.freeze({"nested": target})
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify({"nested": target}, proof))
+
+    def test_forged_binding_name_rejected(self):
+        item = 172
+        def target():
+            return item
+        proof = self.freeze(target)
+        original = proof[2][-1][0]
+        forged = ("not_item", original[1], original[2])
+        modified = (proof[0], proof[1], (*proof[2][:-1], (forged,)))
+        self.assertFalse(self.verify(target, modified))
+
+    def test_reordered_freevar_names_rejected(self):
+        first, second = 1, 2
+        def target():
+            return first + second
+        proof = self.freeze(target)
+        entries = proof[2][-1]
+        forged = (proof[0], proof[1],
+                  (*proof[2][:-1], tuple(reversed(entries))))
+        self.assertFalse(self.verify(target, forged))
+
+    def test_aliasing_two_cells_rejected(self):
+        first, second = 1, 2
+        def target():
+            return first + second
+        cells = target.__closure__
+        entries = self.freeze(target)[2][-1]
+        self.assertFalse(self.verify_cells(
+            (cells[0], cells[0]), target.__code__.co_freevars,
+            (entries[0], entries[0])))
+
+    def test_cardinality_mismatch_rejected(self):
+        item = 172
+        def target():
+            return item
+        proof = self.freeze(target)
+        self.assertFalse(self.verify_cells(
+            target.__closure__, ("item", "other"), proof[2][-1]))
+
+    def test_no_closure_still_accepted(self):
+        def target(value=172):
+            return value
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_existing_mutation_guard_remains_effective(self):
+        items = [172]
+        def target():
+            return items
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        items.append(173)
+        self.assertFalse(self.verify(target, proof))
 
 if __name__ == "__main__":
     unittest.main()
