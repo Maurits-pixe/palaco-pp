@@ -9801,7 +9801,7 @@ class GlobalCallbackAttributeDictionaryV183Tests(unittest.TestCase):
             return 183
         callback.settings = [183]
         proof = self.snapshot_callback(callback)
-        self.assertEqual(len(proof), 7)
+        self.assertEqual(len(proof), 8)
         self.assertTrue(self.verify_callback(callback, proof))
         self.assertFalse(self.verify_callback(callback, proof[:2]))
         forged = (*proof[:2], dict(vars(callback)), *proof[3:])
@@ -9888,7 +9888,7 @@ class GlobalCallbackIdentityLabelsV184Tests(unittest.TestCase):
         def callback():
             return 184
         proof = self.snapshot_callback(callback)
-        self.assertEqual(len(proof), 7)
+        self.assertEqual(len(proof), 8)
         self.assertTrue(self.verify_callback(callback, proof))
         self.assertFalse(self.verify_callback(callback, proof[:5]))
         forged = (*proof[:5], proof[5][:3])
@@ -9975,11 +9975,11 @@ class GlobalCallbackClosureContinuityV185Tests(unittest.TestCase):
             return captured
         target = self.referencing(callback)
         proof = self.snapshot_callback(callback)
-        self.assertEqual(len(proof), 7)
+        self.assertEqual(len(proof), 8)
         self.assertTrue(self.verify_callback(callback, proof))
         self.assertFalse(self.verify_callback(callback, proof[:6]))
         forged_entry = (*proof[6][0][:3], list(captured), proof[6][0][4])
-        forged = (*proof[:6], (forged_entry,))
+        forged = (*proof[:6], (forged_entry,), proof[7])
         self.assertFalse(self.verify_callback(callback, forged))
 
     def test_empty_closure_cell_fails_closed(self):
@@ -9992,6 +9992,102 @@ class GlobalCallbackClosureContinuityV185Tests(unittest.TestCase):
         callback = outer()
         target = self.referencing(callback)
         self.assertIsNone(self.freeze(target))
+
+
+class CallbackOwnGlobalBindingV186Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_global_callback_metadata_tree,
+            verify_global_callback_metadata_tree,
+            snapshot_callback_own_global_bindings,
+            verify_callback_own_global_bindings)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_callback = snapshot_global_callback_metadata_tree
+        self.verify_callback = verify_global_callback_metadata_tree
+        self.snapshot_globals = snapshot_callback_own_global_bindings
+        self.verify_globals = verify_callback_own_global_bindings
+
+    @staticmethod
+    def referencing(callback):
+        namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", namespace)
+        return namespace["target"]
+
+    @staticmethod
+    def create_callback(namespace):
+        exec("def callback(): return TOKEN", namespace)
+        return namespace["callback"]
+
+    def test_unchanged_callback_global_binding_accepted(self):
+        namespace = {"TOKEN": [186]}
+        callback = self.create_callback(namespace)
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_equal_content_callback_global_rebinding_rejected(self):
+        namespace = {"TOKEN": [186]}
+        callback = self.create_callback(namespace)
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        namespace["TOKEN"] = list(namespace["TOKEN"])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_deleted_callback_global_binding_rejected(self):
+        namespace = {"TOKEN": 186}
+        callback = self.create_callback(namespace)
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        del namespace["TOKEN"]
+        self.assertFalse(self.verify(target, proof))
+
+    def test_new_callback_global_binding_rejected(self):
+        namespace = {}
+        callback = self.create_callback(namespace)
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        namespace["TOKEN"] = 186
+        self.assertFalse(self.verify(target, proof))
+
+    def test_callback_global_rebinding_inside_nested_metadata_rejected(self):
+        namespace = {"TOKEN": {"version": 186}}
+        callback = self.create_callback(namespace)
+        target = self.referencing(callback)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        namespace["TOKEN"] = dict(namespace["TOKEN"])
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_self_referential_global_binding_does_not_recurse(self):
+        namespace = {}
+        callback = self.create_callback(namespace)
+        namespace["TOKEN"] = callback
+        target = self.referencing(callback)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_forged_and_legacy_global_binding_proofs_rejected(self):
+        namespace = {"TOKEN": [186]}
+        callback = self.create_callback(namespace)
+        proof = self.snapshot_callback(callback)
+        self.assertEqual(len(proof), 8)
+        self.assertTrue(self.verify_callback(callback, proof))
+        self.assertFalse(self.verify_callback(callback, proof[:7]))
+        global_proof = proof[7]
+        self.assertFalse(self.verify_globals(callback, (dict(namespace), global_proof[1])))
+        self.assertFalse(self.verify_globals(callback, (namespace, ())))
+
+    def test_callback_global_name_budget_fail_closed(self):
+        namespace = {"TOKEN": 186}
+        callback = self.create_callback(namespace)
+        with self.assertRaises(ValueError):
+            self.snapshot_globals(callback, max_names=0)
+        proof = self.snapshot_globals(callback)
+        self.assertTrue(self.verify_globals(callback, proof))
 
 if __name__ == "__main__":
     unittest.main()
