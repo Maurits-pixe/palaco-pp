@@ -1142,6 +1142,73 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_leaf_nested_containers(value, budget, active, depth=0):
+    """Bounded identity-only tree; never call custom equality or hash."""
+    kind = type(value)
+    if kind is not list and kind is not dict and kind is not tuple:
+        return None
+    if depth > 8 or id(value) in active or len(value) > budget[0]:
+        raise ValueError("invalid or over-budget nested leaf container")
+    active.add(id(value))
+    try:
+        # Charge before copying, and cap iteration even if the object grows.
+        count = len(value)
+        budget[0] -= count
+        source = value.items() if kind is dict else value
+        children = []
+        for item in source:
+            if len(children) >= count:
+                raise ValueError("leaf container changed during snapshot")
+            if kind is dict:
+                key, child = item
+                children.append((key, child,
+                    snapshot_leaf_nested_containers(child, budget, active, depth + 1)))
+            else:
+                children.append((item,
+                    snapshot_leaf_nested_containers(item, budget, active, depth + 1)))
+        if len(children) != count or len(value) != count:
+            raise ValueError("leaf container changed during snapshot")
+        return (value, tuple(children))
+    finally:
+        active.remove(id(value))
+
+
+def verify_leaf_nested_containers(value, proof, budget, active, depth=0):
+    kind = type(value)
+    if kind is not list and kind is not dict and kind is not tuple:
+        return proof is None
+    if (depth > 8 or id(value) in active or type(proof) is not tuple
+            or len(proof) != 2 or proof[0] is not value
+            or type(proof[1]) is not tuple or len(proof[1]) != len(value)
+            or len(proof[1]) > budget[0]):
+        return False
+    budget[0] -= len(proof[1])
+    active.add(id(value))
+    try:
+        source = value.items() if kind is dict else value
+        seen = 0
+        for item, saved in zip(source, proof[1]):
+            seen += 1
+            if type(saved) is not tuple:
+                return False
+            if kind is dict:
+                key, child = item
+                if (len(saved) != 3 or key is not saved[0]
+                        or child is not saved[1]
+                        or not verify_leaf_nested_containers(
+                            child, saved[2], budget, active, depth + 1)):
+                    return False
+            elif (len(saved) != 2 or item is not saved[0]
+                    or not verify_leaf_nested_containers(
+                        item, saved[1], budget, active, depth + 1)):
+                return False
+        return seen == len(proof[1]) == len(value)
+    except RuntimeError:
+        return False
+    finally:
+        active.remove(id(value))
+
+
 def snapshot_leaf_global_bindings(dependency: object) -> tuple:
     """Bind bounded leaf globals and effective builtins without traversal."""
     if type(dependency) is not types.FunctionType:
@@ -1157,6 +1224,7 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
         raise ValueError("invalid leaf global names or namespace")
     entries = []
     remaining_container_items = 256
+    nested_budget = [256]
     for name in names:
         present = name in namespace
         fallback = not present and name in builtin_namespace
@@ -1180,7 +1248,8 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
                 raise ValueError("leaf dictionary evidence budget exceeded")
         entries.append((name, present, namespace.get(name), fallback,
                         builtin_namespace.get(name) if fallback else None,
-                        list_proof, dict_proof))
+                        list_proof, dict_proof,
+                        snapshot_leaf_nested_containers(value, nested_budget, set())))
     return (namespace, tuple(entries), builtin_namespace, code, dependency)
 
 
@@ -1204,10 +1273,11 @@ def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
             or len(set(names)) != len(names)):
         return False
     remaining_container_items = 256
+    nested_budget = [256]
     for name, entry in zip(names, proof[1]):
         present = name in namespace
         fallback = not present and name in builtin_namespace
-        if (type(entry) is not tuple or len(entry) != 7
+        if (type(entry) is not tuple or len(entry) != 8
                 or type(entry[0]) is not str or entry[0] != name
                 or type(entry[1]) is not bool or present is not entry[1]
                 or namespace.get(name) is not entry[2]
@@ -1245,6 +1315,8 @@ def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
                 return False
             remaining_container_items -= len(saved_dict)
         elif saved_dict is not None:
+            return False
+        if not verify_leaf_nested_containers(value, entry[7], nested_budget, set()):
             return False
     return True
 
