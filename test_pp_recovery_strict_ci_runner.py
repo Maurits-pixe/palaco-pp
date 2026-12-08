@@ -8960,7 +8960,9 @@ class FunctionMetadataContainerIdentityV174Tests(unittest.TestCase):
         def target(value=174):
             return value
         proof = self.freeze(target)
-        target.__defaults__ = (174,)
+        replacement = tuple([174])  # force a distinct tuple, not interned constant
+        self.assertIsNot(replacement, target.__defaults__)
+        target.__defaults__ = replacement
         self.assertFalse(self.verify(target, proof))
 
     def test_equal_content_keyword_defaults_replacement_rejected(self):
