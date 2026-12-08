@@ -14097,5 +14097,120 @@ class DualLineageFenceV234Tests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), [False, True])
 
 
+class SignedFenceSuccessionV235Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = DualLineageReaderV233Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.gov = self.fixture.fixture.gov
+        self.args = dict(self.fixture.args)
+        source_pin = self.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.args["database"])) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V230_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V234_FENCE_SQL:
+                    target.execute(sql)
+                target_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        self.assertTrue(self.runner.migrate_dual_lineage_writer_fence(
+            self.args["database"], source_pin, target_pin,
+            previous_schema_digest=self.args["previous_schema_digest"],
+            receipt_schema_digest=self.args["receipt_schema_digest"],
+            initial_registry=self.args["initial_registry"], initial_digest=self.args["initial_digest"],
+            initial_generation=self.args["initial_generation"],
+            expected_final_generation=self.args["expected_generation"],
+            expected_final_digest=self.args["expected_registry_digest"],
+            expected_registry_id=self.args["expected_registry_id"],
+            governance_pins=self.args["governance_pins"],
+            migration_generation=self.args["migration_generation"],
+            migration_digest=self.args["migration_digest"],
+            epoch_generation=self.args["epoch_generation"], epoch_digest=self.args["epoch_digest"]))
+        self.args.update(epoch_schema_digest=source_pin, expected_schema_digest=target_pin,
+                         fence_generation=self.args["expected_generation"],
+                         fence_digest=self.args["expected_registry_digest"],
+                         fence_keys=self.gov.public)
+        self.args["fence_signatures"] = self.sign()
+
+    def sign(self, **changes):
+        args = dict(self.args, **changes)
+        record = {"schema": "palaco-pp-dual-lineage-fence-v1",
+                  "source_fence": 230, "target_fence": 234,
+                  "registry_id": args["expected_registry_id"],
+                  "generation": args["fence_generation"],
+                  "checkpoint_sha256": args["fence_digest"].hex(),
+                  "migration_generation": args["migration_generation"],
+                  "migration_sha256": args["migration_digest"].hex(),
+                  "epoch_generation": args["epoch_generation"],
+                  "epoch_sha256": args["epoch_digest"].hex(),
+                  "source_schema_sha256": args["epoch_schema_digest"].hex(),
+                  "target_schema_sha256": args["expected_schema_digest"].hex(),
+                  "governance_sha256": sorted(p.hex() for p in args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:DUAL-LINEAGE-FENCE:v1\x00" + self.gov.encode(record)
+        return tuple(k.sign(message) for k in self.gov.keys)
+
+    def check(self, **changes):
+        return self.runner.verify_fence_succession_external_evidence(**dict(self.args, **changes))
+
+    def test_valid_fence_and_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_old_reader_denies_new_fence(self):
+        self.assertFalse(self.fixture.check(expected_schema_digest=self.args["expected_schema_digest"]))
+
+    def test_missing_signature_denied(self):
+        self.assertFalse(self.check(fence_signatures=self.args["fence_signatures"][:1]))
+
+    def test_either_invalid_signature_denied(self):
+        a, b = self.args["fence_signatures"]
+        self.assertFalse(self.check(fence_signatures=(bytes(64), b)))
+        self.assertFalse(self.check(fence_signatures=(a, bytes(64))))
+
+    def test_duplicate_governance_key_denied(self):
+        self.assertFalse(self.check(fence_keys=(self.gov.public[0],) * 2))
+
+    def test_source_schema_binding(self):
+        self.assertFalse(self.check(epoch_schema_digest=bytes(32)))
+
+    def test_target_schema_binding(self):
+        self.assertFalse(self.check(expected_schema_digest=bytes(32)))
+
+    def test_migration_digest_binding(self):
+        self.assertFalse(self.check(migration_digest=bytes(32)))
+
+    def test_epoch_digest_binding(self):
+        self.assertFalse(self.check(epoch_digest=bytes(32)))
+
+    def test_signed_wrong_fence_checkpoint_denied(self):
+        changes = dict(fence_digest=bytes(32))
+        self.assertFalse(self.check(**changes, fence_signatures=self.sign(**changes)))
+
+    def test_signed_future_fence_denied(self):
+        changes = dict(fence_generation=self.args["expected_generation"] + 1)
+        self.assertFalse(self.check(**changes, fence_signatures=self.sign(**changes)))
+
+    def test_signed_fence_before_epoch_denied(self):
+        changes = dict(fence_generation=self.args["epoch_generation"] - 1)
+        self.assertFalse(self.check(**changes, fence_signatures=self.sign(**changes)))
+
+    def test_missing_fence_trigger_denied(self):
+        self.fixture.fixture.sql("DROP TRIGGER pp_v234_head_update")
+        self.assertFalse(self.check())
+
+    def test_missing_epoch_receipt_denied(self):
+        self.fixture.fixture.sql("DROP TRIGGER pp_v232_epoch_delete")
+        self.fixture.fixture.sql("DELETE FROM pp_epoch_receipt_v232")
+        self.assertFalse(self.check())
+
+    def test_invalid_evidence_denied(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+
 if __name__ == "__main__":
     unittest.main()
