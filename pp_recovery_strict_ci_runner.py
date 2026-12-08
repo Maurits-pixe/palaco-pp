@@ -1142,6 +1142,37 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_global_callback_closure(callback: object) -> tuple | None:
+    """Bind the exact closure cells, captured objects and bounded content."""
+    if type(callback) is not types.FunctionType:
+        raise ValueError("callback must be an exact Python function")
+    names = callback.__code__.co_freevars
+    cells = callback.__closure__
+    if (type(names) is not tuple
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)
+            or (cells is None and bool(names))):
+        raise ValueError("invalid callback closure names")
+    if cells is None:
+        return None
+    if (type(cells) is not tuple or len(cells) != len(names)
+            or len({id(cell) for cell in cells}) != len(cells)):
+        raise ValueError("invalid callback closure cells")
+    result = []
+    for name, cell in zip(names, cells):
+        if type(cell) is not types.CellType:
+            raise ValueError("invalid closure cell type")
+        captured = cell.cell_contents
+        structure = freeze_factory_metadata_tree(captured)
+        if structure is None:
+            raise ValueError("unsupported captured callback metadata")
+        result.append((
+            name, cell, structure, captured,
+            snapshot_container_identity_tree(captured),
+        ))
+    return tuple(result)
+
+
 def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
     """Freeze three execution-metadata channels of an exact Python function."""
     if type(callback) is not types.FunctionType:
@@ -1174,13 +1205,14 @@ def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
     if any(proof is None for proof in label_proofs):
         raise ValueError("unsafe global callback identity labels")
     return (snapshots, graphs, attributes, attributes_snapshot,
-            attributes_graph, label_proofs)
+            attributes_graph, label_proofs,
+            snapshot_global_callback_closure(callback))
 
 
 def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
     """Validate metadata contents without executing the referenced callback."""
     if (type(callback) is not types.FunctionType or type(proof) is not tuple
-            or len(proof) != 6 or type(proof[0]) is not tuple
+            or len(proof) != 7 or type(proof[0]) is not tuple
             or type(proof[1]) is not tuple
             or len(proof[0]) != 3 or len(proof[1]) != 3
             or type(proof[5]) is not tuple or len(proof[5]) != 4):
@@ -1205,6 +1237,8 @@ def verify_global_callback_metadata_tree(callback: object, proof: object) -> boo
                 (callback.__name__, callback.__qualname__,
                  callback.__module__, callback.__doc__), proof[5])
         )
+        and verify_function_closure_cells(
+            callback.__closure__, callback.__code__.co_freevars, proof[6])
     )
 
 
