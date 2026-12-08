@@ -59,6 +59,27 @@ from pathlib import Path
 
 from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT, audit_security_inventory
 
+# v211: externally supplied reference digest; never an authorization decision.
+def verify_external_integrity_evidence(
+    artifact: bytes, expected_digest: bytes, *, max_bytes: int = 16 * 1024 * 1024
+) -> bool:
+    """Compare exact artifact bytes against an independently provisioned SHA-256.
+
+    The caller must establish the provenance of the reference outside this
+    process. A matching digest proves neither signer identity nor authorization.
+    No filesystem, network or key discovery is performed here.
+    """
+    if (type(artifact) is not bytes or type(expected_digest) is not bytes
+            or type(max_bytes) is not int or not 1 <= max_bytes <= 16 * 1024 * 1024
+            or not 1 <= len(artifact) <= max_bytes or len(expected_digest) != 32):
+        return False
+    try:
+        return hmac.compare_digest(hashlib.sha256(artifact).digest(),
+                                   expected_digest) is True
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
