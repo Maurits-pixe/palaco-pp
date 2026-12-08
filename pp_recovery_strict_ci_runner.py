@@ -825,6 +825,75 @@ def advance_fenced_governance_checkpoint(
         return False
 
 
+# v223: exact catalog contract, independently pinned by a trusted caller.
+def _v223_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 33").fetchall()
+    if not 1 <= len(rows) <= 32:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+
+def attest_governance_storage_schema(
+    database: str, expected_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Check exact catalog, writer fence and replay in one read-only snapshot.
+
+    Expected digest and history anchors must come from an independently
+    authenticated reference, not from the database under examination.
+    This is not a signed attestation or a live authorization lease.
+    """
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            manifest = _v223_storage_schema_manifest(connection)
+            if verify_external_integrity_evidence(
+                    manifest, expected_schema_digest, max_bytes=65536) is not True:
+                return False
+            if _v222_fence_intact(connection) is not True:
+                return False
+            if connection.execute(
+                    "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                    ).fetchall() != [(expected_registry_id,)]:
+                return False
+            if connection.execute(
+                    "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                    (expected_registry_id,)).fetchone() is not None:
+                return False
+            return _v222_audit_locked(
+                connection, expected_registry_id, initial_registry, initial_digest,
+                initial_generation, expected_final_generation, expected_final_digest,
+                governance_pins) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
