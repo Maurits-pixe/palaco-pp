@@ -9100,5 +9100,86 @@ class ClosureContentIdentityV175Tests(unittest.TestCase):
         self.assertIsNotNone(snapshot)
         self.assertTrue(self.verify(target, snapshot))
 
+
+class NestedClosureContainerGraphV176Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_container_identity_tree, verify_container_identity_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_graph = snapshot_container_identity_tree
+        self.verify_graph = verify_container_identity_tree
+
+    def test_unchanged_nested_containers_accepted(self):
+        data = {"rows": [[176], {"ok": True}]}
+        def target():
+            return data
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(target, snap))
+
+    def test_nested_list_replacement_equal_content_rejected(self):
+        data = {"rows": [[176]]}
+        def target():
+            return data
+        snap = self.freeze(target)
+        data["rows"][0] = list(data["rows"][0])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_nested_dictionary_replacement_equal_content_rejected(self):
+        data = [{"ok": 176}]
+        def target():
+            return data
+        snap = self.freeze(target)
+        data[0] = dict(data[0])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_nested_tuple_replacement_equal_content_rejected(self):
+        data = [([176],)]
+        def target():
+            return data
+        snap = self.freeze(target)
+        data[0] = tuple([data[0][0]])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_shared_nested_alias_split_rejected(self):
+        shared = [176]
+        data = {"first": shared, "second": shared}
+        def target():
+            return data
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        data["second"] = list(shared)
+        self.assertFalse(self.verify(target, snap))
+
+    def test_inplace_scalar_mutation_still_rejected(self):
+        data = {"values": [176]}
+        def target():
+            return data
+        snap = self.freeze(target)
+        data["values"][0] = 177
+        self.assertFalse(self.verify(target, snap))
+
+    def test_invalid_identity_proof_fails_closed(self):
+        data = {"values": [176]}
+        proof = self.snapshot_graph(data)
+        self.assertTrue(self.verify_graph(data, proof))
+        forged = (dict, dict(data), proof[2])
+        self.assertFalse(self.verify_graph(data, forged))
+        self.assertFalse(self.verify_graph(data, (dict, data, ())))
+
+    def test_cycle_and_budget_fail_closed(self):
+        data = []
+        data.append(data)
+        with self.assertRaises(ValueError):
+            self.snapshot_graph(data)
+        values = [[176], [176]]
+        with self.assertRaises(ValueError):
+            self.snapshot_graph(values, max_nodes=1)
+        proof = self.snapshot_graph(values)
+        self.assertFalse(self.verify_graph(values, proof, max_nodes=1))
+
+
 if __name__ == "__main__":
     unittest.main()
