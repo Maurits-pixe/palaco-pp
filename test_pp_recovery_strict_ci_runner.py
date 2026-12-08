@@ -11273,5 +11273,60 @@ class LeafEvidenceLifecycleV205Tests(unittest.TestCase):
                               return_value=True):
                 self.assertFalse(self.runner.verify_one_hop_dependency_metadata(fn, proof))
 
+
+
+class LeafVerificationGatewayV206Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.fn = LeafListContinuityV198Tests.make_leaf([None])
+        self.proof = runner.snapshot_leaf_global_bindings(self.fn)
+
+    def test_exact_boolean_success(self):
+        self.assertIs(self.runner.verify_leaf_evidence_gateway(
+            self.fn, self.proof), True)
+
+    def test_primary_truthy_nonboolean_rejected_without_coercion(self):
+        class Trap:
+            def __bool__(self):
+                raise AssertionError("unexpected truth coercion")
+        for value in (1, "yes", Trap(), None):
+            with self.subTest(kind=type(value)):
+                with patch.object(self.runner, "verify_leaf_global_bindings",
+                                  return_value=value):
+                    with patch.object(self.runner, "independently_verify_leaf_evidence") as second:
+                        self.assertIs(self.runner.verify_leaf_evidence_gateway(
+                            self.fn, self.proof), False)
+                        second.assert_not_called()
+
+    def test_secondary_truthy_nonboolean_rejected(self):
+        for value in (1, "yes", None):
+            with patch.object(self.runner, "independently_verify_leaf_evidence",
+                              return_value=value):
+                self.assertIs(self.runner.verify_leaf_evidence_gateway(
+                    self.fn, self.proof), False)
+
+    def test_verifier_exceptions_fail_closed(self):
+        for name in ("verify_leaf_global_bindings", "independently_verify_leaf_evidence"):
+            with self.subTest(verifier=name):
+                with patch.object(self.runner, name, side_effect=RuntimeError("test")):
+                    self.assertIs(self.runner.verify_leaf_evidence_gateway(
+                        self.fn, self.proof), False)
+                    with self.assertRaises(ValueError):
+                        self.runner.snapshot_leaf_global_bindings(self.fn)
+
+    def test_dependency_exception_rejected(self):
+        proof = self.runner.snapshot_one_hop_dependency_metadata(self.fn)
+        with patch.object(self.runner, "independently_verify_leaf_evidence",
+                          side_effect=ValueError("test")):
+            self.assertFalse(self.runner.verify_one_hop_dependency_metadata(
+                self.fn, proof))
+
+    def test_process_control_exception_not_swallowed(self):
+        with patch.object(self.runner, "verify_leaf_global_bindings",
+                          side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.runner.verify_leaf_evidence_gateway(self.fn, self.proof)
+
 if __name__ == "__main__":
     unittest.main()
