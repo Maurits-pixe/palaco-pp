@@ -1161,12 +1161,13 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
         fallback = not present and name in builtin_namespace
         entries.append((name, present, namespace.get(name), fallback,
                         builtin_namespace.get(name) if fallback else None))
-    return (namespace, tuple(entries), builtin_namespace, code)
+    return (namespace, tuple(entries), builtin_namespace, code, dependency)
 
 
 def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
     if (type(dependency) is not types.FunctionType
-            or type(proof) is not tuple or len(proof) != 4
+            or type(proof) is not tuple or len(proof) != 5
+            or proof[4] is not dependency
             or type(proof[0]) is not dict
             or dependency.__globals__ is not proof[0]
             or type(proof[2]) is not dict
