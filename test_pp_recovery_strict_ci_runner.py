@@ -8701,5 +8701,93 @@ class FunctionAttributeDictionaryIntegrityV170Tests(unittest.TestCase):
         self.assertFalse(self.verify({"fn": target}, snapshot))
 
 
+
+class NestedClosureCellIntegrityV171Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_closure_accepted(self):
+        number = 171
+        def target():
+            return number
+        snapshot = self.freeze({"function": target})
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify({"function": target}, snapshot))
+
+    def test_nonlocal_scalar_rebinding_rejected(self):
+        number = 1
+        def target():
+            return number
+        def mutate():
+            nonlocal number
+            number = 2
+        snapshot = self.freeze({"function": target})
+        mutate()
+        self.assertFalse(self.verify({"function": target}, snapshot))
+
+    def test_inplace_list_closure_mutation_rejected(self):
+        entries = [1]
+        def target():
+            return entries
+        snapshot = self.freeze({"fn": target})
+        entries.append(2)
+        self.assertFalse(self.verify({"fn": target}, snapshot))
+
+    def test_nested_closure_dictionary_mutation_rejected(self):
+        settings = {"mode": ["initial"]}
+        def target():
+            return settings
+        payload = {"callbacks": [{"handler": target}]}
+        snapshot = self.freeze(payload)
+        settings["mode"].append("changed")
+        self.assertFalse(self.verify(payload, snapshot))
+
+    def test_unsupported_opaque_closure_rejected(self):
+        import decimal
+        value = decimal.Decimal("1.71")
+        def target():
+            return value
+        self.assertIsNone(self.freeze({"function": target}))
+
+    def test_closure_cell_identity_replacement_rejected(self):
+        import types
+        left = 1
+        right = 1
+        def original():
+            return left
+        def other():
+            return right
+        snapshot = self.freeze({"fn": original})
+        substituted = ("function_closure", types.FunctionType,
+                       (*snapshot[2][:-1],
+                        ((other.__closure__[0], snapshot[2][-1][0][1]),)))
+        self.assertFalse(self.verify(original, substituted))
+        self.assertTrue(self.verify({"fn": original}, snapshot))
+
+    def test_malformed_closure_proof_rejected(self):
+        value = 2
+        def target():
+            return value
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        broken = (snapshot[0], snapshot[1],
+                  (*snapshot[2][:-1], (("bad",),)))
+        self.assertFalse(self.verify(target, broken))
+
+    def test_existing_code_defaults_annotations_and_attributes_retained(self):
+        value = 171
+        def target(arg: int = 1):
+            return value + arg
+        target.label = "safe"
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(target, snapshot))
+        target.label = "unsafe"
+        self.assertFalse(self.verify(target, snapshot))
+
+
 if __name__ == "__main__":
     unittest.main()
