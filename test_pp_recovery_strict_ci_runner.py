@@ -12418,5 +12418,127 @@ class GovernanceJournalV219Tests(unittest.TestCase):
         self.assertEqual(self.reconcile(), "UNKNOWN")
 
 
+class HistoricalGovernanceJournalV220Tests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import pathlib
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.database = str(pathlib.Path(self.temp.name) / "audit.sqlite")
+        self.fixture = DualGovernanceRegistryTransitionV217Tests()
+        self.fixture.setUp()
+        self.args, _ = self.fixture.arguments()
+        self.assertTrue(runner.initialize_governance_checkpoint(
+            self.database, "recovery", self.args["previous"],
+            self.args["previous_digest"], generation=2,
+            governance_pins=self.fixture.pins))
+
+    def advance(self):
+        self.assertTrue(self.runner.advance_governance_checkpoint(
+            **dict(self.args, database=self.database)))
+
+    def audit(self, **changes):
+        args = dict(database=self.database, initial_registry=self.args["previous"],
+                    initial_digest=self.args["previous_digest"], initial_generation=2,
+                    expected_final_generation=3,
+                    expected_final_digest=self.args["successor_digest"],
+                    expected_registry_id="recovery", governance_pins=self.fixture.pins)
+        return self.runner.audit_governance_journal(**dict(args, **changes))
+
+    def sql(self, statement, params=()):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute(statement, params)
+            db.commit()
+
+    def test_valid_journal(self):
+        self.advance()
+        self.assertIs(self.audit(), True)
+
+    def test_empty_bootstrap_chain(self):
+        self.assertTrue(self.audit(expected_final_generation=2,
+                                   expected_final_digest=self.args["previous_digest"]))
+
+    def test_missing_transition(self):
+        self.advance()
+        self.sql("DELETE FROM pp_governance_journal_v219")
+        self.assertFalse(self.audit())
+
+    def test_signature_tampering(self):
+        self.advance()
+        self.sql("UPDATE pp_governance_journal_v219 SET signature_b=?", (bytes(64),))
+        self.assertFalse(self.audit())
+
+    def test_generation_gap(self):
+        self.advance()
+        self.sql("UPDATE pp_governance_journal_v219 SET generation=4")
+        self.assertFalse(self.audit())
+
+    def test_prior_snapshot_tampering(self):
+        self.advance()
+        self.sql("UPDATE pp_governance_journal_v219 SET previous_registry=?", (b"{}",))
+        self.assertFalse(self.audit())
+
+    def test_head_snapshot_tampering(self):
+        self.advance()
+        self.sql("UPDATE pp_governance_checkpoint_v218 SET registry=?", (b"{}",))
+        self.assertFalse(self.audit())
+
+    def test_external_final_anchor_required(self):
+        self.advance()
+        self.assertFalse(self.audit(expected_final_digest=bytes(32)))
+
+    def test_external_initial_anchor_required(self):
+        self.advance()
+        self.assertFalse(self.audit(initial_digest=bytes(32)))
+
+    def test_external_pin_mismatch(self):
+        self.advance()
+        self.assertFalse(self.audit(governance_pins=(bytes(32), self.fixture.pins[1])))
+
+    def test_unexpected_extra_transition(self):
+        self.advance()
+        self.sql("INSERT INTO pp_governance_journal_v219 SELECT registry_id, 4, "
+                 "previous_digest, successor_digest, previous_registry, successor_registry, "
+                 "key_a, key_b, signature_a, signature_b FROM pp_governance_journal_v219")
+        self.assertFalse(self.audit())
+
+    def test_wrong_registry_identity(self):
+        self.advance()
+        self.assertFalse(self.audit(expected_registry_id="other"))
+
+    def test_invalid_bounds(self):
+        self.assertFalse(self.audit(expected_final_generation=4099))
+        self.assertFalse(self.audit(initial_generation=True))
+        self.assertFalse(self.audit(expected_final_generation=1))
+
+    def test_two_consecutive_transitions(self):
+        self.advance()
+        import copy
+        old = copy.deepcopy(self.fixture.new)
+        new = copy.deepcopy(old)
+        new["generation"] = 4
+        old_raw, new_raw = self.fixture.encode(old), self.fixture.encode(new)
+        od = self.fixture.hashlib.sha256(old_raw).digest()
+        nd = self.fixture.hashlib.sha256(new_raw).digest()
+        msg = self.fixture.domain + self.fixture.encode({
+            "schema": "palaco-pp-registry-quorum-v1", "registry_id": "recovery",
+            "governance_sha256": sorted(p.hex() for p in self.fixture.pins),
+            "threshold": 2, "previous_generation": 3, "successor_generation": 4,
+            "previous_sha256": od.hex(), "successor_sha256": nd.hex(),
+        })
+        self.assertTrue(self.runner.advance_governance_checkpoint(
+            self.database, old_raw, new_raw, od, nd,
+            tuple(k.sign(msg) for k in self.fixture.keys),
+            self.fixture.public, self.fixture.pins, previous_generation=3,
+            successor_generation=4, expected_registry_id="recovery"))
+        self.assertTrue(self.audit(expected_final_generation=4, expected_final_digest=nd))
+        self.sql("DELETE FROM pp_governance_journal_v219 WHERE generation=3")
+        self.assertFalse(self.audit(expected_final_generation=4, expected_final_digest=nd))
+
+
 if __name__ == "__main__":
     unittest.main()
