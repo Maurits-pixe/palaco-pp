@@ -12764,5 +12764,87 @@ class StorageWriterFencingV222Tests(unittest.TestCase):
         self.assertFalse(self.install())
 
 
+class StorageSchemaAttestationV223Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = StorageWriterFencingV222Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.assertTrue(self.fixture.install())
+        self.args = dict(
+            database=self.fixture.database,
+            initial_registry=self.fixture.args["previous"],
+            initial_digest=self.fixture.args["previous_digest"],
+            initial_generation=2, expected_final_generation=2,
+            expected_final_digest=self.fixture.args["previous_digest"],
+            expected_registry_id="recovery", governance_pins=self.fixture.fixture.pins)
+        # Synthetic reference captured before tampering; no production trust claim.
+        with closing(sqlite3.connect(self.fixture.database)) as db:
+            manifest = self.runner._v223_storage_schema_manifest(db)
+        self.args["expected_schema_digest"] = hashlib.sha256(manifest).digest()
+
+    def check(self, **changes):
+        return self.runner.attest_governance_storage_schema(**dict(self.args, **changes))
+
+    def test_exact_schema_and_history(self):
+        self.assertIs(self.check(), True)
+
+    def test_wrong_schema_pin(self):
+        self.assertFalse(self.check(expected_schema_digest=bytes(32)))
+
+    def test_missing_trigger(self):
+        self.fixture.sql("DROP TRIGGER pp_v222_head_update")
+        self.assertFalse(self.check())
+
+    def test_extra_table(self):
+        self.fixture.sql("CREATE TABLE unexpected (x INTEGER)")
+        self.assertFalse(self.check())
+
+    def test_extra_index(self):
+        self.fixture.sql("CREATE INDEX unexpected ON pp_governance_checkpoint_v218(generation)")
+        self.assertFalse(self.check())
+
+    def test_extra_trigger(self):
+        self.fixture.sql("CREATE TRIGGER unexpected AFTER UPDATE ON pp_governance_checkpoint_v218 "
+                         "BEGIN SELECT 1; END")
+        self.assertFalse(self.check())
+
+    def test_extra_view(self):
+        self.fixture.sql("CREATE VIEW unexpected AS SELECT 1")
+        self.assertFalse(self.check())
+
+    def test_replaced_trigger(self):
+        self.fixture.sql("DROP TRIGGER pp_v222_head_update")
+        self.fixture.sql("CREATE TRIGGER pp_v222_head_update BEFORE UPDATE "
+                         "ON pp_governance_checkpoint_v218 BEGIN SELECT 1; END")
+        self.assertFalse(self.check())
+
+    def test_wrong_history_anchor(self):
+        self.assertFalse(self.check(expected_final_digest=bytes(32)))
+
+    def test_valid_advance_preserves_schema(self):
+        self.assertTrue(self.fixture.advance())
+        self.assertTrue(self.check(expected_final_generation=3,
+                                   expected_final_digest=self.fixture.args["successor_digest"]))
+
+    def test_missing_fence_even_with_recomputed_pin(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture.sql("DROP TRIGGER pp_v222_head_update")
+        with closing(sqlite3.connect(self.fixture.database)) as db:
+            digest = hashlib.sha256(self.runner._v223_storage_schema_manifest(db)).digest()
+        self.assertFalse(self.check(expected_schema_digest=digest))
+
+    def test_missing_database_does_not_create_file(self):
+        from pathlib import Path
+        missing = str(Path(self.fixture.database).with_name("missing.sqlite"))
+        self.assertFalse(self.check(database=missing))
+        self.assertFalse(Path(missing).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
