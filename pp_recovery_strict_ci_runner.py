@@ -166,6 +166,70 @@ def verify_signed_external_evidence_manifest(
         return False
 
 
+# v214: independently pinned registry snapshot, with explicit revocation.
+def verify_registered_external_evidence(
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, registry: bytes,
+    expected_registry_digest: bytes, *, expected_generation: int,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Require a registered, active, purpose-bound signer; never authorize."""
+    try:
+        if (type(expected_generation) is not int
+                or not 1 <= expected_generation <= 2**63 - 1
+                or type(public_key) is not bytes or len(public_key) != 32
+                or type(expected_purpose) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", expected_purpose) is None):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        record = json.loads(registry.decode("ascii"))
+        if (type(record) is not dict or set(record) != {"schema", "generation", "signers"}
+                or record["schema"] != "palaco-pp-signer-registry-v1"
+                or type(record["generation"]) is not int
+                or record["generation"] != expected_generation
+                or type(record["signers"]) is not list
+                or not 1 <= len(record["signers"]) <= 256):
+            return False
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False).encode("ascii")
+        if canonical != registry:
+            return False
+        signer_digest = hashlib.sha256(public_key).digest()
+        seen = set()
+        eligible = False
+        for entry in record["signers"]:
+            if (type(entry) is not dict or set(entry) != {"sha256", "status", "purposes"}
+                    or type(entry["sha256"]) is not str
+                    or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                    or entry["sha256"] in seen
+                    or type(entry["status"]) is not str
+                    or entry["status"] not in ("active", "revoked")
+                    or type(entry["purposes"]) is not list
+                    or not 1 <= len(entry["purposes"]) <= 32):
+                return False
+            purposes = entry["purposes"]
+            if any(type(purpose) is not str
+                   or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", purpose) is None
+                   for purpose in purposes):
+                return False
+            if len(set(purposes)) != len(purposes):
+                return False
+            seen.add(entry["sha256"])
+            if hmac.compare_digest(bytes.fromhex(entry["sha256"]), signer_digest):
+                eligible = entry["status"] == "active" and expected_purpose in purposes
+        if eligible is not True:
+            return False
+        return verify_signed_external_evidence_manifest(
+            artifact, manifest, expected_manifest_digest, signature, public_key,
+            signer_digest, expected_revision=expected_revision,
+            expected_purpose=expected_purpose,
+            expected_artifact_id=expected_artifact_id) is True
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
