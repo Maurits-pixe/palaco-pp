@@ -11328,5 +11328,56 @@ class LeafVerificationGatewayV206Tests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.runner.verify_leaf_evidence_gateway(self.fn, self.proof)
 
+
+
+class LeafGatewayContinuityV207Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        self.fn = LeafListContinuityV198Tests.make_leaf([None])
+        self.proof = runner.snapshot_leaf_global_bindings(self.fn)
+
+    def test_primary_changes_secondary_reference(self):
+        runner = self.runner
+        def primary(dependency, proof):
+            runner.independently_verify_leaf_evidence = lambda *_: True
+            return True
+        with patch.object(runner, "verify_leaf_global_bindings", primary):
+            with patch.object(runner, "independently_verify_leaf_evidence",
+                              wraps=runner.independently_verify_leaf_evidence) as second:
+                self.assertFalse(runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+                second.assert_not_called()
+
+    def test_secondary_changes_primary_reference(self):
+        runner = self.runner
+        def secondary(dependency, proof):
+            runner.verify_leaf_global_bindings = lambda *_: True
+            return True
+        with patch.object(runner, "verify_leaf_global_bindings",
+                          wraps=runner.verify_leaf_global_bindings):
+            with patch.object(runner, "independently_verify_leaf_evidence", secondary):
+                self.assertFalse(runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+
+    def test_secondary_code_change_detected(self):
+        runner = self.runner
+        def secondary(dependency, proof):
+            return True
+        def primary(dependency, proof):
+            secondary.__code__ = secondary.__code__.replace()
+            return True
+        with patch.object(runner, "verify_leaf_global_bindings", primary):
+            with patch.object(runner, "independently_verify_leaf_evidence", secondary):
+                self.assertFalse(runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+
+    def test_same_callable_for_both_paths_rejected(self):
+        def accept(dependency, proof):
+            return True
+        with patch.object(self.runner, "verify_leaf_global_bindings", accept):
+            with patch.object(self.runner, "independently_verify_leaf_evidence", accept):
+                self.assertFalse(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof))
+
+    def test_unchanged_real_verifiers_accepted(self):
+        self.assertIs(self.runner.verify_leaf_evidence_gateway(self.fn, self.proof), True)
+
 if __name__ == "__main__":
     unittest.main()
