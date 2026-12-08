@@ -1000,13 +1000,19 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                 (name, cell, freeze(cell.cell_contents, depth + 1))
                 for name, cell in zip(freevars, cells)
             )
-            return ("function_closure", kind, (
+            # v173: public function identity labels are independently mutable.
+            # Freeze their exact, bounded values without executing the function.
+            return ("function_identity_metadata", kind, (
                 item, item.__code__,
                 freeze(item.__defaults__, depth + 1),
                 freeze(item.__kwdefaults__, depth + 1),
                 freeze(item.__annotations__, depth + 1),
                 freeze(vars(item), depth + 1),
                 cell_proofs,
+                freeze(item.__name__, depth + 1),
+                freeze(item.__qualname__, depth + 1),
+                freeze(item.__module__, depth + 1),
+                freeze(item.__doc__, depth + 1),
             ))
         if kind in (types.CodeType, type,
                     types.BuiltinFunctionType, types.MethodType,
@@ -1081,16 +1087,21 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     tag, expected_type, saved = snapshot
     if type(value) is not expected_type:
         return False
-    if tag == "function_closure":
+    if tag == "function_identity_metadata":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 7
+                and type(saved) is tuple and len(saved) == 11
                 and saved[0] is value and type(saved[1]) is types.CodeType
                 and value.__code__ is saved[1]
                 and verify_factory_metadata_tree(value.__defaults__, saved[2])
                 and verify_factory_metadata_tree(value.__kwdefaults__, saved[3])
                 and verify_factory_metadata_tree(value.__annotations__, saved[4])
                 and verify_factory_metadata_tree(vars(value), saved[5])
-                and verify_function_closure_cells(value.__closure__, value.__code__.co_freevars, saved[6]))
+                and verify_function_closure_cells(
+                    value.__closure__, value.__code__.co_freevars, saved[6])
+                and verify_factory_metadata_tree(value.__name__, saved[7])
+                and verify_factory_metadata_tree(value.__qualname__, saved[8])
+                and verify_factory_metadata_tree(value.__module__, saved[9])
+                and verify_factory_metadata_tree(value.__doc__, saved[10]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
