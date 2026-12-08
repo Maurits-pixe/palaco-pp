@@ -1303,9 +1303,28 @@ def independently_verify_leaf_evidence(dependency: object, proof: object) -> boo
 def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
     """Require explicit success from both bounded evidence verifiers."""
     try:
-        if verify_leaf_global_bindings(dependency, proof) is not True:
+        primary = verify_leaf_global_bindings
+        secondary = independently_verify_leaf_evidence
+        # Pin code for exact Python functions; other callable references
+        # receive identity-only checks without reading their attributes.
+        if primary is secondary:
             return False
-        return independently_verify_leaf_evidence(dependency, proof) is True
+        primary_is_function = type(primary) is types.FunctionType
+        secondary_is_function = type(secondary) is types.FunctionType
+        primary_code = primary.__code__ if primary_is_function else None
+        secondary_code = secondary.__code__ if secondary_is_function else None
+
+        def unchanged():
+            return (verify_leaf_global_bindings is primary
+                    and independently_verify_leaf_evidence is secondary
+                    and (not primary_is_function or primary.__code__ is primary_code)
+                    and (not secondary_is_function or secondary.__code__ is secondary_code))
+
+        if not unchanged() or primary(dependency, proof) is not True:
+            return False
+        if not unchanged() or secondary(dependency, proof) is not True:
+            return False
+        return unchanged()
     except Exception:
         # Verification errors never confer acceptance. Process-control
         # exceptions (BaseException) deliberately remain outside this gate.
