@@ -632,6 +632,42 @@ def audit_governance_journal(
         return False
 
 
+# v221: gate evidence on a complete audited history and the exact anchored registry.
+def verify_historically_audited_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Require historical replay before evidence verification; never authorize.
+
+    Exact externally pinned registry bytes are used for evidence verification,
+    not a second database read. This is a snapshot verdict, not a live lease.
+    """
+    try:
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if audit_governance_journal(
+                database, initial_registry, initial_digest,
+                initial_generation=initial_generation,
+                expected_final_generation=expected_generation,
+                expected_final_digest=expected_registry_digest,
+                expected_registry_id=expected_registry_id,
+                governance_pins=governance_pins) is not True:
+            return False
+        return verify_registered_external_evidence(
+            artifact, manifest, expected_manifest_digest, signature, public_key,
+            registry, expected_registry_digest,
+            expected_generation=expected_generation,
+            expected_revision=expected_revision, expected_purpose=expected_purpose,
+            expected_artifact_id=expected_artifact_id) is True
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
