@@ -1163,6 +1163,16 @@ def snapshot_callback_own_global_bindings(
             (namespace[name].__code__
              if name in namespace and type(namespace[name]) is types.FunctionType
              else None),
+            # v188: one-hop execution metadata identity, no recursive walk.
+            (namespace[name].__defaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__kwdefaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__annotations__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
         )
         for name in names
     ))
@@ -1185,7 +1195,7 @@ def verify_callback_own_global_bindings(
         return False
     namespace = callback.__globals__
     for name, saved in zip(names, proof[1]):
-        if (type(saved) is not tuple or len(saved) != 4
+        if (type(saved) is not tuple or len(saved) != 7
                 or type(saved[0]) is not str or saved[0] != name
                 or type(saved[1]) is not bool
                 or (name in namespace) is not saved[1]):
@@ -1196,11 +1206,15 @@ def verify_callback_own_global_bindings(
                 return False
             if type(current) is types.FunctionType:
                 if (type(saved[3]) is not types.CodeType
-                        or current.__code__ is not saved[3]):
+                        or current.__code__ is not saved[3]
+                        or current.__defaults__ is not saved[4]
+                        or current.__kwdefaults__ is not saved[5]
+                        or current.__annotations__ is not saved[6]):
                     return False
-            elif saved[3] is not None:
+            elif any(part is not None for part in saved[3:]):
                 return False
-        elif saved[2] is not None or saved[3] is not None:
+        elif saved[2] is not None or any(
+                part is not None for part in saved[3:]):
             return False
     return True
 
