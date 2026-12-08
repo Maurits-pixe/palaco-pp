@@ -1300,6 +1300,18 @@ def independently_verify_leaf_evidence(dependency: object, proof: object) -> boo
         return False
 
 
+def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
+    """Require explicit success from both bounded evidence verifiers."""
+    try:
+        if verify_leaf_global_bindings(dependency, proof) is not True:
+            return False
+        return independently_verify_leaf_evidence(dependency, proof) is True
+    except Exception:
+        # Verification errors never confer acceptance. Process-control
+        # exceptions (BaseException) deliberately remain outside this gate.
+        return False
+
+
 def snapshot_leaf_global_bindings(dependency: object) -> tuple:
     """Bind bounded leaf globals and effective builtins without traversal."""
     if type(dependency) is not types.FunctionType:
@@ -1334,8 +1346,7 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
                         builtin_value,
                         list_proof, dict_proof, nested))
     proof = (namespace, tuple(entries), builtin_namespace, code, dependency)
-    if (not verify_leaf_global_bindings(dependency, proof)
-            or not independently_verify_leaf_evidence(dependency, proof)):
+    if not verify_leaf_evidence_gateway(dependency, proof):
         raise ValueError("leaf bindings changed during snapshot")
     return proof
 
@@ -1475,8 +1486,7 @@ def verify_one_hop_dependency_metadata(
         )
         and verify_function_closure_cells(
             dependency.__closure__, dependency.__code__.co_freevars, proof[6])
-        and verify_leaf_global_bindings(dependency, proof[7])
-        and independently_verify_leaf_evidence(dependency, proof[7])
+        and verify_leaf_evidence_gateway(dependency, proof[7])
     )
 
 
