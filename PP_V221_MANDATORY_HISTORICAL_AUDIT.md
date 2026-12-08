@@ -1,0 +1,5 @@
+# v221 — Mandatory Historical Audit Gate & Legacy Writer Quarantine
+
+New evidence verification wrapper requires exact external registry digest, successful v220 historical replay to the same digest and generation, then v214 registered signer verification including v213 Ed25519 and v212 context. All stages require literal True. The evidence checker consumes the externally pinned registry bytes rather than re-reading the database. Twelve synthetic tests cover valid proof, missing or tampered history, unjournaled legacy head changes, anchors, evidence and strict verdict handling.
+
+Quarantine here means rejection of inconsistent legacy-written snapshots by this new gate, not prevention of legacy writes. The underlying v214 verifier remains callable; no application-wide migration or enforcement is claimed. Audit is a snapshot verdict, not a live lease; concurrent head updates after the read transaction are possible. External anchor freshness, authenticated provisioning, database schema/path trust and storage-level legacy writer fencing remain prerequisites. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
