@@ -1156,7 +1156,7 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
             or len(set(names)) != len(names)):
         raise ValueError("invalid leaf global names or namespace")
     entries = []
-    remaining_list_items = 256
+    remaining_container_items = 256
     for name in names:
         present = name in namespace
         fallback = not present and name in builtin_namespace
@@ -1164,15 +1164,23 @@ def snapshot_leaf_global_bindings(dependency: object) -> tuple:
             builtin_namespace.get(name) if fallback else None)
         list_proof = None
         if type(value) is list:
-            if len(value) > remaining_list_items:
+            if len(value) > remaining_container_items:
                 raise ValueError("leaf list evidence budget exceeded")
             list_proof = tuple(value)
-            remaining_list_items -= len(list_proof)
-            if remaining_list_items < 0:
+            remaining_container_items -= len(list_proof)
+            if remaining_container_items < 0:
                 raise ValueError("leaf list evidence budget exceeded")
+        dict_proof = None
+        if type(value) is dict:
+            if len(value) > remaining_container_items:
+                raise ValueError("leaf dictionary evidence budget exceeded")
+            dict_proof = tuple(value.items())
+            remaining_container_items -= len(dict_proof)
+            if remaining_container_items < 0:
+                raise ValueError("leaf dictionary evidence budget exceeded")
         entries.append((name, present, namespace.get(name), fallback,
                         builtin_namespace.get(name) if fallback else None,
-                        list_proof))
+                        list_proof, dict_proof))
     return (namespace, tuple(entries), builtin_namespace, code, dependency)
 
 
@@ -1195,11 +1203,11 @@ def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
             or any(type(name) is not str for name in names)
             or len(set(names)) != len(names)):
         return False
-    remaining_list_items = 256
+    remaining_container_items = 256
     for name, entry in zip(names, proof[1]):
         present = name in namespace
         fallback = not present and name in builtin_namespace
-        if (type(entry) is not tuple or len(entry) != 6
+        if (type(entry) is not tuple or len(entry) != 7
                 or type(entry[0]) is not str or entry[0] != name
                 or type(entry[1]) is not bool or present is not entry[1]
                 or namespace.get(name) is not entry[2]
@@ -1211,14 +1219,32 @@ def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
         saved_list = entry[5]
         if type(value) is list:
             if (type(saved_list) is not tuple
-                    or len(saved_list) > remaining_list_items
+                    or len(saved_list) > remaining_container_items
                     or len(value) != len(saved_list)
                     or any(current is not saved
                            for current, saved in zip(value, saved_list))
                     or len(value) != len(saved_list)):
                 return False
-            remaining_list_items -= len(saved_list)
+            remaining_container_items -= len(saved_list)
         elif saved_list is not None:
+            return False
+        saved_dict = entry[6]
+        if type(value) is dict:
+            if (type(saved_dict) is not tuple
+                    or len(saved_dict) > remaining_container_items
+                    or len(value) != len(saved_dict)):
+                return False
+            try:
+                for (key, item), pair in zip(value.items(), saved_dict):
+                    if (type(pair) is not tuple or len(pair) != 2
+                            or key is not pair[0] or item is not pair[1]):
+                        return False
+            except RuntimeError:
+                return False
+            if len(value) != len(saved_dict):
+                return False
+            remaining_container_items -= len(saved_dict)
+        elif saved_dict is not None:
             return False
     return True
 
