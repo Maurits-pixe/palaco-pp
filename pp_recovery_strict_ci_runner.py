@@ -1476,6 +1476,7 @@ def verify_one_hop_dependency_metadata(
         and verify_function_closure_cells(
             dependency.__closure__, dependency.__code__.co_freevars, proof[6])
         and verify_leaf_global_bindings(dependency, proof[7])
+        and independently_verify_leaf_evidence(dependency, proof[7])
     )
 
 
