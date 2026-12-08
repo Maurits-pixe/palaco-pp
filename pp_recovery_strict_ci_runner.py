@@ -1303,6 +1303,8 @@ def independently_verify_leaf_evidence(dependency: object, proof: object) -> boo
 def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
     """Require explicit success from both bounded evidence verifiers."""
     try:
+        if _leaf_baseline_intact() is not True:
+            return False
         primary = verify_leaf_global_bindings
         secondary = independently_verify_leaf_evidence
         # Pin code for exact Python functions; other callable references
@@ -1315,7 +1317,8 @@ def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
         secondary_code = secondary.__code__ if secondary_is_function else None
 
         def unchanged():
-            return (verify_leaf_verifier_baseline(primary, secondary) is True
+            return (_leaf_baseline_intact() is True
+                    and verify_leaf_verifier_baseline(primary, secondary) is True
                     and verify_leaf_global_bindings is primary
                     and independently_verify_leaf_evidence is secondary
                     and (not primary_is_function or primary.__code__ is primary_code)
@@ -1455,6 +1458,22 @@ def verify_leaf_verifier_baseline(primary: object, secondary: object) -> bool:
             and primary is not secondary
             and primary is baseline[0] and primary.__code__ is baseline[1]
             and secondary is baseline[2] and secondary.__code__ is baseline[3])
+
+
+# v209: separate reference anchor for the module-initialization baseline.
+def _make_leaf_baseline_integrity_check(baseline, checker):
+    checker_code = checker.__code__
+
+    def intact():
+        return (_LEAF_VERIFIER_BASELINE is baseline
+                and verify_leaf_verifier_baseline is checker
+                and checker.__code__ is checker_code)
+
+    return intact
+
+
+_leaf_baseline_intact = _make_leaf_baseline_integrity_check(
+    _LEAF_VERIFIER_BASELINE, verify_leaf_verifier_baseline)
 
 
 def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
