@@ -1,0 +1,5 @@
+# v215 — Signer Registry Transition Continuity & Irreversible Revocation
+
+Read-only validation of two separately digest-anchored canonical v214 registry snapshots requires exact adjacent generations. Every historical signer fingerprint must remain present, revoked entries retain status and purpose set, and existing purpose sets may only narrow. New signer fingerprints may be added. Both snapshots are fully validated before comparison. Fifteen synthetic regression methods cover transitions, deletion, reactivation, scope changes, malformed snapshots and anchors.
+
+This policy deliberately retains all historical fingerprints within the v214 maximum of 256 entries; eventual capacity exhaustion fails closed. No durable head store, transition signature, atomic compare-and-swap, independent anchor provisioning or cross-process rollback protection is implemented. The separate v215 checker is not yet wired into v214 evidence verification or the authorization gateway. Irreversibility applies only along a continuously validated, externally anchored chain. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
