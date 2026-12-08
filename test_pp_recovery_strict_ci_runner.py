@@ -9509,7 +9509,7 @@ class GlobalCallbackExecutionMetadataV180Tests(unittest.TestCase):
         target = self.referencing(callback)
         proof = self.snapshot_globals(target)
         entry = proof[1][0]
-        self.assertEqual(len(entry), 7)
+        self.assertEqual(len(entry), 8)
         self.assertFalse(self.verify_globals(target, (proof[0], (entry[:4],))))
 
     def test_global_code_replacement_remains_detected(self):
