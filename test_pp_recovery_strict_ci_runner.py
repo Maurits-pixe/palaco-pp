@@ -11906,5 +11906,99 @@ class RegisteredExternalEvidenceV214Tests(unittest.TestCase):
         self.assertFalse(self.check(artifact=b"tampered"))
 
 
+class SignerRegistryTransitionV215Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import copy
+        import pp_recovery_strict_ci_runner as runner
+        self.hashlib = hashlib
+        self.json = json
+        self.verify = runner.verify_signer_registry_transition
+        self.old = {"schema": "palaco-pp-signer-registry-v1", "generation": 2,
+                    "signers": [
+                        {"sha256": "a" * 64, "status": "active", "purposes": ["ci", "audit"]},
+                        {"sha256": "b" * 64, "status": "revoked", "purposes": ["ci"]},
+                    ]}
+        self.new = copy.deepcopy(self.old)
+        self.new["generation"] = 3
+
+    def encode(self, value):
+        return self.json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    def check(self, **changes):
+        old = self.encode(self.old)
+        new = self.encode(self.new)
+        args = dict(previous=old, successor=new,
+                    previous_digest=self.hashlib.sha256(old).digest(),
+                    successor_digest=self.hashlib.sha256(new).digest(),
+                    previous_generation=2, successor_generation=3)
+        return self.verify(**dict(args, **changes))
+
+    def test_adjacent_unchanged_signers(self):
+        self.assertIs(self.check(), True)
+
+    def test_active_signer_revocation(self):
+        self.new["signers"][0]["status"] = "revoked"
+        self.assertTrue(self.check())
+
+    def test_revoked_signer_cannot_reactivate(self):
+        self.new["signers"][1]["status"] = "active"
+        self.assertFalse(self.check())
+
+    def test_revoked_signer_cannot_disappear(self):
+        self.new["signers"].pop()
+        self.assertFalse(self.check())
+
+    def test_active_signer_cannot_disappear(self):
+        self.new["signers"].pop(0)
+        self.assertFalse(self.check())
+
+    def test_revoked_purpose_history_immutable(self):
+        self.new["signers"][1]["purposes"] = ["audit"]
+        self.assertFalse(self.check())
+
+    def test_active_purpose_narrowing_allowed(self):
+        self.new["signers"][0]["purposes"] = ["ci"]
+        self.assertTrue(self.check())
+
+    def test_active_purpose_expansion_denied(self):
+        self.new["signers"][0]["purposes"].append("other")
+        self.assertFalse(self.check())
+
+    def test_new_signer_allowed(self):
+        self.new["signers"].append({"sha256": "c" * 64, "status": "active",
+                                    "purposes": ["ci"]})
+        self.assertTrue(self.check())
+
+    def test_generation_skip_rollback_and_repeat_denied(self):
+        for generation in (1, 2, 4):
+            self.new["generation"] = generation
+            self.assertFalse(self.check(successor_generation=generation))
+
+    def test_both_digest_anchors_required(self):
+        self.assertFalse(self.check(previous_digest=bytes(32)))
+        self.assertFalse(self.check(successor_digest=bytes(32)))
+
+    def test_duplicate_signer_in_either_snapshot_denied(self):
+        for snapshot in (self.old, self.new):
+            snapshot["signers"].append(dict(snapshot["signers"][0]))
+            self.assertFalse(self.check())
+            snapshot["signers"].pop()
+
+    def test_invalid_prior_snapshot_denied(self):
+        self.old["signers"][0]["status"] = "unknown"
+        self.assertFalse(self.check())
+
+    def test_noncanonical_successor_denied_even_with_matching_digest(self):
+        raw = self.json.dumps(self.new).encode("ascii")
+        self.assertFalse(self.check(successor=raw,
+                                    successor_digest=self.hashlib.sha256(raw).digest()))
+
+    def test_invalid_generation_types_denied(self):
+        self.assertFalse(self.check(previous_generation=True))
+        self.assertFalse(self.check(successor_generation=3.0))
+
+
 if __name__ == "__main__":
     unittest.main()
