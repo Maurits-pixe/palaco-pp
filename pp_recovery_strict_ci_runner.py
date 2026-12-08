@@ -1008,11 +1008,11 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
                 freeze(item.__kwdefaults__, depth + 1),
                 freeze(item.__annotations__, depth + 1),
                 freeze(vars(item), depth + 1),
-                cell_proofs,
                 freeze(item.__name__, depth + 1),
                 freeze(item.__qualname__, depth + 1),
                 freeze(item.__module__, depth + 1),
                 freeze(item.__doc__, depth + 1),
+                cell_proofs,
             ))
         if kind in (types.CodeType, type,
                     types.BuiltinFunctionType, types.MethodType,
@@ -1096,12 +1096,12 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
                 and verify_factory_metadata_tree(value.__kwdefaults__, saved[3])
                 and verify_factory_metadata_tree(value.__annotations__, saved[4])
                 and verify_factory_metadata_tree(vars(value), saved[5])
+                and verify_factory_metadata_tree(value.__name__, saved[6])
+                and verify_factory_metadata_tree(value.__qualname__, saved[7])
+                and verify_factory_metadata_tree(value.__module__, saved[8])
+                and verify_factory_metadata_tree(value.__doc__, saved[9])
                 and verify_function_closure_cells(
-                    value.__closure__, value.__code__.co_freevars, saved[6])
-                and verify_factory_metadata_tree(value.__name__, saved[7])
-                and verify_factory_metadata_tree(value.__qualname__, saved[8])
-                and verify_factory_metadata_tree(value.__module__, saved[9])
-                and verify_factory_metadata_tree(value.__doc__, saved[10]))
+                    value.__closure__, value.__code__.co_freevars, saved[10]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
