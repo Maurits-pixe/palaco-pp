@@ -11656,5 +11656,85 @@ class ExternalIntegrityEvidenceV211Tests(unittest.TestCase):
             self.assertFalse(self.verify(self.artifact, self.digest))
 
 
+class ExternalEvidenceManifestV212Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import pp_recovery_strict_ci_runner as runner
+        self.hashlib = hashlib
+        self.json = json
+        self.verify = runner.verify_external_evidence_manifest
+        self.artifact = b"synthetic revision evidence"
+        self.record = {
+            "schema": "palaco-pp-evidence-v1", "revision": "a" * 40,
+            "purpose": "recovery-ci", "artifact_id": "receipt-python311",
+            "size": len(self.artifact),
+            "sha256": hashlib.sha256(self.artifact).hexdigest(),
+        }
+        self.context = dict(expected_revision="a" * 40,
+                            expected_purpose="recovery-ci",
+                            expected_artifact_id="receipt-python311")
+
+    def encode(self, record):
+        return self.json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    def check(self, manifest=None, artifact=None, digest=None, **context):
+        if manifest is None:
+            manifest = self.encode(self.record)
+        if artifact is None:
+            artifact = self.artifact
+        if digest is None:
+            digest = self.hashlib.sha256(manifest).digest()
+        return self.verify(artifact, manifest, digest, **dict(self.context, **context))
+
+    def test_exact_manifest_accepted(self):
+        self.assertIs(self.check(), True)
+
+    def test_wrong_revision_rejected(self):
+        self.assertFalse(self.check(expected_revision="b" * 40))
+
+    def test_wrong_purpose_rejected(self):
+        self.assertFalse(self.check(expected_purpose="other"))
+
+    def test_wrong_artifact_identity_rejected(self):
+        self.assertFalse(self.check(expected_artifact_id="receipt-python312"))
+
+    def test_changed_artifact_rejected(self):
+        self.assertFalse(self.check(artifact=b"x" * len(self.artifact)))
+
+    def test_wrong_manifest_digest_rejected(self):
+        self.assertFalse(self.check(digest=bytes(32)))
+
+    def test_noncanonical_manifest_rejected(self):
+        self.assertFalse(self.check(manifest=self.json.dumps(self.record).encode("ascii")))
+
+    def test_duplicate_key_rejected(self):
+        raw = self.encode(self.record)
+        self.assertFalse(self.check(manifest=b'{"schema":"palaco-pp-evidence-v1",' + raw[1:]))
+
+    def test_missing_and_unknown_fields_rejected(self):
+        for record in (dict(self.record, extra=1),
+                       {k: v for k, v in self.record.items() if k != "size"}):
+            self.assertFalse(self.check(manifest=self.encode(record)))
+
+    def test_schema_size_and_hash_constraints(self):
+        for change in ({"schema": "v2"}, {"size": True},
+                       {"size": len(self.artifact) + 1},
+                       {"sha256": self.record["sha256"].upper()},
+                       {"sha256": "z" * 64}):
+            self.assertFalse(self.check(manifest=self.encode(dict(self.record, **change))))
+
+    def test_malformed_and_oversized_manifest_rejected(self):
+        for raw in (b"[]", b"{", b"\\xff", b" " * 4097):
+            self.assertFalse(self.check(manifest=raw))
+
+    def test_invalid_expected_context_rejected(self):
+        for context in ({"expected_revision": "A" * 40},
+                        {"expected_purpose": "../escape"},
+                        {"expected_artifact_id": ""},
+                        {"expected_artifact_id": "x" * 129}):
+            self.assertFalse(self.check(**context))
+
+
 if __name__ == "__main__":
     unittest.main()
