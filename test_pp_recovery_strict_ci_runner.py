@@ -11083,5 +11083,44 @@ class LeafNestedContainerV201Tests(unittest.TestCase):
         self.assertFalse(self.verify(
             fn, (proof[0], ((*entry[:7], None),), *proof[2:])))
 
+
+
+class LeafCumulativeBudgetV202Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        self.snapshot = snapshot_leaf_global_bindings
+        self.verify = verify_leaf_global_bindings
+
+    def test_exact_nested_limit(self):
+        fn = LeafListContinuityV198Tests.make_leaf([[None] * 255])
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+
+    def test_shared_nested_budget_across_bindings(self):
+        namespace = {"A": [[None] * 127], "B": ({"k": [None] * 126},)}
+        exec("def dependency(): return A, B", namespace)
+        fn = namespace["dependency"]
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+        namespace["B"][0]["k"].append(None)
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_aliases_charged_per_path(self):
+        shared = [None] * 127
+        fn = LeafListContinuityV198Tests.make_leaf([shared, shared])
+        self.assertTrue(self.verify(fn, self.snapshot(fn)))
+        shared.append(None)
+        with self.assertRaises(ValueError):
+            self.snapshot(fn)
+
+    def test_shallow_evidence_matches_nested_snapshot(self):
+        value = {"k": [None]}
+        fn = LeafListContinuityV198Tests.make_leaf(value)
+        proof = self.snapshot(fn)
+        entry = proof[1][0]
+        self.assertIs(entry[6][0][0], entry[7][1][0][0])
+        self.assertIs(entry[6][0][1], entry[7][1][0][1])
+        self.assertTrue(self.verify(fn, proof))
+
 if __name__ == "__main__":
     unittest.main()
