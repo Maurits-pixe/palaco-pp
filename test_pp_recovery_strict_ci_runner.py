@@ -15171,7 +15171,7 @@ class FifthLineageReceiptV244Tests(unittest.TestCase):
                     target.execute(sql)
                 for sql in ["CREATE TABLE pp_fifth_receipt_v244 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)","CREATE TRIGGER pp_fifth_v244_no_update BEFORE UPDATE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END","CREATE TRIGGER pp_fifth_v244_no_delete BEFORE DELETE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END"]:
                     target.execute(sql)
-                self.new = hashlib.sha256(self.runner._v223_storage_schema_manifest(target)).digest()
+                self.new = hashlib.sha256(self.runner._v247_storage_schema_manifest(target)).digest()
 
     def migration_args(self):
         old = self.fixture.args
