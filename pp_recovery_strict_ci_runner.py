@@ -3881,6 +3881,11 @@ def advance_quadruple_lineage_fenced_checkpoint(
         try:
             connection.execute("PRAGMA synchronous=FULL")
             connection.execute("BEGIN IMMEDIATE")
+            # v246: the four-receipt interface must never write a five-receipt store.
+            if connection.execute(
+                    "SELECT 1 FROM main.sqlite_schema WHERE name='pp_fifth_receipt_v244' COLLATE NOCASE LIMIT 1"
+                    ).fetchone() is not None:
+                return False
             if _v242_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
                 return False
             if _v222_audit_locked(connection, expected_registry_id, initial_registry,
