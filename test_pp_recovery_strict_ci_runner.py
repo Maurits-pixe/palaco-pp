@@ -10495,7 +10495,7 @@ class OneHopDependencyAttributeIntegrityV190Tests(unittest.TestCase):
             return 190
         dependency.flags = [190]
         proof = self.snapshot_dependency(dependency)
-        self.assertEqual(len(proof), 7)
+        self.assertEqual(len(proof), 8)
         self.assertTrue(self.verify_dependency(dependency, proof))
         self.assertFalse(self.verify_dependency(dependency, proof[:2]))
         forged = (*proof[:2], dict(vars(dependency)), *proof[3:])
@@ -10577,10 +10577,10 @@ class OneHopDependencyIdentityLabelsV191Tests(unittest.TestCase):
         def dependency():
             return 191
         proof = self.snapshot_dependency(dependency)
-        self.assertEqual(len(proof), 7)
+        self.assertEqual(len(proof), 8)
         self.assertTrue(self.verify_dependency(dependency, proof))
         self.assertFalse(self.verify_dependency(dependency, proof[:5]))
-        forged = (*proof[:5], proof[5][:3])
+        forged = (*proof[:5], proof[5][:3], *proof[6:])
         self.assertFalse(self.verify_dependency(dependency, forged))
 
     def test_existing_attribute_protection_retained(self):
@@ -10673,12 +10673,12 @@ class OneHopDependencyClosureV192Tests(unittest.TestCase):
         def dependency():
             return captured
         proof = self.snapshot_dependency(dependency)
-        self.assertEqual(len(proof), 7)
+        self.assertEqual(len(proof), 8)
         self.assertTrue(self.verify_dependency(dependency, proof))
         self.assertFalse(self.verify_dependency(dependency, proof[:6]))
         saved = proof[6][0]
         forged_entry = (saved[0], saved[1], saved[2], list(captured), saved[4])
-        forged = (*proof[:6], (forged_entry,))
+        forged = (*proof[:6], (forged_entry,), proof[7])
         self.assertFalse(self.verify_dependency(dependency, forged))
 
     def test_empty_one_hop_closure_cell_fails_closed(self):
