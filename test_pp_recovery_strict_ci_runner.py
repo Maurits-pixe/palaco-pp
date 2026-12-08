@@ -9181,5 +9181,90 @@ class NestedClosureContainerGraphV176Tests(unittest.TestCase):
         self.assertFalse(self.verify_graph(values, proof, max_nodes=1))
 
 
+
+class NestedFunctionMetadataIdentityGraphV177Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_nested_metadata_graph_accepted(self):
+        def target(value=None, *, options=None):
+            return value
+        target.__defaults__ = ({"rows": [[177]]},)
+        target.__kwdefaults__ = {"options": {"flags": [True]}}
+        target.__annotations__ = {"value": {"types": ["safe"]}}
+        target.metadata = {"notes": [177]}
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        self.assertTrue(self.verify(target, snap))
+
+    def test_equal_nested_list_in_defaults_replacement_rejected(self):
+        def target(value=None):
+            return value
+        target.__defaults__ = ({"rows": [[177]]},)
+        snap = self.freeze(target)
+        rows = target.__defaults__[0]["rows"]
+        rows[0] = list(rows[0])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_equal_nested_dict_in_keyword_defaults_replacement_rejected(self):
+        def target(*, options=None):
+            return options
+        target.__kwdefaults__ = {"options": {"flags": [True]}}
+        snap = self.freeze(target)
+        root = target.__kwdefaults__
+        root["options"] = dict(root["options"])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_equal_nested_list_in_annotations_replacement_rejected(self):
+        def target(value):
+            return value
+        target.__annotations__ = {"value": {"types": ["safe"]}}
+        snap = self.freeze(target)
+        target.__annotations__["value"]["types"] = list(
+            target.__annotations__["value"]["types"])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_equal_nested_tuple_in_function_attributes_replacement_rejected(self):
+        def target():
+            return 177
+        target.metadata = {"items": ([177],)}
+        snap = self.freeze(target)
+        root = target.metadata
+        root["items"] = tuple([root["items"][0]])
+        self.assertFalse(self.verify(target, snap))
+
+    def test_nested_function_metadata_replacement_rejected(self):
+        def target(value=None):
+            return value
+        target.__defaults__ = ({"nested": [[177]]},)
+        payload = {"callbacks": [target]}
+        snap = self.freeze(payload)
+        nested = target.__defaults__[0]["nested"]
+        nested[0] = list(nested[0])
+        self.assertFalse(self.verify(payload, snap))
+
+    def test_existing_inplace_mutation_detection_retained(self):
+        def target(value=None):
+            return value
+        target.__defaults__ = ([177],)
+        snap = self.freeze(target)
+        target.__defaults__[0].append(178)
+        self.assertFalse(self.verify(target, snap))
+
+    def test_forged_and_truncated_function_graph_proof_rejected(self):
+        def target(value=None):
+            return value
+        target.__defaults__ = ([177],)
+        snap = self.freeze(target)
+        self.assertIsNotNone(snap)
+        truncated = (snap[0], snap[1], snap[2][:-2] + (snap[2][-1],))
+        self.assertFalse(self.verify(target, truncated))
+        forged = list(snap[2])
+        forged[14] = (tuple, tuple([177]), ())
+        self.assertFalse(self.verify(target, (snap[0], snap[1], tuple(forged))))
+
 if __name__ == "__main__":
     unittest.main()
