@@ -407,6 +407,86 @@ def verify_dual_governance_registry_transition(
         return False
 
 
+# v218: dedicated local checkpoint store, never a production admission database.
+def initialize_governance_checkpoint(
+    database: str, registry_id: str, registry: bytes, digest: bytes, *,
+    generation: int, governance_pins: tuple
+) -> bool:
+    """Explicit bootstrap from independently authenticated anchors; no overwrite."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or type(governance_pins) is not tuple or len(governance_pins) != 2
+                or any(type(pin) is not bytes or len(pin) != 32 for pin in governance_pins)
+                or governance_pins[0] == governance_pins[1]):
+            return False
+        entries = _decode_transition_registry(registry, digest, generation)
+        if any(pin.hex() in entries for pin in governance_pins):
+            return False
+        pins = sorted(governance_pins)
+        connection = sqlite3.connect(database, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS pp_governance_checkpoint_v218 ("
+                "registry_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, "
+                "digest BLOB NOT NULL, registry BLOB NOT NULL, "
+                "pin_a BLOB NOT NULL, pin_b BLOB NOT NULL)")
+            connection.execute(
+                "INSERT INTO pp_governance_checkpoint_v218 VALUES (?, ?, ?, ?, ?, ?)",
+                (registry_id, generation, digest, registry, *pins))
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_governance_checkpoint(
+    database: str, previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Verify quorum and atomically compare/update the dedicated local head."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        pins = sorted(expected_governance_digests)
+        # Existing file only; avoid creating an empty store on a failed advance.
+        from pathlib import Path
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?, digest=?, registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? "
+                "AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                connection.rollback()
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
