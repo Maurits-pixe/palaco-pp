@@ -14876,5 +14876,168 @@ class AtomicSuccessionReceiptV240Tests(unittest.TestCase):
         self.assertFalse(self.audit(expected_schema_digest=self.fixture.new))
 
 
+class QuadrupleLineageWriterV241Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = AtomicSuccessionReceiptV240Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.assertTrue(self.fixture.migrate())
+        self.args = dict(self.fixture.fixture.fixture.args,
+                         expected_schema_digest=self.fixture.target,
+                         fence_schema_digest=self.fixture.args["fence_schema_digest"],
+                         succession_generation=self.fixture.args["expected_final_generation"],
+                         succession_digest=self.fixture.args["expected_final_digest"])
+
+    def advance(self, **changes):
+        return self.runner.advance_quadruple_lineage_governance_checkpoint(**dict(self.args, **changes))
+
+    def receipts(self):
+        return self.fixture.fixture.fixture.receipts() + (
+            self.store.sql("SELECT * FROM pp_succession_receipt_v240"),)
+
+    def test_valid_writer_preserves_all_receipts(self):
+        before = self.receipts()
+        self.assertTrue(self.advance())
+        self.assertEqual(self.receipts(), before)
+        self.assertTrue(self.fixture.audit(expected_final_generation=3,
+                                          expected_final_digest=self.args["successor_digest"]))
+
+    def test_wrong_succession_digest_denied(self):
+        self.assertFalse(self.advance(succession_digest=bytes(32)))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_future_succession_denied(self):
+        self.assertFalse(self.advance(succession_generation=3))
+
+    def test_succession_postcheck_rollback(self):
+        before = self.receipts()
+        with patch.object(self.runner, "_v240_succession_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_epoch_postcheck_rollback(self):
+        with patch.object(self.runner, "_v232_epoch_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+
+    def test_non_boolean_succession_verdict_denied(self):
+        with patch.object(self.runner, "_v240_succession_receipt_locked", return_value=1):
+            self.assertFalse(self.advance())
+
+    def test_missing_succession_receipt_denied(self):
+        self.store.sql("DROP TRIGGER pp_v240_succession_delete")
+        self.store.sql("DELETE FROM pp_succession_receipt_v240")
+        self.assertFalse(self.advance())
+
+    def test_same_transaction_for_both_succession_checks(self):
+        with patch.object(self.runner, "_v240_succession_receipt_locked",
+                          wraps=self.runner._v240_succession_receipt_locked) as check:
+            self.assertTrue(self.advance())
+            self.assertEqual(check.call_count, 2)
+            self.assertIs(check.call_args_list[0].args[0], check.call_args_list[1].args[0])
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+
+class QuadrupleLineageReaderV241Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = TripleLineageReaderV237Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.gov = self.fixture.fixture.fixture.gov
+        self.args = dict(self.fixture.args)
+        source_pin = self.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.args["database"])) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V234_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V238_FENCE_SQL + self.runner._V240_RECEIPT_SQL:
+                    target.execute(sql)
+                target_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        self.args.update(fence_schema_digest=source_pin, expected_schema_digest=target_pin,
+                         succession_generation=self.args["expected_generation"],
+                         succession_digest=self.args["expected_registry_digest"])
+        signatures = self.sign()
+        self.assertTrue(self.runner.migrate_with_signed_succession_receipt(
+            self.args["database"], source_pin, target_pin,
+            previous_schema_digest=self.args["previous_schema_digest"],
+            receipt_schema_digest=self.args["receipt_schema_digest"],
+            epoch_schema_digest=self.args["epoch_schema_digest"],
+            initial_registry=self.args["initial_registry"], initial_digest=self.args["initial_digest"],
+            initial_generation=self.args["initial_generation"],
+            expected_final_generation=self.args["expected_generation"],
+            expected_final_digest=self.args["expected_registry_digest"],
+            expected_registry_id=self.args["expected_registry_id"],
+            governance_pins=self.args["governance_pins"],
+            migration_generation=self.args["migration_generation"],
+            migration_digest=self.args["migration_digest"],
+            epoch_generation=self.args["epoch_generation"], epoch_digest=self.args["epoch_digest"],
+            fence_generation=self.args["fence_generation"], fence_digest=self.args["fence_digest"],
+            succession_signatures=signatures, succession_keys=self.gov.public))
+
+    def sign(self, **changes):
+        args = dict(self.args, **changes)
+        record = {"schema": "palaco-pp-triple-lineage-fence-v1",
+                  "source_fence": 234, "target_fence": 238,
+                  "registry_id": args["expected_registry_id"],
+                  "generation": args["succession_generation"],
+                  "checkpoint_sha256": args["succession_digest"].hex(),
+                  "migration_generation": args["migration_generation"],
+                  "migration_sha256": args["migration_digest"].hex(),
+                  "epoch_generation": args["epoch_generation"],
+                  "epoch_sha256": args["epoch_digest"].hex(),
+                  "fence_generation": args["fence_generation"],
+                  "fence_sha256": args["fence_digest"].hex(),
+                  "source_schema_sha256": args["fence_schema_digest"].hex(),
+                  "target_schema_sha256": args["expected_schema_digest"].hex(),
+                  "governance_sha256": sorted(p.hex() for p in args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:TRIPLE-LINEAGE-FENCE:v1\x00" + self.gov.encode(record)
+        return tuple(k.sign(message) for k in self.gov.keys)
+
+    def check(self, **changes):
+        return self.runner.verify_quadruple_lineage_external_evidence(**dict(self.args, **changes))
+
+    def test_valid_quadruple_lineage_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_wrong_succession_anchor(self):
+        self.assertFalse(self.check(succession_digest=bytes(32)))
+
+    def test_wrong_fence_anchor(self):
+        self.assertFalse(self.check(fence_digest=bytes(32)))
+
+    def test_succession_failure_precedes_evidence(self):
+        with patch.object(self.runner, "_v240_succession_receipt_locked", return_value=False):
+            with patch.object(self.runner, "verify_registered_external_evidence") as verify:
+                self.assertFalse(self.check())
+                verify.assert_not_called()
+
+    def test_invalid_evidence(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_shared_snapshot(self):
+        with patch.object(self.runner, "_v228_receipt_locked",
+                          wraps=self.runner._v228_receipt_locked) as first:
+            with patch.object(self.runner, "_v240_succession_receipt_locked",
+                              wraps=self.runner._v240_succession_receipt_locked) as fourth:
+                self.assertTrue(self.check())
+                self.assertIs(first.call_args.args[0], fourth.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
