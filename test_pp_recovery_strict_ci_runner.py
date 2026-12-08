@@ -10405,5 +10405,101 @@ class OneHopDependencyNestedMetadataV189Tests(unittest.TestCase):
         self.assertIsNotNone(proof)
         self.assertTrue(self.verify(target, proof))
 
+
+class OneHopDependencyAttributeIntegrityV190Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_one_hop_dependency_metadata,
+            verify_one_hop_dependency_metadata)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_dependency = snapshot_one_hop_dependency_metadata
+        self.verify_dependency = verify_one_hop_dependency_metadata
+
+    @staticmethod
+    def referencing(dependency):
+        namespace = {"DEPENDENCY": dependency}
+        exec("def callback(): return DEPENDENCY()", namespace)
+        callback = namespace["callback"]
+        outer = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", outer)
+        return outer["target"]
+
+    def test_unchanged_dependency_attributes_accepted(self):
+        def dependency():
+            return 190
+        dependency.flags = {"enabled": [True]}
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_added_dependency_attribute_rejected(self):
+        def dependency():
+            return 190
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.extra = "new"
+        self.assertFalse(self.verify(target, proof))
+
+    def test_removed_dependency_attribute_rejected(self):
+        def dependency():
+            return 190
+        dependency.marker = "original"
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        del dependency.marker
+        self.assertFalse(self.verify(target, proof))
+
+    def test_replaced_equal_dependency_dict_rejected(self):
+        def dependency():
+            return 190
+        dependency.flags = {"enabled": True}
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        old = vars(dependency)
+        dependency.__dict__ = dict(old)
+        self.assertIsNot(vars(dependency), old)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_nested_attribute_container_substitution_rejected(self):
+        def dependency():
+            return 190
+        dependency.flags = {"items": [[190]]}
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.flags["items"][0] = list(dependency.flags["items"][0])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_inplace_nested_attribute_change_rejected_inside_payload(self):
+        def dependency():
+            return 190
+        dependency.flags = {"items": [190]}
+        target = self.referencing(dependency)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        dependency.flags["items"].append(191)
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_unsupported_dependency_attribute_fails_closed(self):
+        import decimal
+        def dependency():
+            return 190
+        dependency.opaque = decimal.Decimal("1.90")
+        target = self.referencing(dependency)
+        self.assertIsNone(self.freeze(target))
+
+    def test_legacy_and_forged_dependency_attribute_proof_rejected(self):
+        def dependency():
+            return 190
+        dependency.flags = [190]
+        proof = self.snapshot_dependency(dependency)
+        self.assertEqual(len(proof), 5)
+        self.assertTrue(self.verify_dependency(dependency, proof))
+        self.assertFalse(self.verify_dependency(dependency, proof[:2]))
+        forged = (*proof[:2], dict(vars(dependency)), *proof[3:])
+        self.assertFalse(self.verify_dependency(dependency, forged))
+
 if __name__ == "__main__":
     unittest.main()
