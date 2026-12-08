@@ -1000,9 +1000,14 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
             # with equal contents, which a structural proof alone cannot see.
             # Retain exact content identity alongside the frozen structure.
             cell_proofs = None if cells is None else tuple(
-                (name, cell, freeze(cell.cell_contents, depth + 1),
-                 cell.cell_contents)
+                (
+                    name, cell,
+                    freeze(captured, depth + 1),
+                    captured,
+                    snapshot_container_identity_tree(captured),
+                )
                 for name, cell in zip(freevars, cells)
+                for captured in (cell.cell_contents,)
             )
             # v173: public function identity labels are independently mutable.
             # Freeze their exact, bounded values without executing the function.
@@ -1064,6 +1069,69 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         return None
 
 
+def snapshot_container_identity_tree(
+        value: object, *, max_depth: int = 8, max_nodes: int = 256) -> object:
+    """Bind exact built-in container identities within closure contents.
+
+    The structural metadata freezer separately validates contents and cycles.
+    Only exact dict/list/tuple objects are traversed; no custom hooks run.
+    """
+    budget = [max_nodes]
+    active = set()
+
+    def visit(item: object, depth: int) -> object:
+        kind = type(item)
+        if kind not in (dict, list, tuple):
+            return None
+        budget[0] -= 1
+        if budget[0] < 0 or depth > max_depth or id(item) in active:
+            raise ValueError("invalid or over-budget container identity graph")
+        active.add(id(item))
+        try:
+            if kind is dict:
+                children = tuple(
+                    (key, visit(child, depth + 1))
+                    for key, child in item.items()
+                )
+            else:
+                children = tuple(visit(child, depth + 1) for child in item)
+            return (kind, item, children)
+        finally:
+            active.remove(id(item))
+
+    return visit(value, 0)
+
+
+def verify_container_identity_tree(
+        value: object, proof: object, *, max_depth: int = 8,
+        max_nodes: int = 256) -> bool:
+    """Require the same container objects at every nested path."""
+    budget = [max_nodes]
+
+    def visit(item: object, entry: object, depth: int) -> bool:
+        kind = type(item)
+        if kind not in (dict, list, tuple):
+            return entry is None
+        budget[0] -= 1
+        if (budget[0] < 0 or depth > max_depth
+                or type(entry) is not tuple or len(entry) != 3
+                or entry[0] is not kind or entry[1] is not item
+                or type(entry[2]) is not tuple
+                or len(item) != len(entry[2])):
+            return False
+        if kind is dict:
+            return (tuple(item) == tuple(key for key, _ in entry[2])
+                    and all(visit(item[key], child, depth + 1)
+                            for key, child in entry[2]))
+        return all(visit(child, expected, depth + 1)
+                   for child, expected in zip(item, entry[2]))
+
+    try:
+        return visit(value, proof, 0)
+    except (ValueError, TypeError, RecursionError, RuntimeError, KeyError):
+        return False
+
+
 def verify_function_closure_cells(
         cells: object, freevars: object, proof: object) -> bool:
     """Require one distinct cell per ordered free variable and bound contents."""
@@ -1081,10 +1149,12 @@ def verify_function_closure_cells(
     try:
         for name, cell, entry in zip(freevars, cells, proof):
             if (type(cell) is not types.CellType
-                    or type(entry) is not tuple or len(entry) != 4
+                    or type(entry) is not tuple or len(entry) != 5
                     or entry[0] != name or entry[1] is not cell
                     or cell.cell_contents is not entry[3]
-                    or not verify_factory_metadata_tree(cell.cell_contents, entry[2])):
+                    or not verify_factory_metadata_tree(cell.cell_contents, entry[2])
+                    or not verify_container_identity_tree(
+                        cell.cell_contents, entry[4])):
                 return False
     except (ValueError, TypeError, RecursionError, RuntimeError):
         return False
