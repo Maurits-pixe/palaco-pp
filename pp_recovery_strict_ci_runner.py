@@ -977,12 +977,17 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # v169: annotations are mutable independently of code and defaults.
         # Structural snapshots deny reassignment and in-place mutation.
         # Never evaluate forward references or call the annotated function.
+        # v170: function attribute dictionaries can be mutated independently
+        # of executable code, defaults and annotations. vars(function) returns
+        # the concrete built-in dict without invoking arbitrary instance hooks.
+        # The existing depth/node budget applies recursively and fails closed.
         if kind is types.FunctionType:
-            return ("function_annotations", kind, (
+            return ("function_attributes", kind, (
                 item, item.__code__,
                 freeze(item.__defaults__, depth + 1),
                 freeze(item.__kwdefaults__, depth + 1),
                 freeze(item.__annotations__, depth + 1),
+                freeze(vars(item), depth + 1),
             ))
         if kind in (types.CodeType, type,
                     types.BuiltinFunctionType, types.MethodType,
@@ -1031,14 +1036,15 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     tag, expected_type, saved = snapshot
     if type(value) is not expected_type:
         return False
-    if tag == "function_annotations":
+    if tag == "function_attributes":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 5
+                and type(saved) is tuple and len(saved) == 6
                 and saved[0] is value and type(saved[1]) is types.CodeType
                 and value.__code__ is saved[1]
                 and verify_factory_metadata_tree(value.__defaults__, saved[2])
                 and verify_factory_metadata_tree(value.__kwdefaults__, saved[3])
-                and verify_factory_metadata_tree(value.__annotations__, saved[4]))
+                and verify_factory_metadata_tree(value.__annotations__, saved[4])
+                and verify_factory_metadata_tree(vars(value), saved[5]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
