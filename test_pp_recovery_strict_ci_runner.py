@@ -10725,5 +10725,36 @@ class OneHopLeafGlobalsV193Tests(unittest.TestCase):
         del namespace["VALUE"]
         self.assertFalse(self.verify(target, proof))
 
+
+
+class LeafGlobalInputBoundaryV194Tests(unittest.TestCase):
+    def test_snapshot_rejects_nonfunction_without_attribute_access(self):
+        from pp_recovery_strict_ci_runner import snapshot_leaf_global_bindings
+        class Trap:
+            def __getattribute__(self, name):
+                raise AssertionError("unexpected attribute access")
+        for value in (None, 42, Trap(), len):
+            with self.subTest(kind=type(value)):
+                with self.assertRaises(ValueError):
+                    snapshot_leaf_global_bindings(value)
+
+    def test_verifier_rejects_nonfunction_without_attribute_access(self):
+        from pp_recovery_strict_ci_runner import verify_leaf_global_bindings
+        class Trap:
+            def __getattribute__(self, name):
+                raise AssertionError("unexpected attribute access")
+        for value in (None, 42, Trap(), len):
+            with self.subTest(kind=type(value)):
+                self.assertFalse(verify_leaf_global_bindings(value, ({}, ())))
+
+    def test_exact_function_still_accepted(self):
+        from pp_recovery_strict_ci_runner import (
+            snapshot_leaf_global_bindings, verify_leaf_global_bindings)
+        namespace = {"VALUE": None}
+        exec("def dependency(): return VALUE", namespace)
+        fn = namespace["dependency"]
+        self.assertTrue(verify_leaf_global_bindings(
+            fn, snapshot_leaf_global_bindings(fn)))
+
 if __name__ == "__main__":
     unittest.main()
