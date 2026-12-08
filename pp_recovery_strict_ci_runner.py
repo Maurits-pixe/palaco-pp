@@ -981,13 +981,24 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         # of executable code, defaults and annotations. vars(function) returns
         # the concrete built-in dict without invoking arbitrary instance hooks.
         # The existing depth/node budget applies recursively and fails closed.
+        # v171: closure cells can change without altering function or code
+        # identity. Keep exact cell identity AND a bounded structural snapshot
+        # of its present contents. Empty or unsupported cells fail closed.
         if kind is types.FunctionType:
-            return ("function_attributes", kind, (
+            cells = item.__closure__
+            if cells is not None and type(cells) is not tuple:
+                raise ValueError("invalid function closure")
+            cell_proofs = None if cells is None else tuple(
+                (cell, freeze(cell.cell_contents, depth + 1))
+                for cell in cells
+            )
+            return ("function_closure", kind, (
                 item, item.__code__,
                 freeze(item.__defaults__, depth + 1),
                 freeze(item.__kwdefaults__, depth + 1),
                 freeze(item.__annotations__, depth + 1),
                 freeze(vars(item), depth + 1),
+                cell_proofs,
             ))
         if kind in (types.CodeType, type,
                     types.BuiltinFunctionType, types.MethodType,
@@ -1029,6 +1040,26 @@ def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
         return None
 
 
+def verify_function_closure_cells(cells: object, proof: object) -> bool:
+    """Verify exact closure-cell bindings and their present contents."""
+    if cells is None:
+        return proof is None
+    if type(cells) is not tuple or type(proof) is not tuple:
+        return False
+    if len(cells) != len(proof):
+        return False
+    try:
+        for cell, entry in zip(cells, proof):
+            if (type(cell) is not types.CellType
+                    or type(entry) is not tuple or len(entry) != 2
+                    or entry[0] is not cell
+                    or not verify_factory_metadata_tree(cell.cell_contents, entry[1])):
+                return False
+    except (ValueError, TypeError, RecursionError, RuntimeError):
+        return False
+    return True
+
+
 def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     """Compare frozen structural metadata without executing custom equality."""
     if type(snapshot) is not tuple or len(snapshot) != 3:
@@ -1036,15 +1067,16 @@ def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
     tag, expected_type, saved = snapshot
     if type(value) is not expected_type:
         return False
-    if tag == "function_attributes":
+    if tag == "function_closure":
         return (type(value) is types.FunctionType
-                and type(saved) is tuple and len(saved) == 6
+                and type(saved) is tuple and len(saved) == 7
                 and saved[0] is value and type(saved[1]) is types.CodeType
                 and value.__code__ is saved[1]
                 and verify_factory_metadata_tree(value.__defaults__, saved[2])
                 and verify_factory_metadata_tree(value.__kwdefaults__, saved[3])
                 and verify_factory_metadata_tree(value.__annotations__, saved[4])
-                and verify_factory_metadata_tree(vars(value), saved[5]))
+                and verify_factory_metadata_tree(vars(value), saved[5])
+                and verify_function_closure_cells(value.__closure__, saved[6]))
     if tag == "opaque":
         return value is saved
     if tag == "bytearray":
