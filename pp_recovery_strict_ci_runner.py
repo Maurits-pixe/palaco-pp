@@ -1157,13 +1157,20 @@ def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
     # v182: structural equality alone misses replacement of a nested
     # container by an equal-content object. Require original identities.
     graphs = tuple(snapshot_container_identity_tree(item) for item in channels)
-    return (snapshots, graphs)
+    # v183: global callbacks can retain their code and defaults while custom
+    # function attributes change. Pin identity, content and nested containers.
+    attributes = vars(callback)
+    attributes_snapshot = freeze_factory_metadata_tree(attributes)
+    if attributes_snapshot is None:
+        raise ValueError("unsafe global callback attributes")
+    attributes_graph = snapshot_container_identity_tree(attributes)
+    return (snapshots, graphs, attributes, attributes_snapshot, attributes_graph)
 
 
 def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
     """Validate metadata contents without executing the referenced callback."""
     if (type(callback) is not types.FunctionType or type(proof) is not tuple
-            or len(proof) != 2 or type(proof[0]) is not tuple
+            or len(proof) != 5 or type(proof[0]) is not tuple
             or type(proof[1]) is not tuple
             or len(proof[0]) != 3 or len(proof[1]) != 3):
         return False
@@ -1171,10 +1178,16 @@ def verify_global_callback_metadata_tree(callback: object, proof: object) -> boo
         callback.__defaults__, callback.__kwdefaults__,
         callback.__annotations__,
     )
-    return all(
-        verify_factory_metadata_tree(value, snapshot)
-        and verify_container_identity_tree(value, graph)
-        for value, snapshot, graph in zip(channels, proof[0], proof[1])
+    attributes = vars(callback)
+    return (
+        all(
+            verify_factory_metadata_tree(value, snapshot)
+            and verify_container_identity_tree(value, graph)
+            for value, snapshot, graph in zip(channels, proof[0], proof[1])
+        )
+        and attributes is proof[2]
+        and verify_factory_metadata_tree(attributes, proof[3])
+        and verify_container_identity_tree(attributes, proof[4])
     )
 
 
