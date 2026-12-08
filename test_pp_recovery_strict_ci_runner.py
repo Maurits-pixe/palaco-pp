@@ -9014,5 +9014,91 @@ class FunctionMetadataContainerIdentityV174Tests(unittest.TestCase):
         target.__closure__[0].cell_contents = 175
         self.assertFalse(self.verify(target, proof))
 
+
+class ClosureContentIdentityV175Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            verify_function_closure_cells)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.verify_cells = verify_function_closure_cells
+
+    def test_unchanged_captured_container_accepted(self):
+        captured = [175]
+        def target():
+            return captured
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(target, snapshot))
+
+    def test_equal_content_list_rebinding_rejected(self):
+        captured = [175]
+        def target():
+            return captured
+        def rebind():
+            nonlocal captured
+            captured = list(captured)
+        snapshot = self.freeze(target)
+        rebind()
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_equal_content_dict_rebinding_rejected(self):
+        captured = {"version": 175}
+        def target():
+            return captured
+        def rebind():
+            nonlocal captured
+            captured = dict(captured)
+        snapshot = self.freeze(target)
+        rebind()
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_nested_function_equal_content_rebinding_rejected(self):
+        captured = [175]
+        def target():
+            return captured
+        payload = {"callbacks": (target,)}
+        snapshot = self.freeze(payload)
+        captured = list(captured)
+        self.assertFalse(self.verify(payload, snapshot))
+
+    def test_forged_fourth_identity_component_rejected(self):
+        captured = [175]
+        def target():
+            return captured
+        snapshot = self.freeze(target)
+        entry = snapshot[2][-1][0]
+        forged = (*entry[:3], list(captured))
+        proof = (snapshot[0], snapshot[1],
+                 (*snapshot[2][:-1], (forged,)))
+        self.assertFalse(self.verify(target, proof))
+
+    def test_incomplete_legacy_closure_entry_rejected(self):
+        captured = [175]
+        def target():
+            return captured
+        snapshot = self.freeze(target)
+        entry = snapshot[2][-1][0]
+        forged = (snapshot[0], snapshot[1],
+                  (*snapshot[2][:-1], (entry[:3],)))
+        self.assertFalse(self.verify(target, forged))
+
+    def test_inplace_mutation_still_rejected(self):
+        captured = [175]
+        def target():
+            return captured
+        snapshot = self.freeze(target)
+        captured.append(176)
+        self.assertFalse(self.verify(target, snapshot))
+
+    def test_valid_two_cell_closure_retained(self):
+        left, right = [175], {"enabled": True}
+        def target():
+            return left, right
+        snapshot = self.freeze(target)
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.verify(target, snapshot))
+
 if __name__ == "__main__":
     unittest.main()
