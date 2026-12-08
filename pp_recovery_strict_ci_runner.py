@@ -2424,6 +2424,203 @@ def verify_fence_succession_external_evidence(
         return False
 
 
+# v236: durable third signed migration receipt.
+_V236_RECEIPT_SQL = (
+    "CREATE TABLE pp_fence_receipt_v236 (registry_id TEXT PRIMARY KEY, "
+    "generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, "
+    "migration_generation INTEGER NOT NULL, migration_digest BLOB NOT NULL, "
+    "epoch_generation INTEGER NOT NULL, epoch_digest BLOB NOT NULL, "
+    "source_schema BLOB NOT NULL, target_schema BLOB NOT NULL, "
+    "key_a BLOB NOT NULL, key_b BLOB NOT NULL, signature_a BLOB NOT NULL, signature_b BLOB NOT NULL)",
+    "CREATE TRIGGER pp_v236_fence_update BEFORE UPDATE ON pp_fence_receipt_v236 "
+    "BEGIN SELECT RAISE(ABORT, 'fence receipt immutable'); END",
+    "CREATE TRIGGER pp_v236_fence_delete BEFORE DELETE ON pp_fence_receipt_v236 "
+    "BEGIN SELECT RAISE(ABORT, 'fence receipt immutable'); END",
+    "CREATE TRIGGER pp_v236_fence_insert BEFORE INSERT ON pp_fence_receipt_v236 "
+    "BEGIN SELECT CASE WHEN pp_v236_fence() IS NOT 1 THEN RAISE(ABORT, 'fence receipt fenced') END; END",
+)
+
+
+def _v236_fence_receipt_locked(connection, source_digest, target_digest, *,
+                               initial_generation, initial_digest, final_generation,
+                               registry_id, governance_pins, migration_generation,
+                               migration_digest, epoch_generation, epoch_digest,
+                               fence_generation, fence_digest):
+    if (any(type(g) is not int for g in
+            (initial_generation, migration_generation, epoch_generation, fence_generation, final_generation))
+            or not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= final_generation):
+        return False
+    expected = {sql.split()[2]: sql for sql in _V236_RECEIPT_SQL}
+    objects = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name='pp_fence_receipt_v236' "
+        "OR name GLOB 'pp_v236_fence_*'").fetchall()
+    if dict(objects) != expected:
+        return False
+    rows = connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        return False
+    rid, gen, digest, mg, md, eg, ed, source, target, ka, kb, sa, sb = rows[0]
+    if (rid, gen, digest, mg, md, eg, ed, source, target) != (
+            registry_id, fence_generation, fence_digest, migration_generation,
+            migration_digest, epoch_generation, epoch_digest, source_digest, target_digest):
+        return False
+    if verify_signed_dual_lineage_fence(
+            source, target, digest, md, ed, (sa, sb), (ka, kb),
+            tuple(sorted(governance_pins)), fence_generation=gen,
+            migration_generation=mg, epoch_generation=eg, registry_id=rid) is not True:
+        return False
+    if gen == initial_generation:
+        return digest == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=?", (rid, gen)).fetchone() == (digest,)
+
+
+def audit_triple_migration_lineage(
+    database: str, previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    epoch_schema_digest: bytes, expected_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple, migration_generation: int,
+    migration_digest: bytes, epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes
+) -> bool:
+    """Verify all three durable receipts in one read-only historical snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            return _v236_fence_receipt_locked(
+                connection, epoch_schema_digest, expected_schema_digest,
+                initial_generation=initial_generation, initial_digest=initial_digest,
+                final_generation=expected_final_generation, registry_id=expected_registry_id,
+                governance_pins=governance_pins, migration_generation=migration_generation,
+                migration_digest=migration_digest, epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest, fence_generation=fence_generation,
+                fence_digest=fence_digest) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def migrate_with_signed_fence_receipt(
+    database: str, epoch_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_signatures: tuple, fence_keys: tuple
+) -> bool:
+    """Atomically rotate fence and store the signed third receipt."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_dual_lineage_fence(
+                epoch_schema_digest, successor_schema_digest, expected_final_digest,
+                migration_digest, epoch_digest, fence_signatures, fence_keys, governance_pins,
+                fence_generation=expected_final_generation, migration_generation=migration_generation,
+                epoch_generation=epoch_generation, registry_id=expected_registry_id) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall())
+
+            if _v230_schema_locked(connection, epoch_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V230_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V234_FENCE_SQL + _V236_RECEIPT_SQL:
+                connection.execute(sql)
+            if _v234_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            pairs = sorted(zip(governance_pins, fence_keys, fence_signatures))
+            connection.create_function("pp_v236_fence", 0, lambda: 1)
+            connection.execute(
+                "INSERT INTO pp_fence_receipt_v236 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, expected_final_generation, expected_final_digest,
+                 migration_generation, migration_digest, epoch_generation, epoch_digest,
+                 epoch_schema_digest, successor_schema_digest,
+                 pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, successor_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=expected_final_generation,
+                    fence_digest=expected_final_digest) is not True:
+                return False
+            if (_v234_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True
+                    or history_valid() is not True or receipts() != before):
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
