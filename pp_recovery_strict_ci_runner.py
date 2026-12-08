@@ -1433,6 +1433,86 @@ def verify_receipt_bound_external_evidence(
         return False
 
 
+# v229: receipt continuity under the same write reservation.
+def advance_receipt_bound_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Require migration receipt continuity before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, expected_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v225_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, expected_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
