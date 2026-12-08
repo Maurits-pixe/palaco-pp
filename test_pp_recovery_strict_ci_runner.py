@@ -8940,5 +8940,77 @@ class FunctionIdentityMetadataV173Tests(unittest.TestCase):
         target.__closure__[0].cell_contents = 174
         self.assertFalse(self.verify(target, snapshot))
 
+
+class FunctionMetadataContainerIdentityV174Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+
+    def test_unchanged_function_metadata_container_identities(self):
+        def target(value: int = 174, *, enabled=True):
+            return value
+        target.label = "safe"
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_equal_content_positional_defaults_replacement_rejected(self):
+        def target(value=174):
+            return value
+        proof = self.freeze(target)
+        target.__defaults__ = (174,)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_content_keyword_defaults_replacement_rejected(self):
+        def target(*, value=174):
+            return value
+        proof = self.freeze(target)
+        target.__kwdefaults__ = {"value": 174}
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_content_annotations_replacement_rejected(self):
+        def target(value: int) -> int:
+            return value
+        proof = self.freeze(target)
+        target.__annotations__ = dict(target.__annotations__)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_content_function_attribute_dictionary_replacement_rejected(self):
+        def target():
+            return 174
+        target.label = "safe"
+        proof = self.freeze(target)
+        target.__dict__ = dict(vars(target))
+        self.assertFalse(self.verify(target, proof))
+
+    def test_nested_function_dictionary_replacement_rejected(self):
+        def target():
+            return 174
+        target.flags = {"enabled": True}
+        payload = {"nested": [{"fn": target}]}
+        proof = self.freeze(payload)
+        target.__dict__ = dict(vars(target))
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_existing_inplace_mutation_detection_retained(self):
+        def target(value=None):
+            return value
+        target.__defaults__ = ([174],)
+        proof = self.freeze(target)
+        target.__defaults__[0].append(175)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_existing_closure_binding_detection_retained(self):
+        value = 174
+        def target():
+            return value
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+        target.__closure__[0].cell_contents = 175
+        self.assertFalse(self.verify(target, proof))
+
 if __name__ == "__main__":
     unittest.main()
