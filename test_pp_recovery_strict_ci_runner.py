@@ -13292,5 +13292,117 @@ class AtomicMigrationReceiptV227Tests(unittest.TestCase):
                                     expected_final_digest=self.store.args["successor_digest"]))
 
 
+class MandatoryMigrationReceiptV228Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = SchemaAttestedEvidenceV224Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.args = dict(self.fixture.args)
+        self.gov = self.fixture.fixture.fixture
+        source_pin = self.args["expected_schema_digest"]
+        with closing(sqlite3.connect(self.args["database"])) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V222_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V225_FENCE_SQL + self.runner._V227_RECEIPT_SQL:
+                    target.execute(sql)
+                target_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+        record = {"schema": "palaco-pp-protocol-migration-v1",
+                  "source_protocol": 222, "target_protocol": 225,
+                  "registry_id": self.args["expected_registry_id"],
+                  "generation": self.args["expected_generation"],
+                  "checkpoint_sha256": self.args["expected_registry_digest"].hex(),
+                  "source_schema_sha256": source_pin.hex(),
+                  "target_schema_sha256": target_pin.hex(),
+                  "governance_sha256": sorted(p.hex() for p in self.args["governance_pins"]),
+                  "threshold": 2}
+        message = b"PALACO-PP:PROTOCOL-MIGRATION:v1\x00" + self.gov.encode(record)
+        self.assertTrue(self.runner.migrate_with_signed_execution_receipt(
+            self.args["database"], source_pin, target_pin,
+            tuple(k.sign(message) for k in self.gov.keys), self.gov.public,
+            initial_registry=self.args["initial_registry"],
+            initial_digest=self.args["initial_digest"],
+            initial_generation=self.args["initial_generation"],
+            expected_final_generation=self.args["expected_generation"],
+            expected_final_digest=self.args["expected_registry_digest"],
+            expected_registry_id=self.args["expected_registry_id"],
+            governance_pins=self.args["governance_pins"]))
+        self.args.update(previous_schema_digest=source_pin, expected_schema_digest=target_pin,
+                         migration_generation=self.args["expected_generation"],
+                         migration_digest=self.args["expected_registry_digest"])
+
+    def check(self, **changes):
+        return self.runner.verify_receipt_bound_external_evidence(**dict(self.args, **changes))
+
+    def sql(self, statement, params=()):
+        return self.fixture.fixture.sql(statement, params)
+
+    def pin(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.args["database"])) as db:
+            return hashlib.sha256(self.runner._v223_storage_schema_manifest(db)).digest()
+
+    def test_valid_receipt_bound_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_wrong_migration_generation(self):
+        self.assertFalse(self.check(migration_generation=2))
+
+    def test_wrong_migration_digest(self):
+        self.assertFalse(self.check(migration_digest=bytes(32)))
+
+    def test_wrong_source_schema(self):
+        self.assertFalse(self.check(previous_schema_digest=bytes(32)))
+
+    def test_wrong_target_schema(self):
+        self.assertFalse(self.check(expected_schema_digest=bytes(32)))
+
+    def test_receipt_missing_denied_before_evidence(self):
+        self.sql("DROP TRIGGER pp_v227_receipt_delete")
+        self.sql("DELETE FROM pp_protocol_migration_v227")
+        with patch.object(self.runner, "verify_registered_external_evidence",
+                          wraps=self.runner.verify_registered_external_evidence) as verify:
+            self.assertFalse(self.check())
+            verify.assert_not_called()
+
+    def test_missing_receipt_trigger_even_with_new_pin(self):
+        self.sql("DROP TRIGGER pp_v227_receipt_update")
+        self.assertFalse(self.check(expected_schema_digest=self.pin()))
+
+    def test_receipt_verifier_failure_denied(self):
+        with patch.object(self.runner, "verify_signed_protocol_migration", return_value=False):
+            self.assertFalse(self.check())
+
+    def test_non_boolean_receipt_verdict_denied(self):
+        with patch.object(self.runner, "_v228_receipt_locked", return_value=1):
+            self.assertFalse(self.check())
+
+    def test_historical_audit_failure_denied(self):
+        with patch.object(self.runner, "_v222_audit_locked", return_value=False):
+            self.assertFalse(self.check())
+
+    def test_invalid_evidence_signature(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_wrong_registry_context(self):
+        self.assertFalse(self.check(expected_registry_id="other"))
+
+    def test_receipt_and_audit_share_connection(self):
+        with patch.object(self.runner, "_v222_audit_locked",
+                          wraps=self.runner._v222_audit_locked) as audit:
+            with patch.object(self.runner, "_v228_receipt_locked",
+                              wraps=self.runner._v228_receipt_locked) as receipt:
+                self.assertTrue(self.check())
+                self.assertIs(audit.call_args.args[0], receipt.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
