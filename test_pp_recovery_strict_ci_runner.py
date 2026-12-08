@@ -15293,5 +15293,33 @@ class QuintupleLineageWriterV245Tests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), [False, True])
 
 
+
+class LegacyWriterGuardV246Tests(unittest.TestCase):
+    setUp = FifthLineageReceiptV244Tests.setUp
+    migration_args = FifthLineageReceiptV244Tests.migration_args
+    migrate = FifthLineageReceiptV244Tests.migrate
+
+    def test_four_receipt_writer_denied_on_five_receipt_store(self):
+        self.assertTrue(self.migrate())
+        before = self.fixture.receipts()
+        fifth = self.store.sql("SELECT * FROM pp_fifth_receipt_v244")
+        args = dict(self.fixture.args, expected_schema_digest=self.new,
+                    succession_schema_digest=self.old)
+        self.assertFalse(self.runner.advance_quadruple_lineage_fenced_checkpoint(**args))
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.fixture.receipts(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_fifth_receipt_v244"), fifth)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_legacy_guard_precedes_schema_validation(self):
+        self.assertTrue(self.migrate())
+        args = dict(self.fixture.args, expected_schema_digest=self.new,
+                    succession_schema_digest=self.old)
+        with patch.object(self.runner, "_v242_schema_locked", side_effect=AssertionError("legacy guard must run first")) as check:
+            self.assertFalse(self.runner.advance_quadruple_lineage_fenced_checkpoint(**args))
+            check.assert_not_called()
+        self.assertEqual(self.store.head(), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
