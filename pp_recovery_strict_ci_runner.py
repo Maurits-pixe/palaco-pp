@@ -348,6 +348,65 @@ def verify_signed_signer_registry_transition(
         return False
 
 
+# v217: both independently pinned governance keys sign the same quorum contract.
+def verify_dual_governance_registry_transition(
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Verify a fixed 2-of-2 quorum without granting operational authority."""
+    try:
+        if (type(signatures) is not tuple or len(signatures) != 2
+                or type(governance_keys) is not tuple or len(governance_keys) != 2
+                or type(expected_governance_digests) is not tuple
+                or len(expected_governance_digests) != 2
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        for signature, key, pin in zip(signatures, governance_keys, expected_governance_digests):
+            if (type(signature) is not bytes or len(signature) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or type(pin) is not bytes or len(pin) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if (governance_keys[0] == governance_keys[1]
+                or expected_governance_digests[0] == expected_governance_digests[1]):
+            return False
+        if verify_signer_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation) is not True:
+            return False
+        pins = sorted(pin.hex() for pin in expected_governance_digests)
+        for raw, digest, generation in (
+                (previous, previous_digest, previous_generation),
+                (successor, successor_digest, successor_generation)):
+            entries = _decode_transition_registry(raw, digest, generation)
+            if any(pin in entries for pin in pins):
+                return False
+        record = {
+            "schema": "palaco-pp-registry-quorum-v1",
+            "registry_id": expected_registry_id,
+            "governance_sha256": pins,
+            "threshold": 2,
+            "previous_generation": previous_generation,
+            "successor_generation": successor_generation,
+            "previous_sha256": previous_digest.hex(),
+            "successor_sha256": successor_digest.hex(),
+        }
+        message = b"PALACO-PP:SIGNER-REGISTRY-QUORUM:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        for signature, key in zip(signatures, governance_keys):
+            if Ed25519PublicKey.from_public_bytes(key).verify(signature, message) is not None:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
