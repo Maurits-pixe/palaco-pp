@@ -1303,7 +1303,8 @@ def independently_verify_leaf_evidence(dependency: object, proof: object) -> boo
 def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
     """Require explicit success from both bounded evidence verifiers."""
     try:
-        if _leaf_baseline_intact() is not True:
+        if (_leaf_anchor_continuity_intact() is not True
+                or _leaf_baseline_intact() is not True):
             return False
         primary = verify_leaf_global_bindings
         secondary = independently_verify_leaf_evidence
@@ -1317,7 +1318,8 @@ def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
         secondary_code = secondary.__code__ if secondary_is_function else None
 
         def unchanged():
-            return (_leaf_baseline_intact() is True
+            return (_leaf_anchor_continuity_intact() is True
+                    and _leaf_baseline_intact() is True
                     and verify_leaf_verifier_baseline(primary, secondary) is True
                     and verify_leaf_global_bindings is primary
                     and independently_verify_leaf_evidence is secondary
@@ -1474,6 +1476,26 @@ def _make_leaf_baseline_integrity_check(baseline, checker):
 
 _leaf_baseline_intact = _make_leaf_baseline_integrity_check(
     _LEAF_VERIFIER_BASELINE, verify_leaf_verifier_baseline)
+
+# v210: capture the exact integrity anchor and its closure before gateway use.
+def _make_leaf_anchor_continuity_check(anchor):
+    code = anchor.__code__
+    cells = anchor.__closure__
+    contents = tuple(cell.cell_contents for cell in cells)
+
+    def intact():
+        current = _leaf_baseline_intact
+        return (current is anchor
+                and current.__code__ is code
+                and current.__closure__ is cells
+                and all(cell.cell_contents is saved
+                        for cell, saved in zip(cells, contents)))
+
+    return intact
+
+
+_leaf_anchor_continuity_intact = _make_leaf_anchor_continuity_check(
+    _leaf_baseline_intact)
 
 
 def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
