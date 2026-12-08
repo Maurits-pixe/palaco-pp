@@ -295,6 +295,59 @@ def verify_signer_registry_transition(
         return False
 
 
+# v216: authenticate the exact transition under a separately pinned governance key.
+def verify_signed_signer_registry_transition(
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signature: bytes, governance_key: bytes,
+    expected_governance_digest: bytes, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Verify a governance-bound adjacent transition; never authorize issuance.
+
+    Registry identity, prior head and governance pin must be independently
+    provisioned. No persistence or external trust discovery is performed.
+    """
+    try:
+        if (type(signature) is not bytes or len(signature) != 64
+                or type(governance_key) is not bytes or len(governance_key) != 32
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        if verify_external_integrity_evidence(
+                governance_key, expected_governance_digest, max_bytes=32) is not True:
+            return False
+        if verify_signer_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation) is not True:
+            return False
+        # Keep governance and evidence signing roles disjoint, including tombstones.
+        fingerprint = expected_governance_digest.hex()
+        for raw, digest, generation in (
+                (previous, previous_digest, previous_generation),
+                (successor, successor_digest, successor_generation)):
+            if fingerprint in _decode_transition_registry(raw, digest, generation):
+                return False
+        record = {
+            "schema": "palaco-pp-registry-transition-v1",
+            "registry_id": expected_registry_id,
+            "governance_sha256": fingerprint,
+            "previous_generation": previous_generation,
+            "successor_generation": successor_generation,
+            "previous_sha256": previous_digest.hex(),
+            "successor_sha256": successor_digest.hex(),
+        }
+        message = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=True, allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        key = Ed25519PublicKey.from_public_bytes(governance_key)
+        return key.verify(
+            signature, b"PALACO-PP:SIGNER-REGISTRY-TRANSITION:v1\x00" + message
+        ) is None
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
