@@ -1,0 +1,5 @@
+# v212 — External Evidence Manifest & Revision Binding
+
+Read-only verification of a canonical ASCII JSON manifest, bounded to 4096 bytes, against an independently provisioned SHA-256 digest. Exactly six fields: schema, revision (40 lowercase hexadecimal Git SHA-1 characters), purpose, artifact_id, size, sha256. Canonical encoding uses sorted keys and compact separators; noncanonical encodings and duplicate keys fail closed. The expected revision, purpose and artifact ID are supplied separately and matched exactly. Artifact bytes remain limited to 16 MiB and checked against manifest size and digest.
+
+This is a digest-bound manifest contract, not signature verification. Independent provisioning of the expected manifest digest and context remains an external prerequisite. No freshness, signer identity, external trust root or runtime isolation is established. The existing gateway is unchanged; no authorization is granted. Twelve synthetic test methods cover positive and negative cases. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
