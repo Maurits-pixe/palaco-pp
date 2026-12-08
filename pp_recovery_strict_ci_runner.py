@@ -130,6 +130,42 @@ def verify_external_evidence_manifest(
         return False
 
 
+# v213: authenticate a canonical manifest under a separately pinned Ed25519 key.
+def verify_signed_external_evidence_manifest(
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, expected_signer_digest: bytes, *,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Verify domain-separated signature and pinned key, never authorize.
+
+    The expected signer digest and manifest context must be provisioned
+    independently. The optional cryptography backend is required here.
+    """
+    try:
+        if (type(signature) is not bytes or len(signature) != 64
+                or type(public_key) is not bytes or len(public_key) != 32
+                or type(expected_signer_digest) is not bytes
+                or len(expected_signer_digest) != 32
+                or type(manifest) is not bytes or not 1 <= len(manifest) <= 4096):
+            return False
+        if verify_external_integrity_evidence(
+                public_key, expected_signer_digest, max_bytes=32) is not True:
+            return False
+        if verify_external_evidence_manifest(
+                artifact, manifest, expected_manifest_digest,
+                expected_revision=expected_revision,
+                expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is not True:
+            return False
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        key = Ed25519PublicKey.from_public_bytes(public_key)
+        return key.verify(
+            signature, b"PALACO-PP:EXTERNAL-EVIDENCE-MANIFEST:v1\x00" + manifest
+        ) is None
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
