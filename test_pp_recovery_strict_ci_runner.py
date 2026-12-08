@@ -10495,7 +10495,7 @@ class OneHopDependencyAttributeIntegrityV190Tests(unittest.TestCase):
             return 190
         dependency.flags = [190]
         proof = self.snapshot_dependency(dependency)
-        self.assertEqual(len(proof), 6)
+        self.assertEqual(len(proof), 7)
         self.assertTrue(self.verify_dependency(dependency, proof))
         self.assertFalse(self.verify_dependency(dependency, proof[:2]))
         forged = (*proof[:2], dict(vars(dependency)), *proof[3:])
@@ -10577,7 +10577,7 @@ class OneHopDependencyIdentityLabelsV191Tests(unittest.TestCase):
         def dependency():
             return 191
         proof = self.snapshot_dependency(dependency)
-        self.assertEqual(len(proof), 6)
+        self.assertEqual(len(proof), 7)
         self.assertTrue(self.verify_dependency(dependency, proof))
         self.assertFalse(self.verify_dependency(dependency, proof[:5]))
         forged = (*proof[:5], proof[5][:3])
@@ -10591,6 +10591,105 @@ class OneHopDependencyIdentityLabelsV191Tests(unittest.TestCase):
         proof = self.freeze(target)
         dependency.flags["active"].append(False)
         self.assertFalse(self.verify(target, proof))
+
+
+class OneHopDependencyClosureV192Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_one_hop_dependency_metadata,
+            verify_one_hop_dependency_metadata)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_dependency = snapshot_one_hop_dependency_metadata
+        self.verify_dependency = verify_one_hop_dependency_metadata
+
+    @staticmethod
+    def referencing(dependency):
+        namespace = {"DEPENDENCY": dependency}
+        exec("def callback(): return DEPENDENCY()", namespace)
+        callback = namespace["callback"]
+        outer = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", outer)
+        return outer["target"]
+
+    def test_unchanged_captured_state_accepted(self):
+        captured = [192]
+        def dependency():
+            return captured
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_equal_content_captured_rebinding_rejected(self):
+        captured = [192]
+        def dependency():
+            return captured
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        captured = list(captured)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_inplace_captured_list_mutation_rejected(self):
+        captured = [192]
+        def dependency():
+            return captured
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        captured.append(193)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_nested_container_substitution_rejected(self):
+        captured = {"items": [[192]]}
+        def dependency():
+            return captured
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        captured["items"][0] = list(captured["items"][0])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_nested_function_reference_captured_mutation_rejected(self):
+        captured = {"values": [192]}
+        def dependency():
+            return captured
+        target = self.referencing(dependency)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        captured["values"].append(193)
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_dependency_without_closure_supported(self):
+        def dependency():
+            return 192
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+        self.assertIsNone(self.snapshot_dependency(dependency)[6])
+
+    def test_forged_and_legacy_closure_proofs_rejected(self):
+        captured = [192]
+        def dependency():
+            return captured
+        proof = self.snapshot_dependency(dependency)
+        self.assertEqual(len(proof), 7)
+        self.assertTrue(self.verify_dependency(dependency, proof))
+        self.assertFalse(self.verify_dependency(dependency, proof[:6]))
+        saved = proof[6][0]
+        forged_entry = (saved[0], saved[1], saved[2], list(captured), saved[4])
+        forged = (*proof[:6], (forged_entry,))
+        self.assertFalse(self.verify_dependency(dependency, forged))
+
+    def test_empty_one_hop_closure_cell_fails_closed(self):
+        def outer():
+            captured = 192
+            def dependency():
+                return captured
+            del captured
+            return dependency
+        target = self.referencing(outer())
+        self.assertIsNone(self.freeze(target))
 
 if __name__ == "__main__":
     unittest.main()
