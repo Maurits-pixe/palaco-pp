@@ -1142,6 +1142,34 @@ def verify_container_identity_tree(
         return False
 
 
+def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
+    """Freeze three execution-metadata channels of an exact Python function."""
+    if type(callback) is not types.FunctionType:
+        raise ValueError("global callback must be an exact Python function")
+    channels = (
+        callback.__defaults__,
+        callback.__kwdefaults__,
+        callback.__annotations__,
+    )
+    snapshots = tuple(freeze_factory_metadata_tree(item) for item in channels)
+    if any(snapshot is None for snapshot in snapshots):
+        raise ValueError("unsafe global callback metadata state")
+    return snapshots
+
+
+def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
+    """Validate metadata contents without executing the referenced callback."""
+    if (type(callback) is not types.FunctionType or type(proof) is not tuple
+            or len(proof) != 3):
+        return False
+    return all(
+        verify_factory_metadata_tree(value, snapshot)
+        for value, snapshot in zip(
+            (callback.__defaults__, callback.__kwdefaults__,
+             callback.__annotations__), proof)
+    )
+
+
 def snapshot_function_global_bindings(fn: object, *, max_names: int = 256) -> tuple:
     """Pin global-dict identity and present/absent co_names bindings."""
     if type(fn) is not types.FunctionType:
@@ -1172,6 +1200,10 @@ def snapshot_function_global_bindings(fn: object, *, max_names: int = 256) -> tu
             (namespace[name].__annotations__
              if name in namespace and type(namespace[name]) is types.FunctionType
              else None),
+            # v181: bounded snapshots capture in-place metadata modifications.
+            (snapshot_global_callback_metadata_tree(namespace[name])
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
         )
         for name in names
     )
@@ -1194,7 +1226,7 @@ def verify_function_global_bindings(fn: object, proof: object) -> bool:
         return False
     namespace = fn.__globals__
     for name, entry in zip(names, proof[1]):
-        if (type(entry) is not tuple or len(entry) != 7
+        if (type(entry) is not tuple or len(entry) != 8
                 or type(entry[0]) is not str or entry[0] != name
                 or type(entry[1]) is not bool):
             return False
@@ -1209,7 +1241,8 @@ def verify_function_global_bindings(fn: object, proof: object) -> bool:
                     or target.__code__ is not entry[3]
                     or target.__defaults__ is not entry[4]
                     or target.__kwdefaults__ is not entry[5]
-                    or target.__annotations__ is not entry[6]):
+                    or target.__annotations__ is not entry[6]
+                    or not verify_global_callback_metadata_tree(target, entry[7])):
                 return False
         elif any(item is not None for item in entry[3:]):
             return False
