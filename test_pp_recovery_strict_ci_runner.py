@@ -12948,5 +12948,119 @@ class SchemaAttestedEvidenceV224Tests(unittest.TestCase):
             self.assertFalse(self.check())
 
 
+class WriterProtocolRevocationV225Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = MandatorySchemaBindingV224Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.fixture
+        self.old_pin = self.fixture.pin
+        # Construct a synthetic target catalog on an isolated copy, never on the live store.
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V222_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V225_FENCE_SQL:
+                    target.execute(sql)
+                self.new_pin = hashlib.sha256(
+                    self.runner._v223_storage_schema_manifest(target)).digest()
+
+    def migrate(self, **changes):
+        args = dict(database=self.store.database,
+                    previous_schema_digest=self.old_pin,
+                    successor_schema_digest=self.new_pin,
+                    initial_registry=self.store.args["previous"],
+                    initial_digest=self.store.args["previous_digest"],
+                    initial_generation=2, expected_final_generation=2,
+                    expected_final_digest=self.store.args["previous_digest"],
+                    expected_registry_id="recovery", governance_pins=self.store.fixture.pins)
+        return self.runner.migrate_governance_writer_protocol(**dict(args, **changes))
+
+    def advance(self, **changes):
+        args = dict(self.store.args, database=self.store.database,
+                    initial_registry=self.store.args["previous"],
+                    initial_digest=self.store.args["previous_digest"],
+                    initial_generation=2, expected_schema_digest=self.new_pin)
+        return self.runner.advance_protocol_bound_governance_checkpoint(**dict(args, **changes))
+
+    def triggers(self):
+        return self.store.sql("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
+
+    def test_migration_and_new_writer(self):
+        self.assertTrue(self.migrate())
+        self.assertTrue(self.advance())
+        self.assertEqual(self.store.head(), 3)
+
+    def test_unmigrated_store_denies_new_writer(self):
+        self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+
+    def test_v224_writer_revoked(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.fixture.advance(expected_schema_digest=self.new_pin))
+        self.assertEqual(self.store.head(), 2)
+
+    def test_v222_writer_revoked(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.store.advance())
+
+    def test_v219_writer_revoked(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.runner.advance_governance_checkpoint(
+            **dict(self.store.args, database=self.store.database)))
+
+    def test_wrong_target_pin_rolls_back_migration(self):
+        before = self.triggers()
+        self.assertFalse(self.migrate(successor_schema_digest=bytes(32)))
+        self.assertEqual(self.triggers(), before)
+        self.assertTrue(self.fixture.advance())
+
+    def test_wrong_source_pin_denied(self):
+        before = self.triggers()
+        self.assertFalse(self.migrate(previous_schema_digest=bytes(32)))
+        self.assertEqual(self.triggers(), before)
+
+    def test_wrong_history_anchor_denied(self):
+        self.assertFalse(self.migrate(expected_final_digest=bytes(32)))
+
+    def test_repeated_migration_denied(self):
+        self.assertTrue(self.migrate())
+        self.assertFalse(self.migrate())
+
+    def test_old_connection_function_cannot_write(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertTrue(self.migrate())
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.create_function("pp_v222_writer", 0, lambda: 1)
+            with self.assertRaises(sqlite3.Error):
+                db.execute("UPDATE pp_governance_checkpoint_v218 SET generation=9")
+        self.assertEqual(self.store.head(), 2)
+
+    def test_missing_new_trigger_denies_writer(self):
+        self.assertTrue(self.migrate())
+        self.store.sql("DROP TRIGGER pp_v225_head_update")
+        self.assertFalse(self.advance())
+
+    def test_concurrent_new_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertTrue(self.migrate())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+
+    def test_new_writer_postcheck_rolls_back(self):
+        self.assertTrue(self.migrate())
+        with patch.object(self.runner, "_v225_schema_locked", side_effect=[True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+
 if __name__ == "__main__":
     unittest.main()
