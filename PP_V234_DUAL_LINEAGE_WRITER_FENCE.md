@@ -1,0 +1,5 @@
+# v234 — Dual-Lineage Writer Capability Enforcement & Legacy Bypass Prevention
+
+Explicit atomic migration checks pinned v230 catalog, full anchored history and both signed receipts, replaces six writer triggers with v234 equivalents, checks the independently pinned successor catalog, and repeats history and exact receipt comparison before commit. The new writer uses the v234 connection-local function and requires both receipts before and after the CAS/journal write. The historical epoch catalog pin remains separate from the current catalog pin. Twelve synthetic tests cover legacy rejection, rollback, concurrency and receipt preservation.
+
+This is compatibility fencing, not authentication or privilege isolation against arbitrary SQL clients. Unmigrated stores and old interfaces remain available. The v234 fence migration is not separately signed or durably journaled, and older readers reject the migrated catalog. External authenticated pins, independent execution witnesses, physical storage protection and fresh anchors remain prerequisites. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
