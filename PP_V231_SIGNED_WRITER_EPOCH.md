@@ -1,0 +1,5 @@
+# v231 — Signed Writer Epoch Succession & Protocol-Aware Evidence Continuity
+
+The new verifier requires two distinct pinned Ed25519 keys over canonical ASCII JSON under domain PALACO-PP:WRITER-EPOCH:v1 plus one NUL byte. The contract binds epoch 225 to 230, source and target schema digests, registry identity, epoch checkpoint, original migration checkpoint and sorted governance pins. The new reader verifies this statement, the current catalog and fence, full anchored history, exact durable v227 receipt, historical epoch checkpoint, and registered evidence in a single read-only storage snapshot. Fifteen synthetic regression methods cover the reader and succession bindings.
+
+The epoch statement is not proof of actual execution or trusted time. The v230 migration writer does not yet require or atomically store it, and older interfaces remain callable. External authenticated pins, independent custody, durable epoch execution evidence, physical storage protection and fresh external anchors remain prerequisites. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.
