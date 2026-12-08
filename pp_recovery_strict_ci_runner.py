@@ -1668,6 +1668,119 @@ def advance_epoch_bound_governance_checkpoint(
         return False
 
 
+# v231: separately signed epoch succession and epoch-aware evidence reader.
+def verify_signed_writer_epoch(
+    source_digest: bytes, target_digest: bytes, checkpoint_digest: bytes,
+    migration_digest: bytes, signatures: tuple, governance_keys: tuple,
+    governance_pins: tuple, *, checkpoint_generation: int,
+    migration_generation: int, registry_id: str
+) -> bool:
+    """Verify a statement of succession, not independent proof of execution."""
+    try:
+        if (any(type(d) is not bytes or len(d) != 32 for d in
+                (source_digest, target_digest, checkpoint_digest, migration_digest))
+                or source_digest == target_digest
+                or type(checkpoint_generation) is not int
+                or type(migration_generation) is not int
+                or not 1 <= migration_generation <= checkpoint_generation <= 2**63 - 1
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or any(type(v) is not tuple or len(v) != 2 for v in
+                       (signatures, governance_keys, governance_pins))):
+            return False
+        for sig, key, pin in zip(signatures, governance_keys, governance_pins):
+            if (type(sig) is not bytes or len(sig) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if governance_keys[0] == governance_keys[1] or governance_pins[0] == governance_pins[1]:
+            return False
+        record = {"schema": "palaco-pp-writer-epoch-v1",
+                  "source_epoch": 225, "target_epoch": 230,
+                  "registry_id": registry_id,
+                  "generation": checkpoint_generation,
+                  "checkpoint_sha256": checkpoint_digest.hex(),
+                  "migration_generation": migration_generation,
+                  "migration_sha256": migration_digest.hex(),
+                  "source_schema_sha256": source_digest.hex(),
+                  "target_schema_sha256": target_digest.hex(),
+                  "governance_sha256": sorted(p.hex() for p in governance_pins),
+                  "threshold": 2}
+        message = b"PALACO-PP:WRITER-EPOCH:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        return all(Ed25519PublicKey.from_public_bytes(key).verify(sig, message) is None
+                   for sig, key in zip(signatures, governance_keys))
+    except Exception:
+        return False
+
+
+def verify_epoch_bound_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes, epoch_signatures: tuple, epoch_keys: tuple
+) -> bool:
+    """Check receipt, epoch succession, schema and history in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_writer_epoch(
+                receipt_schema_digest, expected_schema_digest, epoch_digest,
+                migration_digest, epoch_signatures, epoch_keys, governance_pins,
+                checkpoint_generation=epoch_generation, migration_generation=migration_generation,
+                registry_id=expected_registry_id) is not True:
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if epoch_generation == initial_generation:
+                if epoch_digest != initial_digest:
+                    return False
+            elif connection.execute(
+                    "SELECT successor_digest FROM pp_governance_journal_v219 "
+                    "WHERE registry_id=? AND generation=?",
+                    (expected_registry_id, epoch_generation)).fetchone() != (epoch_digest,):
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 class TrackingTextTestResult(unittest.TextTestResult):
     """Record each test actually started by unittest, including repeats."""
 
