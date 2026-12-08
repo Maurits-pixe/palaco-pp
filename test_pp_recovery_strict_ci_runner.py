@@ -12540,5 +12540,108 @@ class HistoricalGovernanceJournalV220Tests(unittest.TestCase):
         self.assertFalse(self.audit(expected_final_generation=4, expected_final_digest=nd))
 
 
+class MandatoryHistoricalAuditV221Tests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        import pathlib
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.runner = runner
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.database = str(pathlib.Path(self.temp.name) / "gate.sqlite")
+        self.fixture = DualGovernanceRegistryTransitionV217Tests()
+        self.fixture.setUp()
+        key = Ed25519PrivateKey.generate()
+        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        sha = self.fixture.hashlib.sha256
+        self.fixture.new["signers"].append(
+            {"sha256": sha(public).hexdigest(), "status": "active",
+             "purposes": ["recovery-ci"]})
+        transition, _ = self.fixture.arguments()
+        self.assertTrue(runner.initialize_governance_checkpoint(
+            self.database, "recovery", transition["previous"],
+            transition["previous_digest"], generation=2,
+            governance_pins=self.fixture.pins))
+        self.assertTrue(runner.advance_governance_checkpoint(
+            **dict(transition, database=self.database)))
+        artifact = b"synthetic audited evidence"
+        manifest = self.fixture.encode({
+            "schema": "palaco-pp-evidence-v1", "revision": "a" * 40,
+            "purpose": "recovery-ci", "artifact_id": "receipt-python311",
+            "size": len(artifact), "sha256": sha(artifact).hexdigest(),
+        })
+        self.args = dict(database=self.database,
+                         initial_registry=transition["previous"],
+                         initial_digest=transition["previous_digest"],
+                         registry=transition["successor"],
+                         expected_registry_digest=transition["successor_digest"],
+                         artifact=artifact, manifest=manifest,
+                         expected_manifest_digest=sha(manifest).digest(),
+                         signature=key.sign(b"PALACO-PP:EXTERNAL-EVIDENCE-MANIFEST:v1\x00" + manifest),
+                         public_key=public, initial_generation=2, expected_generation=3,
+                         expected_registry_id="recovery", governance_pins=self.fixture.pins,
+                         expected_revision="a" * 40, expected_purpose="recovery-ci",
+                         expected_artifact_id="receipt-python311")
+
+    def check(self, **changes):
+        return self.runner.verify_historically_audited_external_evidence(
+            **dict(self.args, **changes))
+
+    def sql(self, statement, params=()):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute(statement, params)
+            db.commit()
+
+    def test_valid_history_and_signed_evidence(self):
+        self.assertIs(self.check(), True)
+
+    def test_missing_journal_denied_before_evidence_check(self):
+        self.sql("DELETE FROM pp_governance_journal_v219")
+        with patch.object(self.runner, "verify_registered_external_evidence",
+                          wraps=self.runner.verify_registered_external_evidence) as verify:
+            self.assertFalse(self.check())
+            verify.assert_not_called()
+
+    def test_tampered_history_denied(self):
+        self.sql("UPDATE pp_governance_journal_v219 SET signature_a=?", (bytes(64),))
+        self.assertFalse(self.check())
+
+    def test_legacy_unjournaled_head_change_denied(self):
+        self.sql("UPDATE pp_governance_checkpoint_v218 SET generation=4")
+        self.assertFalse(self.check())
+
+    def test_wrong_registry_bytes_denied(self):
+        self.assertFalse(self.check(registry=b"{}"))
+
+    def test_wrong_initial_anchor_denied(self):
+        self.assertFalse(self.check(initial_digest=bytes(32)))
+
+    def test_wrong_governance_pins_denied(self):
+        self.assertFalse(self.check(governance_pins=(bytes(32), self.fixture.pins[1])))
+
+    def test_bad_evidence_signature_denied(self):
+        self.assertFalse(self.check(signature=bytes(64)))
+
+    def test_bad_artifact_and_context_denied(self):
+        self.assertFalse(self.check(artifact=b"tampered"))
+        self.assertFalse(self.check(expected_revision="b" * 40))
+
+    def test_audit_exception_denied(self):
+        with patch.object(self.runner, "audit_governance_journal", side_effect=RuntimeError):
+            self.assertFalse(self.check())
+
+    def test_non_boolean_audit_verdict_denied(self):
+        with patch.object(self.runner, "audit_governance_journal", return_value=1):
+            self.assertFalse(self.check())
+
+    def test_non_boolean_evidence_verdict_denied(self):
+        with patch.object(self.runner, "verify_registered_external_evidence", return_value=1):
+            self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()
