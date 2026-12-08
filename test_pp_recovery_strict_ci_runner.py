@@ -12101,5 +12101,125 @@ class SignedRegistryTransitionV216Tests(unittest.TestCase):
             self.assertFalse(self.check())
 
 
+class DualGovernanceRegistryTransitionV217Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import copy
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.hashlib = hashlib
+        self.json = json
+        self.verify = runner.verify_dual_governance_registry_transition
+        self.keys = tuple(Ed25519PrivateKey.generate() for _ in range(2))
+        self.public = tuple(k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                            for k in self.keys)
+        self.pins = tuple(hashlib.sha256(k).digest() for k in self.public)
+        self.old = {"schema": "palaco-pp-signer-registry-v1", "generation": 2,
+                    "signers": [{"sha256": "a" * 64, "status": "revoked",
+                                 "purposes": ["ci"]}]}
+        self.new = copy.deepcopy(self.old)
+        self.new["generation"] = 3
+        self.domain = b"PALACO-PP:SIGNER-REGISTRY-QUORUM:v1\x00"
+
+    def encode(self, value):
+        return self.json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    def arguments(self):
+        old, new = self.encode(self.old), self.encode(self.new)
+        od, nd = self.hashlib.sha256(old).digest(), self.hashlib.sha256(new).digest()
+        message = self.domain + self.encode({
+            "schema": "palaco-pp-registry-quorum-v1", "registry_id": "recovery",
+            "governance_sha256": sorted(p.hex() for p in self.pins), "threshold": 2,
+            "previous_generation": 2, "successor_generation": 3,
+            "previous_sha256": od.hex(), "successor_sha256": nd.hex(),
+        })
+        return dict(previous=old, successor=new, previous_digest=od, successor_digest=nd,
+                    signatures=tuple(k.sign(message) for k in self.keys),
+                    governance_keys=self.public, expected_governance_digests=self.pins,
+                    previous_generation=2, successor_generation=3,
+                    expected_registry_id="recovery"), message
+
+    def check(self, **changes):
+        args, _ = self.arguments()
+        return self.verify(**dict(args, **changes))
+
+    def test_valid_dual_quorum(self):
+        self.assertIs(self.check(), True)
+
+    def test_one_signature_rejected(self):
+        args, _ = self.arguments()
+        self.assertFalse(self.check(signatures=args["signatures"][:1]))
+
+    def test_either_invalid_signature_rejected(self):
+        args, _ = self.arguments()
+        for index in range(2):
+            signatures = list(args["signatures"])
+            signatures[index] = bytes(64)
+            self.assertFalse(self.check(signatures=tuple(signatures)))
+
+    def test_duplicate_key_cannot_supply_quorum(self):
+        args, _ = self.arguments()
+        self.assertFalse(self.check(governance_keys=(self.public[0],) * 2,
+                                    expected_governance_digests=(self.pins[0],) * 2,
+                                    signatures=(args["signatures"][0],) * 2))
+
+    def test_duplicate_pin_denied(self):
+        self.assertFalse(self.check(expected_governance_digests=(self.pins[0],) * 2))
+
+    def test_wrong_pin_denied(self):
+        self.assertFalse(self.check(expected_governance_digests=(self.pins[0], bytes(32))))
+
+    def test_swapped_signatures_denied(self):
+        args, _ = self.arguments()
+        self.assertFalse(self.check(signatures=args["signatures"][::-1]))
+
+    def test_complete_tuple_reordering_allowed(self):
+        args, _ = self.arguments()
+        self.assertTrue(self.check(signatures=args["signatures"][::-1],
+                                   governance_keys=self.public[::-1],
+                                   expected_governance_digests=self.pins[::-1]))
+
+    def test_cross_registry_replay_denied(self):
+        self.assertFalse(self.check(expected_registry_id="other"))
+
+    def test_cross_domain_denied(self):
+        _, message = self.arguments()
+        wrong = b"OTHER\x00" + message[len(self.domain):]
+        self.assertFalse(self.check(signatures=tuple(k.sign(wrong) for k in self.keys)))
+
+    def test_successor_substitution_denied(self):
+        args, _ = self.arguments()
+        self.new["signers"].append({"sha256": "b" * 64, "status": "active",
+                                    "purposes": ["ci"]})
+        raw = self.encode(self.new)
+        args.update(successor=raw, successor_digest=self.hashlib.sha256(raw).digest())
+        self.assertFalse(self.verify(**args))
+
+    def test_revocation_reactivation_denied_even_with_quorum(self):
+        self.new["signers"][0]["status"] = "active"
+        self.assertFalse(self.check())
+
+    def test_either_governance_key_conflicts_with_evidence_role(self):
+        for pin in self.pins:
+            self.new["signers"].append({"sha256": pin.hex(), "status": "active",
+                                        "purposes": ["ci"]})
+            self.assertFalse(self.check())
+            self.new["signers"].pop()
+
+    def test_mutable_collection_denied(self):
+        args, _ = self.arguments()
+        self.assertFalse(self.check(signatures=list(args["signatures"])))
+
+    def test_invalid_prior_anchor_denied(self):
+        self.assertFalse(self.check(previous_digest=bytes(32)))
+
+    def test_backend_failure_denied(self):
+        with patch("cryptography.hazmat.primitives.asymmetric.ed25519.Ed25519PublicKey.from_public_bytes",
+                   side_effect=RuntimeError):
+            self.assertFalse(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()
