@@ -10182,7 +10182,7 @@ class CallbackGlobalFunctionCodeV187Tests(unittest.TestCase):
         proof = self.snapshot_globals(callback)
         self.assertTrue(self.verify_globals(callback, proof))
         entry = proof[1][0]
-        self.assertEqual(len(entry), 7)
+        self.assertEqual(len(entry), 8)
         self.assertFalse(self.verify_globals(callback, (proof[0], (entry[:3],))))
         forged = (proof[0], ((entry[0], entry[1], entry[2],
                               replacement.__code__, *entry[4:]),))
@@ -10279,7 +10279,7 @@ class CallbackGlobalFunctionExecutionMetadataV188Tests(unittest.TestCase):
         callback = self.callback_with_dependency(dependency)
         proof = self.snapshot_globals(callback)
         entry = proof[1][0]
-        self.assertEqual(len(entry), 7)
+        self.assertEqual(len(entry), 8)
         self.assertTrue(self.verify_globals(callback, proof))
         self.assertFalse(self.verify_globals(callback, (proof[0], (entry[:4],))))
         forged = (proof[0], ((entry[0], entry[1], entry[2],
@@ -10295,6 +10295,115 @@ class CallbackGlobalFunctionExecutionMetadataV188Tests(unittest.TestCase):
         snap = self.freeze(target)
         dependency.__code__ = replacement.__code__
         self.assertFalse(self.verify(target, snap))
+
+
+class OneHopDependencyNestedMetadataV189Tests(unittest.TestCase):
+    def setUp(self):
+        from pp_recovery_strict_ci_runner import (
+            freeze_factory_metadata_tree, verify_factory_metadata_tree,
+            snapshot_callback_own_global_bindings,
+            verify_callback_own_global_bindings,
+            snapshot_one_hop_dependency_metadata,
+            verify_one_hop_dependency_metadata)
+        self.freeze = freeze_factory_metadata_tree
+        self.verify = verify_factory_metadata_tree
+        self.snapshot_globals = snapshot_callback_own_global_bindings
+        self.verify_globals = verify_callback_own_global_bindings
+        self.snapshot_dependency = snapshot_one_hop_dependency_metadata
+        self.verify_dependency = verify_one_hop_dependency_metadata
+
+    @staticmethod
+    def referencing(dependency):
+        namespace = {"DEPENDENCY": dependency}
+        exec("def callback(): return DEPENDENCY()", namespace)
+        callback = namespace["callback"]
+        outer_namespace = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", outer_namespace)
+        return outer_namespace["target"]
+
+    def test_unchanged_nested_metadata_accepted(self):
+        def dependency(value=None, *, options=None):
+            return value
+        dependency.__defaults__ = ({"items": [[189]]},)
+        dependency.__kwdefaults__ = {"options": {"flags": [True]}}
+        dependency.__annotations__ = {"value": {"types": ["safe"]}}
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
+
+    def test_inplace_positional_default_mutation_rejected(self):
+        def dependency(value=None):
+            return value
+        dependency.__defaults__ = ({"items": [189]},)
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        dependency.__defaults__[0]["items"].append(190)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_equal_nested_list_substitution_rejected(self):
+        def dependency(value=None):
+            return value
+        dependency.__defaults__ = ({"items": [[189]]},)
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        items = dependency.__defaults__[0]["items"]
+        items[0] = list(items[0])
+        self.assertFalse(self.verify(target, proof))
+
+    def test_nested_keyword_default_dictionary_substitution_rejected(self):
+        def dependency(*, options=None):
+            return options
+        dependency.__kwdefaults__ = {"options": {"flags": [True]}}
+        target = self.referencing(dependency)
+        proof = self.freeze(target)
+        old = dependency.__kwdefaults__["options"]
+        dependency.__kwdefaults__["options"] = dict(old)
+        self.assertFalse(self.verify(target, proof))
+
+    def test_annotation_content_change_rejected_inside_nested_payload(self):
+        def dependency(value):
+            return value
+        dependency.__annotations__ = {"value": {"types": ["safe"]}}
+        target = self.referencing(dependency)
+        payload = {"callbacks": [target]}
+        proof = self.freeze(payload)
+        dependency.__annotations__["value"]["types"][0] = "unsafe"
+        self.assertFalse(self.verify(payload, proof))
+
+    def test_forged_and_legacy_one_hop_proof_rejected(self):
+        def dependency(value=None):
+            return value
+        dependency.__defaults__ = ([189],)
+        target = self.referencing(dependency)
+        callback = target.__globals__["GLOBAL_CALLBACK"]
+        proof = self.snapshot_globals(callback)
+        entry = proof[1][0]
+        self.assertEqual(len(entry), 8)
+        self.assertTrue(self.verify_globals(callback, proof))
+        self.assertFalse(self.verify_globals(callback, (proof[0], (entry[:7],))))
+        forged = (*entry[:7], ((), ()))
+        self.assertFalse(self.verify_globals(callback, (proof[0], (forged,))))
+
+    def test_cyclic_dependency_metadata_fails_closed(self):
+        def dependency(value=None):
+            return value
+        cycle = []
+        cycle.append(cycle)
+        dependency.__defaults__ = (cycle,)
+        target = self.referencing(dependency)
+        self.assertIsNone(self.freeze(target))
+
+    def test_nonfunction_callback_dependency_still_supported(self):
+        namespace = {"DEPENDENCY": 189}
+        exec("def callback(): return DEPENDENCY", namespace)
+        callback = namespace["callback"]
+        outer = {"GLOBAL_CALLBACK": callback}
+        exec("def target(): return GLOBAL_CALLBACK()", outer)
+        target = outer["target"]
+        proof = self.freeze(target)
+        self.assertIsNotNone(proof)
+        self.assertTrue(self.verify(target, proof))
 
 if __name__ == "__main__":
     unittest.main()
