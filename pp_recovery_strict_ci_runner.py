@@ -1154,8 +1154,16 @@ def snapshot_callback_own_global_bindings(
             or any(type(name) is not str for name in names)
             or len(set(names)) != len(names)):
         raise ValueError("invalid callback global names")
+    # v187: a global function object may retain identity while its code
+    # changes. Pin one-hop code identity without recursive traversal.
     return (namespace, tuple(
-        (name, name in namespace, namespace[name] if name in namespace else None)
+        (
+            name, name in namespace,
+            namespace[name] if name in namespace else None,
+            (namespace[name].__code__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+        )
         for name in names
     ))
 
@@ -1177,14 +1185,22 @@ def verify_callback_own_global_bindings(
         return False
     namespace = callback.__globals__
     for name, saved in zip(names, proof[1]):
-        if (type(saved) is not tuple or len(saved) != 3
+        if (type(saved) is not tuple or len(saved) != 4
                 or type(saved[0]) is not str or saved[0] != name
                 or type(saved[1]) is not bool
                 or (name in namespace) is not saved[1]):
             return False
-        if saved[1] and namespace[name] is not saved[2]:
-            return False
-        if not saved[1] and saved[2] is not None:
+        if saved[1]:
+            current = namespace[name]
+            if current is not saved[2]:
+                return False
+            if type(current) is types.FunctionType:
+                if (type(saved[3]) is not types.CodeType
+                        or current.__code__ is not saved[3]):
+                    return False
+            elif saved[3] is not None:
+                return False
+        elif saved[2] is not None or saved[3] is not None:
             return False
     return True
 
