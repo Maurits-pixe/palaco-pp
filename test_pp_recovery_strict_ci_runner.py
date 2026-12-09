@@ -16399,5 +16399,139 @@ class SeptupleWriterV259Tests(unittest.TestCase):
         self.assert_preserved(2)
 
 
+
+
+class AtomicProtectionV261Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        from pp_v260_receipt_protection import RECEIPT_TABLES, REPLACEMENT_GUARD_SQL
+        self.fixture = SeptupleWriterV259Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.migrate()
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.gov = self.store.fixture
+        self.tables = RECEIPT_TABLES
+        self.guards = REPLACEMENT_GUARD_SQL
+        self.before = tuple(self.store.sql("SELECT * FROM " + table)[0] for table in self.tables)
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.guards + self.runner._V261_PROTECTION_SQL:
+                    target.execute(sql)
+                self.new = hashlib.sha256(self.runner._v261_storage_schema_manifest(target)).digest()
+
+    def install(self, **changes):
+        from pp_v260_receipt_protection import succession_message
+        a = dict(self.fixture.args)
+        for key in ("previous", "successor", "previous_generation", "successor_generation",
+                    "previous_digest", "successor_digest", "signatures", "governance_keys"):
+            a.pop(key)
+        generation, digest = self.store.sql(
+            "SELECT generation,digest FROM pp_governance_checkpoint_v218")[0]
+        a.update(governance_pins=a.pop("expected_governance_digests"),
+                 final_generation=generation, final_digest=digest,
+                 protected_schema_digest=self.new)
+        a.update(changes)
+        protocols = (227, 232, 236, 240, 244, 250, 256)
+        generations = tuple(a[n+"_generation"] for n in
+                            ("migration", "epoch", "fence", "succession", "fifth", "sixth", "seventh"))
+        lineage = tuple((g, self.runner._v261_receipt_row_digest(p, row))
+                        for p, g, row in zip(protocols, generations, self.before))
+        message = succession_message(a["expected_registry_id"], a["final_generation"],
+            a["final_digest"], a["expected_schema_digest"], a["protected_schema_digest"],
+            lineage, a["governance_pins"])
+        a.setdefault("protection_keys", self.gov.public)
+        a.setdefault("protection_signatures", tuple(k.sign(message) for k in self.gov.keys))
+        return self.runner.install_v261_receipt_protection(**a)
+
+    def assert_preserved(self):
+        self.assertEqual(tuple(self.store.sql("SELECT * FROM " + table)[0]
+                               for table in self.tables), self.before)
+
+    def assert_uninstalled(self):
+        self.assert_preserved()
+        self.assertEqual(self.store.sql("SELECT name FROM sqlite_schema WHERE name GLOB 'pp_v260_receipt_*' OR name GLOB 'pp_protection_*v261*'"), [])
+
+    def test_atomic_installation(self):
+        self.assertTrue(self.install())
+        self.assert_preserved()
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_protection_receipt_v261"), [(1,)])
+        self.assertEqual(len(self.store.sql("SELECT name FROM sqlite_schema WHERE name GLOB 'pp_v260_receipt_*'")), 7)
+        self.assertEqual(len(self.store.sql("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'pp_protection_v261_*'")), 3)
+
+    def test_install_after_three_writes(self):
+        for generation in (3, 4, 5):
+            self.assertTrue(self.fixture.advance())
+            self.fixture.next_transition()
+        self.assertTrue(self.install())
+        self.assertEqual(self.store.head(), 5)
+        self.assert_preserved()
+
+    def test_bad_signature_denied(self):
+        self.assertFalse(self.install(protection_signatures=(bytes(64), bytes(64))))
+        self.assert_uninstalled()
+
+    def test_wrong_target_catalog_rollback(self):
+        self.assertFalse(self.install(protected_schema_digest=bytes(32)))
+        self.assert_uninstalled()
+
+    def test_postcheck_rollback(self):
+        with patch.object(self.runner, "_v261_receipt_rows_locked", side_effect=[self.before, ()]):
+            self.assertFalse(self.install())
+        self.assert_uninstalled()
+
+    def test_replay_denied(self):
+        self.assertTrue(self.install())
+        before = self.store.sql("SELECT * FROM pp_protection_receipt_v261")
+        self.assertFalse(self.install())
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"), before)
+        self.assert_preserved()
+
+    def test_concurrent_installation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.install(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_protection_receipt_v261"), [(1,)])
+        self.assert_preserved()
+
+    def test_real_receipt_replacement_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertTrue(self.install())
+        eighth = self.store.sql("SELECT * FROM pp_protection_receipt_v261")[0]
+        for recursive in (0, 1):
+            with closing(sqlite3.connect(self.store.database)) as db:
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                for table, row in zip(self.tables + ("pp_protection_receipt_v261",),
+                                      self.before + (eighth,)):
+                    for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                        with self.subTest(table=table, recursive=recursive, verb=verb):
+                            with self.assertRaises(sqlite3.IntegrityError):
+                                db.execute(verb + " INTO " + table + " VALUES (" +
+                                           ",".join("?" for _ in row) + ")", row)
+                    self.assertEqual(db.execute("SELECT * FROM " + table).fetchall(), [row])
+        self.assert_preserved()
+
+    def test_legacy_writer_denied_after_installation(self):
+        self.assertTrue(self.install())
+        self.assertFalse(self.fixture.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assert_preserved()
+
+    def test_row_digest_type_and_protocol_separation(self):
+        digest = self.runner._v261_receipt_row_digest
+        self.assertNotEqual(digest(227, (1,)), digest(227, ("1",)))
+        self.assertNotEqual(digest(227, (b"1",)), digest(227, ("1",)))
+        self.assertNotEqual(digest(227, (1,)), digest(232, (1,)))
+        with self.assertRaises(ValueError):
+            digest(227, (1.0,))
+
+
 if __name__ == "__main__":
     unittest.main()
