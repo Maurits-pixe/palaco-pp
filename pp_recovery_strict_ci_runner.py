@@ -6233,21 +6233,14 @@ def v264_witness_message(registry_id, generation, digest, protected_schema_diges
         ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
-def verify_v264_external_checkpoint_snapshot(
-        database: str, initial_registry: bytes, initial_digest: bytes, *,
+def _v265_witness_locked(
+        connection, initial_registry: bytes, initial_digest: bytes, *,
         witness_generation: int, witness_digest: bytes,
         minimum_generation: int, minimum_digest: bytes,
         witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple,
         **anchors) -> bool:
-    """Verify a caller-provisioned signed floor on one read-only SQLite snapshot.
-
-    The caller must independently retain the minimum checkpoint and witness pins.
-    This is not a trusted clock, witness publication service, or authorization gate.
-    """
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        if type(database) is not str or not database or database == ":memory:":
-            return False
         if (type(minimum_generation) is not int or type(witness_generation) is not int
                 or type(anchors["initial_generation"]) is not int
                 or type(anchors["final_generation"]) is not int
@@ -6265,34 +6258,161 @@ def verify_v264_external_checkpoint_snapshot(
             return False
         if set(expected_witness_pins).intersection(anchors["governance_pins"]):
             return False
+        if _v263_verify_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        registry_id = anchors["expected_registry_id"]
+        for generation, digest in ((minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(
+                    connection, registry_id, anchors["initial_generation"],
+                    initial_digest, generation, digest) is not True:
+                return False
+        if witness_generation < anchors["protection_generation"]:
+            return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        protocols = (227, 232, 236, 240, 244, 250, 256, 261)
+        receipt_digests = tuple(_v261_receipt_row_digest(p, row)
+                                for p, row in zip(protocols, rows))
+        message = v264_witness_message(
+            registry_id, witness_generation, witness_digest,
+            anchors["protected_schema_digest"], receipt_digests, expected_witness_pins)
+        for key, signature in zip(witness_keys, witness_signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v264_external_checkpoint_snapshot(
+        database: str, initial_registry: bytes, initial_digest: bytes, *,
+        witness_generation: int, witness_digest: bytes,
+        minimum_generation: int, minimum_digest: bytes,
+        witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple,
+        **anchors) -> bool:
+    """Verify a caller-provisioned signed floor on one read-only SQLite snapshot.
+
+    The caller must independently retain the minimum checkpoint and witness pins.
+    This is not a trusted clock, witness publication service, or authorization gate.
+    """
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
         uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
         connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
         try:
             connection.execute("PRAGMA query_only=ON")
             connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("BEGIN")
-            if _v263_verify_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return _v265_witness_locked(connection, initial_registry, initial_digest,
+                witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, expected_witness_pins=expected_witness_pins, **anchors)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_v265_witness_bound_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes,
+    witness_generation: int, witness_digest: bytes,
+    minimum_generation: int, minimum_digest: bytes,
+    witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple
+) -> bool:
+    """Atomic synthetic update with independently provisioned witness floor."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            witness = dict(witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, expected_witness_pins=expected_witness_pins)
+            if _v265_witness_locked(connection, final_generation=previous_generation,
+                                     **witness,
+                                   final_digest=previous_digest, **anchors) is not True:
                 return False
-            registry_id = anchors["expected_registry_id"]
-            for generation, digest in ((minimum_generation, minimum_digest),
-                                       (witness_generation, witness_digest)):
-                if _v252_historical_anchor_locked(
-                        connection, registry_id, anchors["initial_generation"],
-                        initial_digest, generation, digest) is not True:
-                    return False
-            if witness_generation < anchors["protection_generation"]:
+            before = _v263_all_receipt_rows_locked(connection)
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
                 return False
-            rows = _v263_all_receipt_rows_locked(connection)
-            protocols = (227, 232, 236, 240, 244, 250, 256, 261)
-            receipt_digests = tuple(_v261_receipt_row_digest(p, row)
-                                    for p, row in zip(protocols, rows))
-            message = v264_witness_message(
-                registry_id, witness_generation, witness_digest,
-                anchors["protected_schema_digest"], receipt_digests, expected_witness_pins)
-            for key, signature in zip(witness_keys, witness_signatures):
-                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v265_witness_locked(connection, final_generation=successor_generation,
+                                     **witness,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if _v263_all_receipt_rows_locked(connection) != before:
+                return False
+            connection.commit()
             return True
         finally:
+            if connection.in_transaction:
+                connection.rollback()
             connection.close()
     except Exception:
         return False
