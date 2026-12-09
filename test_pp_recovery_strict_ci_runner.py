@@ -16538,5 +16538,129 @@ class AtomicProtectionV261Tests(unittest.TestCase):
             digest(227, (1.0,))
 
 
+class OctupleSnapshotV262Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = AtomicProtectionV261Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def install(self, advances=0):
+        for _ in range(advances):
+            self.assertTrue(self.fixture.fixture.advance())
+            self.fixture.fixture.next_transition()
+        self.assertTrue(self.fixture.install())
+        generation, digest = self.store.sql(
+            "SELECT generation,digest FROM pp_governance_checkpoint_v218")[0]
+        self.args = dict(self.fixture.fixture.args)
+        for key in ("previous", "successor", "previous_generation",
+                    "successor_generation", "previous_digest", "successor_digest",
+                    "signatures", "governance_keys"):
+            self.args.pop(key)
+        self.args.update(governance_pins=self.args.pop("expected_governance_digests"),
+                         final_generation=generation, final_digest=digest,
+                         protection_generation=generation, protection_digest=digest,
+                         protected_schema_digest=self.fixture.new)
+        self.eighth = self.store.sql("SELECT * FROM pp_protection_receipt_v261")
+
+    def verify(self, **changes):
+        return self.runner.verify_v262_octuple_lineage_snapshot(**dict(self.args, **changes))
+
+    def test_initial_and_historical_snapshots(self):
+        self.install()
+        self.assertIs(self.verify(), True)
+        self.fixture.assert_preserved()
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"), self.eighth)
+
+    def test_snapshot_after_three_writes(self):
+        self.install(3)
+        self.assertEqual(self.args["final_generation"], 5)
+        self.assertIs(self.verify(), True)
+        self.fixture.assert_preserved()
+
+    def test_wrong_schema_and_checkpoint_anchors(self):
+        self.install()
+        self.assertIs(self.verify(), True)
+        for key in ("expected_schema_digest", "protected_schema_digest",
+                    "previous_schema_digest", "receipt_schema_digest",
+                    "epoch_schema_digest", "fence_schema_digest",
+                    "succession_schema_digest", "fifth_schema_digest",
+                    "sixth_schema_digest", "migration_digest", "epoch_digest",
+                    "fence_digest", "succession_digest", "fifth_digest",
+                    "sixth_digest", "seventh_digest", "protection_digest",
+                    "fifth_receipt_digest", "sixth_receipt_digest"):
+            with self.subTest(anchor=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+
+    def test_each_protection_trigger_missing(self):
+        import sqlite3
+        from contextlib import closing
+        self.install()
+        self.assertIs(self.verify(), True)
+        definitions = self.fixture.guards + self.runner._V261_PROTECTION_SQL
+        triggers = [sql for sql in definitions if sql.startswith("CREATE TRIGGER ")]
+        self.assertEqual(len(triggers), 10)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in triggers:
+                name = sql.split()[2]
+                with self.subTest(trigger=name):
+                    db.execute("DROP TRIGGER " + name)
+                    db.commit()
+                    self.assertIs(self.verify(), False)
+                    db.execute(sql)
+                    db.commit()
+                    self.assertIs(self.verify(), True)
+
+    def test_read_only_transaction(self):
+        import sqlite3
+        self.install()
+        original = self.runner._v262_protection_receipt_locked
+        observed = []
+        def check(connection, *args):
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            self.assertTrue(connection.in_transaction)
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v262 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args)
+        with patch.object(self.runner, "_v262_protection_receipt_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"), self.eighth)
+
+    def test_missing_database_and_invalid_generation(self):
+        from pathlib import Path
+        self.install()
+        self.assertIs(self.verify(), True)
+        missing = Path(self.store.database).with_name("absent-v262.sqlite")
+        self.assertFalse(missing.exists())
+        self.assertIs(self.verify(database=str(missing)), False)
+        self.assertFalse(missing.exists())
+        self.assertIs(self.verify(protection_generation=True), False)
+        self.assertIs(self.verify(protection_generation=self.args["final_generation"] + 1), False)
+
+    def test_missing_or_corrupted_protection_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        self.install()
+        self.assertIs(self.verify(), True)
+        triggers = [sql for sql in self.runner._V261_PROTECTION_SQL
+                    if sql.startswith("CREATE TRIGGER ")]
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in triggers:
+                db.execute("DROP TRIGGER " + sql.split()[2])
+            db.execute("DELETE FROM pp_protection_receipt_v261")
+            for sql in triggers:
+                db.execute(sql)
+            db.commit()
+            self.assertIs(self.verify(), False)
+            db.execute("INSERT INTO pp_protection_receipt_v261 VALUES (?,?,?,?,?,?)",
+                       (*self.eighth[0][:5], bytes(64)))
+            db.commit()
+            self.assertIs(self.verify(), False)
+
+
 if __name__ == "__main__":
     unittest.main()
