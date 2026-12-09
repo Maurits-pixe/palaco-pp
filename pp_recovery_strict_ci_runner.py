@@ -5893,6 +5893,209 @@ def verify_v258_septuple_lineage_snapshot(
     except Exception:
         return False
 
+# v261: install signed replacement guards and preserve the original signed catalog.
+def _v261_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 53").fetchall()
+    if not 1 <= len(rows) <= 52:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+_V261_PROTECTION_SQL = (
+    "CREATE TABLE pp_protection_receipt_v261 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_protection_v261_no_update BEFORE UPDATE ON pp_protection_receipt_v261 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_protection_v261_no_delete BEFORE DELETE ON pp_protection_receipt_v261 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_protection_v261_no_replace BEFORE INSERT ON pp_protection_receipt_v261 WHEN EXISTS (SELECT 1 FROM pp_protection_receipt_v261) BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+)
+
+def _v261_receipt_rows_locked(connection):
+    from pp_v260_receipt_protection import RECEIPT_TABLES
+    result = []
+    for table in RECEIPT_TABLES:
+        rows = connection.execute("SELECT * FROM main." + table + " LIMIT 2").fetchall()
+        if len(rows) != 1:
+            raise ValueError("receipt cardinality")
+        result.append(rows[0])
+    return tuple(result)
+
+def _v261_receipt_row_digest(protocol, row):
+    # Typed canonical representation includes every field, including integer and text columns.
+    fields = []
+    for field in row:
+        if type(field) is bytes:
+            fields.append(["bytes", field.hex()])
+        elif type(field) is int:
+            fields.append(["int", field])
+        elif type(field) is str:
+            fields.append(["str", field])
+        elif field is None:
+            fields.append(["null", None])
+        else:
+            raise ValueError("receipt field type")
+    payload = json.dumps([protocol, fields], ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return hashlib.sha256(b"PALACO-PP:PROTECTION-ROW:v1\x00" + payload).digest()
+
+def install_v261_receipt_protection(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_keys: tuple, protection_signatures: tuple
+) -> bool:
+    """Install signed guards atomically; no authorization."""
+    try:
+        from pp_v260_receipt_protection import (
+            REPLACEMENT_GUARD_SQL, succession_message, verify_signed_receipt_protection)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def verified_history():
+                if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                      initial_digest, initial_generation, final_generation,
+                                      final_digest, governance_pins) is not True:
+                    return False
+                if _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                    return False
+                if _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest,
+                        epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                    return False
+                if _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is not True:
+                    return False
+                if _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is not True:
+                    return False
+                if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                    return False
+                if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                    return False
+                fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                    fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                    fifth_schema_digest=fifth_schema_digest,
+                    lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                             (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                    governance_pins=governance_pins)
+                fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+                if fifth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, fifth_generation, fifth_digest) is not True:
+                    return False
+                sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                              fifth_schema_digest, sixth_schema_digest,
+                              fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                              governance_pins)
+                sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                        fifth_receipt_digest)
+                if sixth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, sixth_generation, sixth_digest) is not True:
+                    return False
+                if type(seventh_generation) is not int or not sixth_generation <= seventh_generation <= final_generation:
+                    return False
+                if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, seventh_generation, seventh_digest) is not True:
+                    return False
+                seventh_args = (expected_registry_id, seventh_generation, seventh_digest,
+                                sixth_schema_digest, expected_schema_digest,
+                                fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),
+                                                       (sixth_generation, sixth_receipt_digest)),
+                                governance_pins)
+                if _v258_seventh_receipt_locked(connection, seventh_args) is None:
+                    return False
+                return _v261_receipt_rows_locked(connection)
+
+            if _v258_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            before = verified_history()
+            if before is False:
+                return False
+            protocols = (227, 232, 236, 240, 244, 250, 256)
+            generations = (migration_generation, epoch_generation, fence_generation,
+                           succession_generation, fifth_generation, sixth_generation, seventh_generation)
+            lineage = tuple((g, _v261_receipt_row_digest(p, row))
+                            for p, g, row in zip(protocols, generations, before))
+            args = (expected_registry_id, final_generation, final_digest,
+                    expected_schema_digest, protected_schema_digest, lineage, governance_pins)
+            if verify_signed_receipt_protection(*args, protection_keys, protection_signatures) is not True:
+                return False
+            message = succession_message(*args)
+            for sql in REPLACEMENT_GUARD_SQL + _V261_PROTECTION_SQL:
+                connection.execute(sql)
+            expected = (1, message, *protection_keys, *protection_signatures)
+            connection.execute("INSERT INTO pp_protection_receipt_v261 VALUES (?,?,?,?,?,?)", expected)
+            if verify_external_integrity_evidence(
+                    _v261_storage_schema_manifest(connection), protected_schema_digest,
+                    max_bytes=65536) is not True:
+                return False
+            if connection.execute("SELECT * FROM main.pp_protection_receipt_v261 LIMIT 2").fetchall() != [expected]:
+                return False
+            if verified_history() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
 
 
 
