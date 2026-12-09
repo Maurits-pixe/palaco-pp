@@ -6213,6 +6213,91 @@ def _v263_all_receipt_rows_locked(connection):
     return _v261_receipt_rows_locked(connection) + (rows[0],)
 
 
+# v264: independently provisioned witness floor; no authorization.
+def v264_witness_message(registry_id, generation, digest, protected_schema_digest,
+                         receipt_digests, witness_pins):
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or type(generation) is not int or not 1 <= generation <= 2**63 - 1
+            or type(receipt_digests) is not tuple or len(receipt_digests) != 8
+            or type(witness_pins) is not tuple or len(witness_pins) != 2):
+        raise ValueError("invalid witness context")
+    values = (digest, protected_schema_digest) + receipt_digests + witness_pins
+    if any(type(value) is not bytes or len(value) != 32 for value in values):
+        raise ValueError("invalid witness digest")
+    if witness_pins[0] >= witness_pins[1]:
+        raise ValueError("noncanonical or duplicate witness pins")
+    return b"PALACO-PP:EXTERNAL-CHECKPOINT:v264\x00" + json.dumps(
+        [registry_id, generation, digest.hex(), protected_schema_digest.hex(),
+         [value.hex() for value in receipt_digests],
+         [value.hex() for value in witness_pins]],
+        ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def verify_v264_external_checkpoint_snapshot(
+        database: str, initial_registry: bytes, initial_digest: bytes, *,
+        witness_generation: int, witness_digest: bytes,
+        minimum_generation: int, minimum_digest: bytes,
+        witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple,
+        **anchors) -> bool:
+    """Verify a caller-provisioned signed floor on one read-only SQLite snapshot.
+
+    The caller must independently retain the minimum checkpoint and witness pins.
+    This is not a trusted clock, witness publication service, or authorization gate.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if (type(minimum_generation) is not int or type(witness_generation) is not int
+                or type(anchors["initial_generation"]) is not int
+                or type(anchors["final_generation"]) is not int
+                or not anchors["initial_generation"] <= minimum_generation <= witness_generation <= anchors["final_generation"]
+                or type(minimum_digest) is not bytes or len(minimum_digest) != 32):
+            return False
+        for items, size in ((witness_keys, 32), (witness_signatures, 64),
+                            (expected_witness_pins, 32)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        if expected_witness_pins[0] >= expected_witness_pins[1]:
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in witness_keys) != expected_witness_pins:
+            return False
+        if set(expected_witness_pins).intersection(anchors["governance_pins"]):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v263_verify_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+                return False
+            registry_id = anchors["expected_registry_id"]
+            for generation, digest in ((minimum_generation, minimum_digest),
+                                       (witness_generation, witness_digest)):
+                if _v252_historical_anchor_locked(
+                        connection, registry_id, anchors["initial_generation"],
+                        initial_digest, generation, digest) is not True:
+                    return False
+            if witness_generation < anchors["protection_generation"]:
+                return False
+            rows = _v263_all_receipt_rows_locked(connection)
+            protocols = (227, 232, 236, 240, 244, 250, 256, 261)
+            receipt_digests = tuple(_v261_receipt_row_digest(p, row)
+                                    for p, row in zip(protocols, rows))
+            message = v264_witness_message(
+                registry_id, witness_generation, witness_digest,
+                anchors["protected_schema_digest"], receipt_digests, expected_witness_pins)
+            for key, signature in zip(witness_keys, witness_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
