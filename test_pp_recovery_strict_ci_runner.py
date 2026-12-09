@@ -16145,5 +16145,47 @@ class SeventhLineageReceiptV256Tests(unittest.TestCase):
                 self.runner._v256_storage_schema_manifest(db)
 
 
+
+
+# Candidate guard for a separately authenticated future schema migration.
+class ImmutableReceiptV257Tests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        import pp_recovery_strict_ci_runner as runner
+        self.runner = runner
+        for sql in runner._V256_RECEIPT_SQL:
+            self.db.execute(sql)
+
+    def test_candidate_guard_operations(self):
+        import sqlite3
+        for recursive in (0, 1):
+            with self.subTest(recursive=recursive):
+                db = sqlite3.connect(":memory:")
+                self.addCleanup(db.close)
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                for sql in self.runner._V256_RECEIPT_SQL:
+                    db.execute(sql)
+                db.execute(self.runner._V257_SEVENTH_INSERT_GUARD_SQL)
+                db.execute("INSERT INTO pp_seventh_receipt_v256 VALUES (1,?,?,?,?,?)", (b"a",)*5)
+                for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                    with self.subTest(verb=verb):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(verb + " INTO pp_seventh_receipt_v256 VALUES (1,?,?,?,?,?)", (b"b",)*5)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("INSERT INTO pp_seventh_receipt_v256 VALUES (1,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET statement=excluded.statement", (b"b",)*5)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE pp_seventh_receipt_v256 SET statement=?", (b"b",))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM pp_seventh_receipt_v256")
+                self.assertEqual(db.execute("SELECT * FROM pp_seventh_receipt_v256").fetchall(), [(1,b"a",b"a",b"a",b"a",b"a")])
+
+    def test_historical_schema_not_silently_modified(self):
+        self.assertEqual(len(self.runner._V256_RECEIPT_SQL), 3)
+        self.assertFalse(any("no_replace" in sql for sql in self.runner._V256_RECEIPT_SQL))
+        self.assertIsNone(self.db.execute("SELECT name FROM sqlite_schema WHERE name='pp_seventh_v257_no_replace'").fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()
