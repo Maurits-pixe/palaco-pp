@@ -6844,6 +6844,102 @@ def advance_v268_nonuple_checkpoint(
         return False
 
 
+# v269: externally anchored witness succession, independent of storage mutation.
+def v269_witness_roster_digest(epoch, pins, previous_digest):
+    if (type(epoch) is not int or not 1 <= epoch <= 2**63 - 1
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(pin) is not bytes or len(pin) != 32 for pin in pins)
+            or pins[0] >= pins[1]
+            or type(previous_digest) is not bytes or len(previous_digest) != 32):
+        raise ValueError("invalid witness roster")
+    return hashlib.sha256(b"PALACO-PP:WITNESS-ROSTER:v269\x00" + json.dumps(
+        [epoch, [pin.hex() for pin in pins], previous_digest.hex()],
+        separators=(",", ":")).encode("ascii")).digest()
+
+
+def v269_witness_succession_message(registry_id, previous_epoch, previous_digest,
+                                    successor_digest, effective_generation,
+                                    effective_digest):
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or type(previous_epoch) is not int or not 1 <= previous_epoch < 2**63 - 1
+            or type(effective_generation) is not int or not 1 <= effective_generation <= 2**63 - 1
+            or any(type(value) is not bytes or len(value) != 32 for value in
+                   (previous_digest, successor_digest, effective_digest))):
+        raise ValueError("invalid succession context")
+    return b"PALACO-PP:WITNESS-SUCCESSION:v269\x00" + json.dumps(
+        [registry_id, previous_epoch, previous_digest.hex(), successor_digest.hex(),
+         effective_generation, effective_digest.hex()], ensure_ascii=True,
+        separators=(",", ":")).encode("ascii")
+
+
+def verify_v269_witness_succession(*, registry_id, initial_epoch, initial_pins,
+                                   expected_initial_roster_digest, transitions,
+                                   governance_pins, minimum_epoch,
+                                   minimum_roster_digest, expected_final_epoch,
+                                   expected_final_roster_digest):
+    """Offline roster verification; returns immutable epoch history or None.
+
+    Root, minimum and final roster digests are independent caller anchors.
+    Transition activation checkpoints still require authenticated ledger binding.
+    Each transition requires both outgoing and both incoming signatures.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+                or type(transitions) is not tuple or len(transitions) > 1024
+                or type(governance_pins) is not tuple or len(governance_pins) != 2
+                or any(type(pin) is not bytes or len(pin) != 32 for pin in governance_pins)
+                or len(set(governance_pins)) != 2
+                or any(type(epoch) is not int for epoch in
+                       (initial_epoch, minimum_epoch, expected_final_epoch))
+                or not 1 <= initial_epoch <= minimum_epoch <= expected_final_epoch
+                or expected_final_epoch != initial_epoch + len(transitions)
+                or any(type(digest) is not bytes or len(digest) != 32 for digest in
+                       (expected_initial_roster_digest, minimum_roster_digest,
+                        expected_final_roster_digest))):
+            return None
+        digest = v269_witness_roster_digest(initial_epoch, initial_pins, bytes(32))
+        if digest != expected_initial_roster_digest or set(initial_pins).intersection(governance_pins):
+            return None
+        epoch, pins = initial_epoch, initial_pins
+        history = [(epoch, pins, digest, 0, bytes(32))]
+        retired = set()
+        last_generation = 0
+        def verify_pair(keys, signatures, expected_pins, message):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("invalid signature pair")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_pins:
+                raise ValueError("key pin mismatch")
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        for transition in transitions:
+            if type(transition) is not tuple or len(transition) != 7:
+                return None
+            successor_pins, generation, checkpoint_digest, old_keys, old_sigs, new_keys, new_sigs = transition
+            successor_digest = v269_witness_roster_digest(epoch + 1, successor_pins, digest)
+            if (type(generation) is not int or generation <= last_generation
+                    or successor_pins == pins
+                    or set(successor_pins).intersection(retired)
+                    or set(successor_pins).intersection(governance_pins)):
+                return None
+            message = v269_witness_succession_message(
+                registry_id, epoch, digest, successor_digest, generation, checkpoint_digest)
+            verify_pair(old_keys, old_sigs, pins, message)
+            verify_pair(new_keys, new_sigs, successor_pins, message)
+            retired.update(set(pins) - set(successor_pins))
+            epoch, pins, digest = epoch + 1, successor_pins, successor_digest
+            last_generation = generation
+            history.append((epoch, pins, digest, generation, checkpoint_digest))
+        if (history[minimum_epoch - initial_epoch][2] != minimum_roster_digest
+                or epoch != expected_final_epoch or digest != expected_final_roster_digest):
+            return None
+        return tuple(history)
+    except Exception:
+        return None
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
