@@ -16508,11 +16508,16 @@ class AtomicProtectionV261Tests(unittest.TestCase):
         for recursive in (0, 1):
             with closing(sqlite3.connect(self.store.database)) as db:
                 db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                # Synthetic legacy capabilities: let SQLite prepare every historical
+                # trigger and test the new guard rather than missing-function denial.
+                for capability in ("pp_v227_migration", "pp_v232_epoch",
+                                   "pp_v236_fence", "pp_v240_succession"):
+                    db.create_function(capability, 0, lambda: 1)
                 for table, row in zip(self.tables + ("pp_protection_receipt_v261",),
                                       self.before + (eighth,)):
                     for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
                         with self.subTest(table=table, recursive=recursive, verb=verb):
-                            with self.assertRaises(sqlite3.IntegrityError):
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, 'immutable receipt'):
                                 db.execute(verb + " INTO " + table + " VALUES (" +
                                            ",".join("?" for _ in row) + ")", row)
                     self.assertEqual(db.execute("SELECT * FROM " + table).fetchall(), [row])
