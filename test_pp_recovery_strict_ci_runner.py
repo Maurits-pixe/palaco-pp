@@ -16794,5 +16794,152 @@ class OctupleWriterV263Tests(unittest.TestCase):
         self.assert_preserved(3)
 
 
+class ExternalWitnessV264Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = OctupleWriterV263Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.install()
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.anchors = dict(self.fixture.fixture.args)
+        self.keys = tuple(sorted(
+            (Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+            key=lambda key: hashlib.sha256(key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw)).digest()))
+        self.public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                            for key in self.keys)
+        self.pins = tuple(hashlib.sha256(key).digest() for key in self.public)
+        self.witness = self.signed_witness()
+
+    def signed_witness(self, keys=None, public=None, pins=None):
+        keys = self.keys if keys is None else keys
+        public = self.public if public is None else public
+        pins = self.pins if pins is None else pins
+        generation = self.anchors["final_generation"]
+        digest = self.anchors["final_digest"]
+        rows = self.fixture.fixture.fixture.before + (
+            self.fixture.fixture.eighth[0],)
+        receipt_digests = tuple(self.runner._v261_receipt_row_digest(p, row)
+                                for p, row in zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        message = self.runner.v264_witness_message(
+            self.anchors["expected_registry_id"], generation, digest,
+            self.anchors["protected_schema_digest"], receipt_digests, pins)
+        return dict(witness_generation=generation, witness_digest=digest,
+                    minimum_generation=generation, minimum_digest=digest,
+                    witness_keys=public, expected_witness_pins=pins,
+                    witness_signatures=tuple(key.sign(message) for key in keys))
+
+    def verify(self, **changes):
+        args = dict(self.anchors, **self.witness)
+        args.update(changes)
+        return self.runner.verify_v264_external_checkpoint_snapshot(**args)
+
+    def advance(self):
+        self.assertIs(self.fixture.advance(), True)
+        self.anchors.update(final_generation=self.fixture.args["successor_generation"],
+                            final_digest=self.fixture.args["successor_digest"])
+        self.fixture.writer.next_transition()
+        self.fixture.args = self.fixture.writer.args
+
+    def test_valid_independent_witness_and_no_mutation(self):
+        before = self.fixture.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.state(), before)
+
+    def test_historical_witness_on_advanced_snapshot(self):
+        self.advance()
+        self.advance()
+        self.assertIs(self.verify(), True)
+        self.witness = self.signed_witness()
+        self.assertIs(self.verify(), True)
+
+    def test_restored_sqlite_copy_below_external_floor(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        old_anchors = dict(self.anchors)
+        old_witness = dict(self.witness)
+        restored = Path(self.store.database).with_name("v264-restored.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.advance()
+        self.witness = self.signed_witness()
+        self.assertIs(self.verify(), True)
+        old_anchors["database"] = str(restored)
+        self.assertIs(self.runner.verify_v262_octuple_lineage_snapshot(**old_anchors), True)
+        self.assertIs(self.runner.verify_v264_external_checkpoint_snapshot(
+            **dict(old_anchors, **self.witness)), False)
+        stale = dict(old_witness, minimum_generation=self.witness["minimum_generation"],
+                     minimum_digest=self.witness["minimum_digest"])
+        self.assertIs(self.runner.verify_v264_external_checkpoint_snapshot(
+            **dict(old_anchors, **stale)), False)
+
+    def test_conflicting_floor_and_witness_digests(self):
+        self.assertIs(self.verify(), True)
+        for changes in (dict(minimum_digest=bytes(32)),
+                        dict(witness_digest=bytes(32)),
+                        dict(minimum_generation=True),
+                        dict(witness_generation=True),
+                        dict(minimum_generation=self.witness["witness_generation"] + 1)):
+            with self.subTest(changes=changes):
+                self.assertIs(self.verify(**changes), False)
+
+    def test_signature_pin_and_key_manipulation(self):
+        self.assertIs(self.verify(), True)
+        for changes in (
+                dict(witness_signatures=(bytes(64), self.witness["witness_signatures"][1])),
+                dict(witness_signatures=self.witness["witness_signatures"][::-1]),
+                dict(witness_keys=self.public[::-1]),
+                dict(expected_witness_pins=self.pins[::-1]),
+                dict(expected_witness_pins=(self.pins[0], self.pins[0])),
+                dict(witness_keys=(self.public[0], self.public[0])),
+                dict(witness_keys=()), dict(witness_signatures=())):
+            with self.subTest(changes=changes):
+                self.assertIs(self.verify(**changes), False)
+
+    def test_governance_key_reuse_denied(self):
+        import hashlib
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        governance_key = self.fixture.fixture.fixture.gov.keys[0]
+        keys = tuple(sorted((governance_key, self.keys[0]),
+                            key=lambda key: hashlib.sha256(key.public_key().public_bytes(
+                                Encoding.Raw, PublicFormat.Raw)).digest()))
+        public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                       for key in keys)
+        pins = tuple(hashlib.sha256(key).digest() for key in public)
+        self.assertTrue(set(pins).intersection(self.anchors["governance_pins"]))
+        self.assertIs(self.verify(**self.signed_witness(keys, public, pins)), False)
+
+    def test_receipt_digest_binding(self):
+        self.assertIs(self.verify(), True)
+        original = self.runner._v263_all_receipt_rows_locked
+        def changed(connection):
+            rows = original(connection)
+            return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+        with patch.object(self.runner, "_v263_all_receipt_rows_locked", side_effect=changed):
+            self.assertIs(self.verify(), False)
+
+    def test_read_only_transaction(self):
+        import sqlite3
+        original = self.runner._v263_verify_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v264 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v263_verify_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
