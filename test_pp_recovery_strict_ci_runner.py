@@ -15784,5 +15784,95 @@ class SextupleSnapshotV252Tests(unittest.TestCase):
         self.assertFalse(Path(missing).exists())
 
 
+
+
+class HistoricalWriterV253Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SextupleSnapshotV252Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.writer = self.fixture.fixture
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        old = self.writer.old
+        self.args = dict(old.fixture.args,
+                         expected_schema_digest=self.writer.fixture.new,
+                         succession_schema_digest=old.old,
+                         fifth_schema_digest=old.new,
+                         fifth_generation=old.fixture.args["previous_generation"],
+                         fifth_digest=old.fixture.args["previous_digest"],
+                         sixth_generation=old.fixture.args["previous_generation"],
+                         sixth_digest=old.fixture.args["previous_digest"],
+                         fifth_receipt_digest=self.writer.fixture.fifth_row_digest)
+
+    def advance(self, **changes):
+        return self.runner.advance_v253_sextuple_lineage_checkpoint(**dict(self.args, **changes))
+
+    def next_transition(self):
+        import json
+        import hashlib
+        gov = self.store.fixture
+        g = self.args["successor_generation"]
+        old_raw = self.args["successor"]
+        new = json.loads(old_raw)
+        new["generation"] = g + 1
+        new_raw = gov.encode(new)
+        od = hashlib.sha256(old_raw).digest()
+        nd = hashlib.sha256(new_raw).digest()
+        msg = gov.domain + gov.encode({
+            "schema": "palaco-pp-registry-quorum-v1",
+            "registry_id": self.args["expected_registry_id"],
+            "governance_sha256": sorted(p.hex() for p in gov.pins),
+            "threshold": 2, "previous_generation": g, "successor_generation": g + 1,
+            "previous_sha256": od.hex(), "successor_sha256": nd.hex(),
+        })
+        self.args.update(previous=old_raw, successor=new_raw,
+                         previous_digest=od, successor_digest=nd,
+                         previous_generation=g, successor_generation=g + 1,
+                         signatures=tuple(k.sign(msg) for k in gov.keys))
+
+    def test_three_successive_writes_and_snapshot(self):
+        for generation in (3, 4, 5):
+            self.assertTrue(self.advance())
+            self.assertEqual(self.store.head(), generation)
+            self.writer.assert_receipts_preserved()
+            self.assertTrue(self.fixture.verify(final_generation=generation,
+                final_digest=self.args["successor_digest"]))
+            self.next_transition()
+
+    def test_stale_transition_replay(self):
+        self.assertTrue(self.advance())
+        self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 3)
+        self.writer.assert_receipts_preserved()
+
+    def test_wrong_historical_anchor_after_advance(self):
+        self.assertTrue(self.advance())
+        self.next_transition()
+        self.assertFalse(self.advance(fifth_digest=bytes(32)))
+        self.assertEqual(self.store.head(), 3)
+        self.writer.assert_receipts_preserved()
+
+    def test_historical_postcheck_rollback(self):
+        self.assertTrue(self.advance())
+        self.next_transition()
+        with patch.object(self.runner, "_v252_historical_anchor_locked",
+                          side_effect=[True, True, False]):
+            self.assertFalse(self.advance())
+        self.assertEqual(self.store.head(), 3)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(1,)])
+        self.writer.assert_receipts_preserved()
+
+    def test_concurrent_second_transition(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertTrue(self.advance())
+        self.next_transition()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.store.head(), 4)
+        self.writer.assert_receipts_preserved()
+
+
 if __name__ == "__main__":
     unittest.main()
