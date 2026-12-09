@@ -17342,5 +17342,159 @@ class NonupleSnapshotV267Tests(unittest.TestCase):
         self.assertIs(self.verify(), True)
 
 
+class NonupleWriterV268Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = NonupleSnapshotV267Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.external = self.fixture.external
+        self.writer = self.fixture.fixture.writer
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.args, **self.writer.protection)
+        for key in ("successor_catalog_digest", "enforcement_generation",
+                    "enforcement_digest", "enforcement_witness_keys",
+                    "enforcement_witness_signatures", "witness_generation",
+                    "witness_digest", "minimum_generation", "minimum_digest",
+                    "witness_keys", "witness_signatures", "expected_witness_pins"):
+            args[key] = self.fixture.args[key]
+        args.update(changes)
+        return self.runner.advance_v268_nonuple_checkpoint(**args)
+
+    def state(self):
+        return (self.writer.state(), self.store.sql(
+            "SELECT * FROM pp_witness_receipt_v266"))
+
+    def next_transition(self):
+        self.external.anchors.update(
+            final_generation=self.writer.args["successor_generation"],
+            final_digest=self.writer.args["successor_digest"])
+        self.fixture.args.update(
+            final_generation=self.external.anchors["final_generation"],
+            final_digest=self.external.anchors["final_digest"])
+        self.writer.writer.next_transition()
+        self.writer.args = self.writer.writer.args
+
+    def assert_preserved(self, generation):
+        self.writer.assert_preserved(generation)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_witness_receipt_v266"),
+                         self.fixture.receipt)
+
+    def test_three_successive_nonuple_transactions(self):
+        for generation in (3, 4, 5):
+            self.assertIs(self.advance(), True)
+            self.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.fixture.args.update(self.external.signed_witness())
+            self.assertIs(self.fixture.verify(), True)
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM pp_governance_journal_v219"), [(3,)])
+
+    def test_concurrent_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_preserved(3)
+        before = self.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.state(), before)
+
+    def test_postverification_rollback(self):
+        before = self.state()
+        original = self.runner._v267_nonuple_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"], connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (3,))
+            return False
+        with patch.object(self.runner, "_v267_nonuple_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(2, True), (3, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_ninth_receipt_snapshot_mismatch_rolls_back(self):
+        before = self.state()
+        original = self.runner._v268_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 2:
+                return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+            return rows
+        with patch.object(self.runner, "_v268_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0], calls[1])
+        self.assertEqual(self.state(), before)
+
+    def test_invalid_external_and_historical_anchors(self):
+        before = self.state()
+        for changes in (dict(successor_catalog_digest=bytes(32)),
+                        dict(enforcement_digest=bytes(32)),
+                        dict(minimum_digest=bytes(32)),
+                        dict(witness_digest=bytes(32)),
+                        dict(witness_signatures=(bytes(64), bytes(64))),
+                        dict(enforcement_witness_signatures=(bytes(64), bytes(64))),
+                        dict(minimum_generation=3)):
+            with self.subTest(changes=changes):
+                self.assertIs(self.advance(**changes), False)
+                self.assertEqual(self.state(), before)
+
+    def test_legacy_writers_remain_frozen(self):
+        before = self.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.fixture.fixture.fixture.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(3)
+
+    def test_capability_registration_and_revocation_order(self):
+        import sqlite3
+        original_connect = sqlite3.connect
+        events = []
+        class ObservedConnection(sqlite3.Connection):
+            def create_function(self, name, count, function, **kwargs):
+                if name in ("pp_v254_writer", "pp_v266_writer"):
+                    events.append((name, function is not None, self.in_transaction))
+                return super().create_function(name, count, function, **kwargs)
+            def commit(self):
+                events.append(("commit", False, self.in_transaction))
+                return super().commit()
+        def connect(*args, **kwargs):
+            return original_connect(*args, factory=ObservedConnection, **kwargs)
+        original_verify = self.runner._v267_nonuple_locked
+        def verify(connection, *args, **kwargs):
+            events.append(("verify", kwargs["final_generation"], connection.in_transaction))
+            return original_verify(connection, *args, **kwargs)
+        with patch.object(self.runner.sqlite3, "connect", side_effect=connect):
+            with patch.object(self.runner, "_v267_nonuple_locked", side_effect=verify):
+                self.assertIs(self.advance(), True)
+        self.assertEqual(events, [
+            ("verify", 2, True),
+            ("pp_v254_writer", True, True),
+            ("pp_v266_writer", True, True),
+            ("verify", 3, True),
+            ("pp_v266_writer", False, True),
+            ("pp_v254_writer", False, True),
+            ("commit", False, True)])
+        self.assert_preserved(3)
+
+
 if __name__ == "__main__":
     unittest.main()
