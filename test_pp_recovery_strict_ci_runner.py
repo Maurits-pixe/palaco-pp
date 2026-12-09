@@ -17070,5 +17070,151 @@ class WitnessBoundWriterV265Tests(unittest.TestCase):
         self.writer.assert_preserved(3)
 
 
+class WitnessEnforcementV266Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = WitnessBoundWriterV265Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.external = self.fixture.fixture
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.writer = self.fixture.writer
+        self.keys = tuple(sorted(self.external.fixture.fixture.fixture.gov.keys,
+            key=lambda key: hashlib.sha256(key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw)).digest()))
+        self.public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                            for key in self.keys)
+        self.assertEqual(tuple(hashlib.sha256(key).digest() for key in self.public),
+                         self.external.anchors["governance_pins"])
+        with closing(sqlite3.connect(self.store.database)) as source:
+            self.old_catalog = self.runner._v261_storage_schema_manifest(source)
+            self.rows = self.runner._v263_all_receipt_rows_locked(source)
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V266_ENFORCEMENT_SQL:
+                    target.execute(sql)
+                historical, current = self.runner._v266_catalog_locked(target)
+                self.assertEqual(historical, self.old_catalog)
+                self.successor = hashlib.sha256(current).digest()
+        row_hashes = tuple(self.runner._v261_receipt_row_digest(p, row)
+                           for p, row in zip((227, 232, 236, 240, 244, 250, 256, 261), self.rows))
+        a = self.external.anchors
+        w = self.external.witness
+        witness_message = self.runner.v264_witness_message(
+            a["expected_registry_id"], w["witness_generation"], w["witness_digest"],
+            a["protected_schema_digest"], row_hashes, w["expected_witness_pins"])
+        self.message = self.runner.v266_enforcement_message(
+            witness_message, a["protected_schema_digest"], self.successor, a["governance_pins"])
+        self.signatures = tuple(key.sign(self.message) for key in self.keys)
+
+    def install(self, **changes):
+        args = dict(self.external.anchors, **self.external.witness)
+        args.update(successor_catalog_digest=self.successor,
+                    enforcement_keys=self.public, enforcement_signatures=self.signatures)
+        args.update(changes)
+        return self.runner.install_v266_witness_enforcement(**args)
+
+    def test_signed_migration_preserves_eight_receipts_and_catalog(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            historical, current = self.runner._v266_catalog_locked(db)
+            self.assertEqual(historical, self.old_catalog)
+            self.assertEqual(hashlib.sha256(current).digest(), self.successor)
+            self.assertEqual(self.runner._v263_all_receipt_rows_locked(db), self.rows)
+            self.assertEqual(db.execute(
+                "SELECT * FROM pp_witness_receipt_v266").fetchall(),
+                [(1, self.message, *self.public, *self.signatures)])
+            definitions = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE name GLOB 'pp_witness_v266_*'").fetchall()
+            self.assertEqual(len(definitions), 9)
+            self.assertEqual({row[0] for row in definitions},
+                {sql for sql in self.runner._V266_ENFORCEMENT_SQL if sql.startswith("CREATE TRIGGER ")})
+
+    def test_legacy_writers_frozen(self):
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.fixture.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.head(), 2)
+
+    def test_ninth_receipt_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        receipt = (1, self.message, *self.public, *self.signatures)
+        for recursive in (0, 1):
+            with closing(sqlite3.connect(self.store.database)) as db:
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                    with self.subTest(recursive=recursive, verb=verb):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(verb + " INTO pp_witness_receipt_v266 VALUES (?,?,?,?,?,?)", receipt)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE pp_witness_receipt_v266 SET statement=?", (b"bad",))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM pp_witness_receipt_v266")
+                self.assertEqual(db.execute("SELECT * FROM pp_witness_receipt_v266").fetchall(), [receipt])
+
+    def test_invalid_signatures_and_witness_leave_database_unchanged(self):
+        before = self.writer.state()
+        for changes in (dict(enforcement_signatures=(bytes(64), bytes(64))),
+                        dict(enforcement_keys=self.public[::-1]),
+                        dict(witness_signatures=(bytes(64), bytes(64))),
+                        dict(minimum_digest=bytes(32)),
+                        dict(successor_catalog_digest=bytes(32))):
+            with self.subTest(changes=changes):
+                self.assertIs(self.install(**changes), False)
+                self.assertEqual(self.writer.state(), before)
+                self.assertIs(self.external.verify(), True)
+
+    def test_postcheck_failure_rolls_back_schema_and_receipt(self):
+        before = self.writer.state()
+        with patch.object(self.runner, "_v266_catalog_locked", side_effect=ValueError("injected")) as check:
+            self.assertIs(self.install(), False)
+        check.assert_called_once()
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.external.verify(), True)
+
+    def test_concurrent_migration_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.install()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        before = self.writer.state()
+        receipt = self.store.sql("SELECT * FROM pp_witness_receipt_v266")
+        self.assertEqual(len(receipt), 1)
+        self.assertIs(self.install(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_witness_receipt_v266"), receipt)
+
+    def test_storage_fence_rejects_old_capability(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.create_function("pp_v254_writer", 0, lambda: 1)
+            for statement in (
+                    "UPDATE pp_governance_checkpoint_v218 SET generation=generation",
+                    "DELETE FROM pp_governance_checkpoint_v218"):
+                with self.subTest(statement=statement):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(statement)
+        self.assertEqual(self.writer.state(), before)
+
+
 if __name__ == "__main__":
     unittest.main()
