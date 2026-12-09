@@ -6499,7 +6499,7 @@ def install_v266_witness_enforcement(database, initial_registry, initial_digest,
             if (type(items) is not tuple or len(items) != 2
                     or any(type(item) is not bytes or len(item) != size for item in items)):
                 return False
-        pins = anchors["governance_pins"]
+        pins = tuple(sorted(anchors["governance_pins"]))
         if tuple(hashlib.sha256(key).digest() for key in enforcement_keys) != pins:
             return False
         # The migration itself must be witnessed at the exact current head.
@@ -6544,7 +6544,7 @@ def install_v266_witness_enforcement(database, initial_registry, initial_digest,
                 return False
             if _v222_audit_locked(connection, anchors["expected_registry_id"], initial_registry,
                     initial_digest, anchors["initial_generation"], anchors["final_generation"],
-                    anchors["final_digest"], pins) is not True:
+                    anchors["final_digest"], anchors["governance_pins"]) is not True:
                 return False
             connection.commit()
             return True
