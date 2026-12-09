@@ -5975,99 +5975,7 @@ def _v263_verify_locked(
 ) -> bool:
     if _v262_schema_locked(connection, expected_schema_digest, protected_schema_digest, expected_registry_id) is not True:
         return False
-    if _v222_audit_locked(connection, expected_registry_id, initial_registry,
-                          initial_digest, initial_generation, final_generation,
-                          final_digest, governance_pins) is not True:
-        return False
-    if _v228_receipt_locked(
-            connection, previous_schema_digest, receipt_schema_digest,
-            initial_digest=initial_digest, initial_generation=initial_generation,
-            expected_generation=final_generation, expected_registry_id=expected_registry_id,
-            governance_pins=governance_pins,
-            migration_generation=migration_generation, migration_digest=migration_digest) is not True:
-        return False
-    if _v232_epoch_receipt_locked(
-            connection, receipt_schema_digest, epoch_schema_digest,
-            initial_generation=initial_generation, initial_digest=initial_digest,
-            final_generation=final_generation, registry_id=expected_registry_id,
-            governance_pins=governance_pins,
-            migration_generation=migration_generation, migration_digest=migration_digest,
-            epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
-        return False
-    if _v236_fence_receipt_locked(
-            connection, epoch_schema_digest, fence_schema_digest,
-            initial_generation=initial_generation, initial_digest=initial_digest,
-            final_generation=final_generation, registry_id=expected_registry_id,
-            governance_pins=governance_pins, migration_generation=migration_generation,
-            migration_digest=migration_digest, epoch_generation=epoch_generation,
-            epoch_digest=epoch_digest, fence_generation=fence_generation,
-            fence_digest=fence_digest) is not True:
-        return False
-    if _v240_succession_receipt_locked(
-            connection, fence_schema_digest, succession_schema_digest,
-            initial_generation=initial_generation, initial_digest=initial_digest,
-            final_generation=final_generation, registry_id=expected_registry_id,
-            governance_pins=governance_pins, migration_generation=migration_generation,
-            migration_digest=migration_digest, epoch_generation=epoch_generation,
-            epoch_digest=epoch_digest, fence_generation=fence_generation,
-            fence_digest=fence_digest, succession_generation=succession_generation,
-            succession_digest=succession_digest) is not True:
-        return False
-    if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
-        return False
-    if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
-        return False
-    fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
-        fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
-        fifth_schema_digest=fifth_schema_digest,
-        lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
-                 (fence_generation, fence_digest), (succession_generation, succession_digest)),
-        governance_pins=governance_pins)
-    fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
-    if fifth_before is None:
-        return False
-    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
-                                         initial_digest, fifth_generation, fifth_digest) is not True:
-        return False
-    sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
-                  fifth_schema_digest, sixth_schema_digest,
-                  fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
-                  governance_pins)
-    sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
-                                            fifth_receipt_digest)
-    if sixth_before is None:
-        return False
-    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
-                                         initial_digest, sixth_generation, sixth_digest) is not True:
-        return False
-
-    if type(seventh_generation) is not int or not sixth_generation <= seventh_generation <= final_generation:
-        return False
-    if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
-        return False
-    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
-                                         initial_digest, seventh_generation, seventh_digest) is not True:
-        return False
-    seventh_args = (expected_registry_id, seventh_generation, seventh_digest,
-                    sixth_schema_digest, expected_schema_digest,
-                    fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),
-                                           (sixth_generation, sixth_receipt_digest)),
-                    governance_pins)
-    if _v258_seventh_receipt_locked(connection, seventh_args) is None:
-        return False
-
-    if type(protection_generation) is not int or not seventh_generation <= protection_generation <= final_generation:
-        return False
-    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
-                                         initial_digest, protection_generation, protection_digest) is not True:
-        return False
-    if _v262_protection_receipt_locked(
-            connection, expected_registry_id, protection_generation, protection_digest,
-            expected_schema_digest, protected_schema_digest,
-            (migration_generation, epoch_generation, fence_generation, succession_generation,
-             fifth_generation, sixth_generation, seventh_generation), governance_pins) is None:
-        return False
-    return True
+    return _v267_history_locked(connection, initial_registry=initial_registry, initial_digest=initial_digest, initial_generation=initial_generation, final_generation=final_generation, final_digest=final_digest, expected_registry_id=expected_registry_id, governance_pins=governance_pins, expected_schema_digest=expected_schema_digest, succession_schema_digest=succession_schema_digest, fence_schema_digest=fence_schema_digest, epoch_schema_digest=epoch_schema_digest, receipt_schema_digest=receipt_schema_digest, previous_schema_digest=previous_schema_digest, migration_generation=migration_generation, migration_digest=migration_digest, epoch_generation=epoch_generation, epoch_digest=epoch_digest, fence_generation=fence_generation, fence_digest=fence_digest, succession_generation=succession_generation, succession_digest=succession_digest, fifth_generation=fifth_generation, fifth_digest=fifth_digest, fifth_schema_digest=fifth_schema_digest, sixth_generation=sixth_generation, sixth_digest=sixth_digest, fifth_receipt_digest=fifth_receipt_digest, sixth_schema_digest=sixth_schema_digest, sixth_receipt_digest=sixth_receipt_digest, seventh_generation=seventh_generation, seventh_digest=seventh_digest, protected_schema_digest=protected_schema_digest, protection_generation=protection_generation, protection_digest=protection_digest)
 
 
 def verify_v262_octuple_lineage_snapshot(
@@ -6551,6 +6459,260 @@ def install_v266_witness_enforcement(database, initial_registry, initial_digest,
         finally:
             if connection.in_transaction:
                 connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+# v267: read-only reconstruction of the pre-enforcement catalog.
+def _v267_historical_schema_locked(connection, catalog, historical_schema_digest, protected_schema_digest, registry_id):
+    from pp_v260_receipt_protection import REPLACEMENT_GUARD_SQL
+    if verify_external_integrity_evidence(catalog, protected_schema_digest, max_bytes=65536) is not True:
+        return False
+    manifest = json.loads(catalog)
+    additions = {sql.split()[2]: sql for sql in REPLACEMENT_GUARD_SQL + _V261_PROTECTION_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in manifest["objects"]:
+        if name in additions:
+            expected_kind = "table" if name == "pp_protection_receipt_v261" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                return False
+            seen.add(name)
+        else:
+            historical.append([kind, name, table, sql])
+    if seen != set(additions) or not 1 <= len(historical) <= 41:
+        return False
+    original = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": historical},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                          allow_nan=False).encode("ascii")
+    if verify_external_integrity_evidence(original, historical_schema_digest, max_bytes=65536) is not True:
+        return False
+    expected = {sql.split()[2]: sql for sql in _V254_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' "
+        "OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*' OR name GLOB 'pp_v254_*')").fetchall()
+    return (dict(rows) == expected
+            and connection.execute(
+                "SELECT registry_id FROM main.pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM main.pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+
+def _v267_history_locked(
+    connection, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes
+) -> bool:
+    if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                          initial_digest, initial_generation, final_generation,
+                          final_digest, governance_pins) is not True:
+        return False
+    if _v228_receipt_locked(
+            connection, previous_schema_digest, receipt_schema_digest,
+            initial_digest=initial_digest, initial_generation=initial_generation,
+            expected_generation=final_generation, expected_registry_id=expected_registry_id,
+            governance_pins=governance_pins,
+            migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+        return False
+    if _v232_epoch_receipt_locked(
+            connection, receipt_schema_digest, epoch_schema_digest,
+            initial_generation=initial_generation, initial_digest=initial_digest,
+            final_generation=final_generation, registry_id=expected_registry_id,
+            governance_pins=governance_pins,
+            migration_generation=migration_generation, migration_digest=migration_digest,
+            epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+        return False
+    if _v236_fence_receipt_locked(
+            connection, epoch_schema_digest, fence_schema_digest,
+            initial_generation=initial_generation, initial_digest=initial_digest,
+            final_generation=final_generation, registry_id=expected_registry_id,
+            governance_pins=governance_pins, migration_generation=migration_generation,
+            migration_digest=migration_digest, epoch_generation=epoch_generation,
+            epoch_digest=epoch_digest, fence_generation=fence_generation,
+            fence_digest=fence_digest) is not True:
+        return False
+    if _v240_succession_receipt_locked(
+            connection, fence_schema_digest, succession_schema_digest,
+            initial_generation=initial_generation, initial_digest=initial_digest,
+            final_generation=final_generation, registry_id=expected_registry_id,
+            governance_pins=governance_pins, migration_generation=migration_generation,
+            migration_digest=migration_digest, epoch_generation=epoch_generation,
+            epoch_digest=epoch_digest, fence_generation=fence_generation,
+            fence_digest=fence_digest, succession_generation=succession_generation,
+            succession_digest=succession_digest) is not True:
+        return False
+    if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+        return False
+    if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+        return False
+    fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+        fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+        fifth_schema_digest=fifth_schema_digest,
+        lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                 (fence_generation, fence_digest), (succession_generation, succession_digest)),
+        governance_pins=governance_pins)
+    fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+    if fifth_before is None:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, fifth_generation, fifth_digest) is not True:
+        return False
+    sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                  fifth_schema_digest, sixth_schema_digest,
+                  fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                  governance_pins)
+    sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                            fifth_receipt_digest)
+    if sixth_before is None:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, sixth_generation, sixth_digest) is not True:
+        return False
+
+    if type(seventh_generation) is not int or not sixth_generation <= seventh_generation <= final_generation:
+        return False
+    if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, seventh_generation, seventh_digest) is not True:
+        return False
+    seventh_args = (expected_registry_id, seventh_generation, seventh_digest,
+                    sixth_schema_digest, expected_schema_digest,
+                    fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),
+                                           (sixth_generation, sixth_receipt_digest)),
+                    governance_pins)
+    if _v258_seventh_receipt_locked(connection, seventh_args) is None:
+        return False
+
+    if type(protection_generation) is not int or not seventh_generation <= protection_generation <= final_generation:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, protection_generation, protection_digest) is not True:
+        return False
+    if _v262_protection_receipt_locked(
+            connection, expected_registry_id, protection_generation, protection_digest,
+            expected_schema_digest, protected_schema_digest,
+            (migration_generation, epoch_generation, fence_generation, succession_generation,
+             fifth_generation, sixth_generation, seventh_generation), governance_pins) is None:
+        return False
+    return True
+
+
+
+def _v267_nonuple_locked(connection, initial_registry, initial_digest, *,
+                         successor_catalog_digest, enforcement_generation,
+                         enforcement_digest, enforcement_witness_keys,
+                         enforcement_witness_signatures, expected_witness_pins,
+                         minimum_generation, minimum_digest, witness_generation,
+                         witness_digest, witness_keys, witness_signatures, **anchors):
+    """Authenticate all nine receipts and independent historical/current witness evidence."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        historical, current = _v266_catalog_locked(connection)
+        if verify_external_integrity_evidence(current, successor_catalog_digest,
+                                              max_bytes=65536) is not True:
+            return False
+        if _v267_historical_schema_locked(connection, historical,
+                anchors["expected_schema_digest"], anchors["protected_schema_digest"],
+                anchors["expected_registry_id"]) is not True:
+            return False
+        if _v267_history_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        if any(type(g) is not int for g in (enforcement_generation, minimum_generation,
+                                           witness_generation, anchors["final_generation"])):
+            return False
+        if not (anchors["protection_generation"] <= enforcement_generation <= witness_generation
+                <= anchors["final_generation"] and
+                anchors["initial_generation"] <= minimum_generation <= witness_generation):
+            return False
+        if type(expected_witness_pins) is not tuple or len(expected_witness_pins) != 2:
+            return False
+        if any(type(pin) is not bytes or len(pin) != 32 for pin in expected_witness_pins):
+            return False
+        if expected_witness_pins[0] >= expected_witness_pins[1]:
+            return False
+        governance_pins = tuple(sorted(anchors["governance_pins"]))
+        if set(expected_witness_pins).intersection(governance_pins):
+            return False
+        registry = anchors["expected_registry_id"]
+        for generation, digest in ((enforcement_generation, enforcement_digest),
+                                   (minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, generation, digest) is not True:
+                return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        def verify_witness(generation, digest, keys, signatures):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("witness shape")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_witness_pins:
+                raise ValueError("witness pins")
+            message = v264_witness_message(registry, generation, digest,
+                        anchors["protected_schema_digest"], hashes, expected_witness_pins)
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return message
+        historical_witness = verify_witness(enforcement_generation, enforcement_digest,
+                                            enforcement_witness_keys, enforcement_witness_signatures)
+        verify_witness(witness_generation, witness_digest, witness_keys, witness_signatures)
+        expected = v266_enforcement_message(historical_witness,
+                    anchors["protected_schema_digest"], successor_catalog_digest, governance_pins)
+        stored = connection.execute(
+            "SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall()
+        if len(stored) != 1 or len(stored[0]) != 6:
+            return False
+        row = stored[0]
+        if row[0] != 1 or row[1] != expected:
+            return False
+        keys, signatures = row[2:4], row[4:6]
+        if any(type(k) is not bytes or len(k) != 32 for k in keys):
+            return False
+        if any(type(sig) is not bytes or len(sig) != 64 for sig in signatures):
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in keys) != governance_pins:
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, expected)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v267_nonuple_lineage_snapshot(database, initial_registry, initial_digest, **anchors):
+    """Independent read-only snapshot; caller retains historical witness evidence and floor."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v267_nonuple_locked(connection, initial_registry, initial_digest, **anchors) is True
+        finally:
             connection.close()
     except Exception:
         return False
