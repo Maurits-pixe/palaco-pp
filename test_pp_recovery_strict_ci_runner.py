@@ -17216,5 +17216,131 @@ class WitnessEnforcementV266Tests(unittest.TestCase):
         self.assertEqual(self.writer.state(), before)
 
 
+class NonupleSnapshotV267Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = WitnessEnforcementV266Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.external = self.fixture.external
+        self.assertIs(self.fixture.install(), True)
+        w = self.external.witness
+        self.args = dict(self.external.anchors, **w)
+        self.args.update(successor_catalog_digest=self.fixture.successor,
+                         enforcement_generation=w["witness_generation"],
+                         enforcement_digest=w["witness_digest"],
+                         enforcement_witness_keys=w["witness_keys"],
+                         enforcement_witness_signatures=w["witness_signatures"])
+        self.receipt = self.store.sql("SELECT * FROM pp_witness_receipt_v266")
+
+    def verify(self, **changes):
+        return self.runner.verify_v267_nonuple_lineage_snapshot(**dict(self.args, **changes))
+
+    def test_valid_nonuple_snapshot_no_mutation(self):
+        before = self.fixture.writer.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_witness_receipt_v266"), self.receipt)
+        self.assertIs(self.external.verify(), False)
+
+    def test_each_of_nine_new_triggers_missing(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        definitions = [sql for sql in self.runner._V266_ENFORCEMENT_SQL
+                       if sql.startswith("CREATE TRIGGER ")]
+        self.assertEqual(len(definitions), 9)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in definitions:
+                name = sql.split()[2]
+                with self.subTest(trigger=name):
+                    db.execute("DROP TRIGGER " + name)
+                    db.commit()
+                    self.assertIs(self.verify(), False)
+                    db.execute(sql)
+                    db.commit()
+                    self.assertIs(self.verify(), True)
+
+    def test_ninth_receipt_missing_and_corrupted(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        guards = [sql for sql in self.runner._V266_ENFORCEMENT_SQL
+                  if sql.startswith("CREATE TRIGGER ") and
+                  " ON pp_witness_receipt_v266 " in sql]
+        self.assertEqual(len(guards), 3)
+        row = self.receipt[0]
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in guards:
+                db.execute("DROP TRIGGER " + sql.split()[2])
+            db.execute("DELETE FROM pp_witness_receipt_v266")
+            for sql in guards:
+                db.execute(sql)
+            db.commit()
+            self.assertIs(self.verify(), False)
+            db.execute("INSERT INTO pp_witness_receipt_v266 VALUES (?,?,?,?,?,?)",
+                       (*row[:5], bytes(64)))
+            db.commit()
+            self.assertIs(self.verify(), False)
+
+    def test_historical_and_current_witness_manipulation(self):
+        self.assertIs(self.verify(), True)
+        for key in ("enforcement_witness_signatures", "witness_signatures"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: (bytes(64), self.args[key][1])}), False)
+                self.assertIs(self.verify(**{key: self.args[key][::-1]}), False)
+        for key in ("enforcement_witness_keys", "witness_keys", "expected_witness_pins"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: self.args[key][::-1]}), False)
+                self.assertIs(self.verify(**{key: (self.args[key][0],) * 2}), False)
+
+    def test_invalid_catalog_and_checkpoint_anchors(self):
+        self.assertIs(self.verify(), True)
+        for key in ("expected_schema_digest", "protected_schema_digest",
+                    "successor_catalog_digest", "enforcement_digest",
+                    "minimum_digest", "witness_digest", "protection_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+        for key in ("enforcement_generation", "minimum_generation", "witness_generation"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: True}), False)
+                self.assertIs(self.verify(**{key: self.args["final_generation"] + 1}), False)
+
+    def test_read_only_snapshot_transaction(self):
+        import sqlite3
+        original = self.runner._v267_nonuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v267 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v267_nonuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+    def test_pre_enforcement_copy_denied(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        restored = Path(self.store.database).with_name("v267-pre-enforcement.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+                for sql in reversed(self.runner._V266_ENFORCEMENT_SQL):
+                    if sql.startswith("CREATE TRIGGER "):
+                        target.execute("DROP TRIGGER " + sql.split()[2])
+                target.execute("DROP TABLE pp_witness_receipt_v266")
+                target.commit()
+        self.assertIs(self.external.verify(database=str(restored)), True)
+        self.assertIs(self.verify(database=str(restored)), False)
+        self.assertIs(self.verify(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
