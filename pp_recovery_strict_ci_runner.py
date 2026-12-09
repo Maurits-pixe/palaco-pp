@@ -6418,6 +6418,144 @@ def advance_v265_witness_bound_checkpoint(
         return False
 
 
+# v266: additive, signed storage fence. Legacy catalog hashes are not rewritten.
+_V266_ENFORCEMENT_SQL = (
+    "CREATE TABLE pp_witness_receipt_v266 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_witness_v266_no_update BEFORE UPDATE ON pp_witness_receipt_v266 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_witness_v266_no_delete BEFORE DELETE ON pp_witness_receipt_v266 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_witness_v266_no_replace BEFORE INSERT ON pp_witness_receipt_v266 WHEN EXISTS (SELECT 1 FROM pp_witness_receipt_v266) BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+) + tuple(
+    "CREATE TRIGGER pp_witness_v266_" + label + "_" + operation.lower()
+    + " BEFORE " + operation + " ON " + table
+    + " WHEN pp_v266_writer() IS NOT 1 BEGIN SELECT RAISE(ABORT, 'witness writer required'); END"
+    for label, table in (("checkpoint", "pp_governance_checkpoint_v218"),
+                         ("journal", "pp_governance_journal_v219"))
+    for operation in ("INSERT", "UPDATE", "DELETE")
+)
+
+
+def _v266_catalog_locked(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 63").fetchall()
+    if not 1 <= len(rows) <= 62:
+        raise ValueError("catalog cardinality")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("catalog object")
+    def encode(objects):
+        result = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": objects},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                            allow_nan=False).encode("ascii")
+        if len(result) > 65536:
+            raise ValueError("catalog size")
+        return result
+    additions = {sql.split()[2]: sql for sql in _V266_ENFORCEMENT_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in rows:
+        if name in additions:
+            expected_kind = "table" if name == "pp_witness_receipt_v266" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                raise ValueError("enforcement definition")
+            seen.add(name)
+        else:
+            historical.append((kind, name, table, sql))
+    if seen != set(additions) or not 1 <= len(historical) <= 52:
+        raise ValueError("enforcement cardinality")
+    return encode(historical), encode(rows)
+
+
+def v266_enforcement_message(witness_message, previous_catalog_digest,
+                             successor_catalog_digest, governance_pins):
+    if (type(witness_message) is not bytes or not 1 <= len(witness_message) <= 8192
+            or type(governance_pins) is not tuple or len(governance_pins) != 2):
+        raise ValueError("enforcement context")
+    values = (previous_catalog_digest, successor_catalog_digest) + governance_pins
+    if any(type(value) is not bytes or len(value) != 32 for value in values):
+        raise ValueError("enforcement digest")
+    if governance_pins[0] >= governance_pins[1] or previous_catalog_digest == successor_catalog_digest:
+        raise ValueError("enforcement pins or catalog")
+    return b"PALACO-PP:WITNESS-ENFORCEMENT:v266\x00" + json.dumps(
+        [hashlib.sha256(witness_message).hexdigest(),
+         [value.hex() for value in values]], separators=(",", ":")).encode("ascii")
+
+
+def install_v266_witness_enforcement(database, initial_registry, initial_digest, *,
+                                      successor_catalog_digest, enforcement_keys,
+                                      enforcement_signatures, witness_generation,
+                                      witness_digest, minimum_generation, minimum_digest,
+                                      witness_keys, witness_signatures, expected_witness_pins,
+                                      **anchors):
+    """Signed, atomic draft migration; intentionally freezes all legacy writers."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((enforcement_keys, 32), (enforcement_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        pins = anchors["governance_pins"]
+        if tuple(hashlib.sha256(key).digest() for key in enforcement_keys) != pins:
+            return False
+        # The migration itself must be witnessed at the exact current head.
+        if witness_generation != anchors["final_generation"] or witness_digest != anchors["final_digest"]:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v265_witness_locked(connection, initial_registry, initial_digest,
+                    witness_generation=witness_generation, witness_digest=witness_digest,
+                    minimum_generation=minimum_generation, minimum_digest=minimum_digest,
+                    witness_keys=witness_keys, witness_signatures=witness_signatures,
+                    expected_witness_pins=expected_witness_pins, **anchors) is not True:
+                return False
+            before = _v263_all_receipt_rows_locked(connection)
+            previous_catalog = _v261_storage_schema_manifest(connection)
+            protocols = (227, 232, 236, 240, 244, 250, 256, 261)
+            row_digests = tuple(_v261_receipt_row_digest(p, row)
+                                for p, row in zip(protocols, before))
+            witness_message = v264_witness_message(
+                anchors["expected_registry_id"], witness_generation, witness_digest,
+                anchors["protected_schema_digest"], row_digests, expected_witness_pins)
+            message = v266_enforcement_message(
+                witness_message, anchors["protected_schema_digest"],
+                successor_catalog_digest, pins)
+            for key, signature in zip(enforcement_keys, enforcement_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            for sql in _V266_ENFORCEMENT_SQL:
+                connection.execute(sql)
+            receipt = (1, message, *enforcement_keys, *enforcement_signatures)
+            connection.execute("INSERT INTO main.pp_witness_receipt_v266 VALUES (?,?,?,?,?,?)", receipt)
+            historical, current = _v266_catalog_locked(connection)
+            if historical != previous_catalog or verify_external_integrity_evidence(
+                    current, successor_catalog_digest, max_bytes=65536) is not True:
+                return False
+            if _v263_all_receipt_rows_locked(connection) != before:
+                return False
+            if connection.execute("SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall() != [receipt]:
+                return False
+            if _v222_audit_locked(connection, anchors["expected_registry_id"], initial_registry,
+                    initial_digest, anchors["initial_generation"], anchors["final_generation"],
+                    anchors["final_digest"], pins) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
