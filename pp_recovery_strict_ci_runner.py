@@ -5644,6 +5644,183 @@ def verify_v252_sextuple_lineage_snapshot(
     except Exception:
         return False
 
+# v256: distinct catalog for seven durable receipt layers.
+def _v256_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 42").fetchall()
+    if not 1 <= len(rows) <= 41:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+_V256_RECEIPT_SQL = (
+    "CREATE TABLE pp_seventh_receipt_v256 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_seventh_v256_no_update BEFORE UPDATE ON pp_seventh_receipt_v256 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_seventh_v256_no_delete BEFORE DELETE ON pp_seventh_receipt_v256 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+)
+
+
+def _v256_sixth_row_digest(row):
+    if type(row) is not tuple or len(row) != 6 or row[0] != 1:
+        raise ValueError("sixth receipt row")
+    encoded = b"PALACO-PP:SIXTH-RECEIPT-ROW:v1\x00"
+    for field in row[1:]:
+        if type(field) is not bytes:
+            raise ValueError("sixth receipt field")
+        encoded += len(field).to_bytes(4, "big") + field
+    return hashlib.sha256(encoded).digest()
+
+
+def migrate_v256_with_signed_seventh_lineage_receipt(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    sixth_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_receipt_digest: bytes, successor_schema_digest: bytes,
+    seventh_keys: tuple, seventh_signatures: tuple
+) -> bool:
+    """Atomically rotate an existing six-receipt store; no authorization."""
+    try:
+        from pp_v255_signed_fence import succession_message, verify_signed_sextuple_lineage_fence
+        lineage = ((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                   (fence_generation, fence_digest), (succession_generation, succession_digest),
+                   (fifth_generation, fifth_receipt_digest), (sixth_generation, sixth_receipt_digest))
+        args = (expected_registry_id, final_generation, final_digest,
+                sixth_schema_digest, successor_schema_digest, lineage, governance_pins)
+        if verify_signed_sextuple_lineage_fence(*args, seventh_keys, seventh_signatures) is not True:
+            return False
+        message = succession_message(*args)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def verified_history():
+                if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                      initial_digest, initial_generation, final_generation,
+                                      final_digest, governance_pins) is not True:
+                    return False
+                if _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                    return False
+                if _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest,
+                        epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                    return False
+                if _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is not True:
+                    return False
+                if _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is not True:
+                    return False
+                if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                    return False
+                if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                    return False
+                fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                    fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                    fifth_schema_digest=fifth_schema_digest,
+                    lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                             (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                    governance_pins=governance_pins)
+                fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+                if fifth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, fifth_generation, fifth_digest) is not True:
+                    return False
+                sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                              fifth_schema_digest, sixth_schema_digest,
+                              fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                              governance_pins)
+                sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                        fifth_receipt_digest)
+                if sixth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, sixth_generation, sixth_digest) is not True:
+                    return False
+                if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+                    return False
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall(),
+                        fifth_before, sixth_before)
+
+            if _v251_schema_locked(connection, sixth_schema_digest, expected_registry_id) is not True:
+                return False
+            before = verified_history()
+            if before is False:
+                return False
+            for sql in _V248_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V254_FENCE_SQL + _V256_RECEIPT_SQL:
+                connection.execute(sql)
+            expected = (1, message, *seventh_keys, *seventh_signatures)
+            connection.execute("INSERT INTO pp_seventh_receipt_v256 VALUES (?,?,?,?,?,?)", expected)
+            if verify_external_integrity_evidence(
+                    _v256_storage_schema_manifest(connection), successor_schema_digest,
+                    max_bytes=65536) is not True:
+                return False
+            if connection.execute("SELECT * FROM pp_seventh_receipt_v256 LIMIT 2").fetchall() != [expected]:
+                return False
+            if verified_history() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
 
 # v252: read-only audit of all six receipts in one SQLite snapshot.
 def audit_v252_sextuple_lineage(
