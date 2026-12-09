@@ -17089,7 +17089,7 @@ class WitnessEnforcementV266Tests(unittest.TestCase):
         self.public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
                             for key in self.keys)
         self.assertEqual(tuple(hashlib.sha256(key).digest() for key in self.public),
-                         self.external.anchors["governance_pins"])
+                         tuple(sorted(self.external.anchors["governance_pins"])))
         with closing(sqlite3.connect(self.store.database)) as source:
             self.old_catalog = self.runner._v261_storage_schema_manifest(source)
             self.rows = self.runner._v263_all_receipt_rows_locked(source)
@@ -17108,7 +17108,7 @@ class WitnessEnforcementV266Tests(unittest.TestCase):
             a["expected_registry_id"], w["witness_generation"], w["witness_digest"],
             a["protected_schema_digest"], row_hashes, w["expected_witness_pins"])
         self.message = self.runner.v266_enforcement_message(
-            witness_message, a["protected_schema_digest"], self.successor, a["governance_pins"])
+            witness_message, a["protected_schema_digest"], self.successor, tuple(sorted(a["governance_pins"])))
         self.signatures = tuple(key.sign(self.message) for key in self.keys)
 
     def install(self, **changes):
