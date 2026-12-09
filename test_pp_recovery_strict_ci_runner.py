@@ -16187,5 +16187,125 @@ class ImmutableReceiptV257Tests(unittest.TestCase):
         self.assertIsNone(self.db.execute("SELECT name FROM sqlite_schema WHERE name='pp_seventh_v257_no_replace'").fetchone())
 
 
+
+
+class SeptupleSnapshotV258Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SeventhLineageReceiptV256Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def migrate(self, advances=0):
+        for _ in range(advances):
+            self.assertTrue(self.fixture.fixture.advance())
+            self.fixture.fixture.next_transition()
+        self.assertTrue(self.fixture.migrate())
+        self.generation, self.digest = self.store.sql(
+            "SELECT generation,digest FROM pp_governance_checkpoint_v218")[0]
+        self.seventh = self.store.sql("SELECT * FROM pp_seventh_receipt_v256")
+        self.assertEqual(len(self.seventh), 1)
+
+    def verify(self, **changes):
+        a = dict(self.fixture.fixture.args)
+        for key in ("previous", "successor", "previous_generation", "successor_generation",
+                    "previous_digest", "successor_digest", "signatures", "governance_keys"):
+            a.pop(key)
+        a.update(governance_pins=a.pop("expected_governance_digests"),
+                 sixth_schema_digest=a.pop("expected_schema_digest"),
+                 expected_schema_digest=self.fixture.new,
+                 final_generation=self.generation, final_digest=self.digest,
+                 sixth_receipt_digest=self.fixture.row_digest,
+                 seventh_generation=self.generation, seventh_digest=self.digest)
+        return self.runner.verify_v258_septuple_lineage_snapshot(**dict(a, **changes))
+
+    def assert_preserved(self):
+        self.fixture.fixture.writer.assert_receipts_preserved()
+        self.assertEqual(self.store.sql("SELECT * FROM pp_seventh_receipt_v256"), self.seventh)
+        self.assertEqual(self.store.head(), self.generation)
+
+    def test_initial_snapshot(self):
+        self.migrate()
+        self.assertTrue(self.verify())
+        self.assert_preserved()
+
+    def test_snapshot_after_three_historical_writes(self):
+        self.migrate(3)
+        self.assertEqual(self.generation, 5)
+        self.assertTrue(self.verify())
+        self.assert_preserved()
+
+    def test_wrong_schema_anchors(self):
+        self.migrate()
+        for key in ("previous_schema_digest", "receipt_schema_digest", "epoch_schema_digest",
+                    "fence_schema_digest", "succession_schema_digest", "fifth_schema_digest",
+                    "sixth_schema_digest", "expected_schema_digest"):
+            with self.subTest(anchor=key):
+                self.assertFalse(self.verify(**{key: bytes(32)}))
+        self.assert_preserved()
+
+    def test_wrong_receipt_row_hashes(self):
+        self.migrate()
+        for key in ("fifth_receipt_digest", "sixth_receipt_digest"):
+            with self.subTest(anchor=key):
+                self.assertFalse(self.verify(**{key: bytes(32)}))
+        self.assert_preserved()
+
+    def test_wrong_historical_checkpoints(self):
+        self.migrate(3)
+        for key in ("migration_digest", "epoch_digest", "fence_digest", "succession_digest",
+                    "fifth_digest", "sixth_digest", "seventh_digest"):
+            with self.subTest(anchor=key):
+                self.assertFalse(self.verify(**{key: bytes(32)}))
+        self.assert_preserved()
+
+    def test_stale_and_future_generation(self):
+        self.migrate(3)
+        self.assertFalse(self.verify(final_generation=2))
+        self.assertFalse(self.verify(seventh_generation=6))
+        self.assertFalse(self.verify(seventh_generation=True))
+        self.assert_preserved()
+
+    def test_replaced_seventh_signature_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.migrate()
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.execute("PRAGMA recursive_triggers=OFF")
+            row = self.seventh[0]
+            db.execute("INSERT OR REPLACE INTO pp_seventh_receipt_v256 VALUES (?,?,?,?,?,?)",
+                       (*row[:5], bytes(64)))
+            db.commit()
+        self.assertFalse(self.verify())
+        self.assertEqual(self.store.head(), self.generation)
+
+    def test_query_only_connection(self):
+        import sqlite3
+        self.migrate()
+        original = self.runner._v258_seventh_receipt_locked
+        observed = []
+        def check(connection, args):
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v258 (x INTEGER)")
+            observed.append(True)
+            return original(connection, args)
+        with patch.object(self.runner, "_v258_seventh_receipt_locked", side_effect=check):
+            self.assertTrue(self.verify())
+        self.assertEqual(observed, [True])
+        self.assert_preserved()
+
+    def test_missing_database_not_created(self):
+        from pathlib import Path
+        self.migrate()
+        missing = Path(self.store.database).with_name("absent-v258.sqlite")
+        self.assertFalse(missing.exists())
+        self.assertFalse(self.verify(database=str(missing)))
+        self.assertFalse(missing.exists())
+        self.assert_preserved()
+
+
 if __name__ == "__main__":
     unittest.main()
