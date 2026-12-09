@@ -17496,5 +17496,147 @@ class NonupleWriterV268Tests(unittest.TestCase):
         self.assert_preserved(3)
 
 
+class WitnessSuccessionV269Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.runner = runner
+        self.registry = "synthetic-v269"
+        self.keys = tuple(Ed25519PrivateKey.generate() for _ in range(10))
+        self.raw = lambda key: key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.pin = lambda key: hashlib.sha256(self.raw(key)).digest()
+        self.governance = tuple(self.pin(key) for key in self.keys[8:])
+        self.root = self.pair(0, 1)
+        self.root_pins = tuple(self.pin(key) for key in self.root)
+        self.initial = self.runner.v269_witness_roster_digest(1, self.root_pins, bytes(32))
+        self.mid = self.pair(2, 3)
+        self.end = self.pair(4, 5)
+        first, d1 = self.transition(self.root, self.mid, 1, self.initial, 3)
+        second, d2 = self.transition(self.mid, self.end, 2, d1, 5)
+        self.transitions = (first, second)
+        self.args = dict(registry_id=self.registry, initial_epoch=1, initial_pins=self.root_pins,
+            expected_initial_roster_digest=self.initial, transitions=self.transitions,
+            governance_pins=self.governance, minimum_epoch=2, minimum_roster_digest=d1,
+            expected_final_epoch=3, expected_final_roster_digest=d2)
+
+    def pair(self, *indices):
+        return tuple(sorted((self.keys[i] for i in indices), key=self.pin))
+
+    def transition(self, old, new, epoch, previous, generation, checkpoint=None):
+        import hashlib
+        pins = tuple(self.pin(key) for key in new)
+        digest = self.runner.v269_witness_roster_digest(epoch + 1, pins, previous)
+        checkpoint = hashlib.sha256(str(generation).encode("ascii")).digest() if checkpoint is None else checkpoint
+        message = self.runner.v269_witness_succession_message(
+            self.registry, epoch, previous, digest, generation, checkpoint)
+        return (pins, generation, checkpoint, tuple(self.raw(key) for key in old),
+                tuple(key.sign(message) for key in old), tuple(self.raw(key) for key in new),
+                tuple(key.sign(message) for key in new)), digest
+
+    def verify(self, **changes):
+        return self.runner.verify_v269_witness_succession(**dict(self.args, **changes))
+
+    def test_two_successive_rotations_and_immutable_history(self):
+        history = self.verify()
+        self.assertIsInstance(history, tuple)
+        self.assertEqual(len(history), 3)
+        self.assertEqual(tuple(row[0] for row in history), (1, 2, 3))
+        self.assertEqual(tuple(row[3] for row in history), (0, 3, 5))
+        self.assertEqual(history[0][1], self.root_pins)
+        self.assertEqual(history[1][2], self.args["minimum_roster_digest"])
+        self.assertEqual(history[2][2], self.args["expected_final_roster_digest"])
+        self.assertEqual(history[2][4], self.transitions[1][2])
+
+    def test_permanent_retirement_rejects_reintroduction(self):
+        self.assertIsNotNone(self.verify())
+        for new in (self.root, self.pair(0, 6), self.pair(2, 7)):
+            with self.subTest(pins=tuple(self.pin(key) for key in new)):
+                third, digest = self.transition(self.end, new, 3,
+                    self.args["expected_final_roster_digest"], 7)
+                self.assertIsNone(self.verify(transitions=self.transitions + (third,),
+                    expected_final_epoch=4, expected_final_roster_digest=digest))
+
+    def test_partial_rotation_preserves_only_retained_key(self):
+        new = self.pair(0, 2)
+        first, d1 = self.transition(self.root, new, 1, self.initial, 3)
+        second, d2 = self.transition(new, self.pair(0, 4), 2, d1, 5)
+        self.assertIsNotNone(self.verify(transitions=(first, second),
+            minimum_roster_digest=d1, expected_final_roster_digest=d2))
+        third, d3 = self.transition(self.pair(0, 4), self.pair(1, 4), 3, d2, 7)
+        self.assertIsNone(self.verify(transitions=(first, second, third),
+            minimum_roster_digest=d1, expected_final_epoch=4, expected_final_roster_digest=d3))
+
+    def test_every_transition_signature_required(self):
+        self.assertIsNotNone(self.verify())
+        for index in range(2):
+            for field in (4, 6):
+                for signer in range(2):
+                    with self.subTest(transition=index, field=field, signer=signer):
+                        rows = list(self.transitions)
+                        row = list(rows[index])
+                        signatures = list(row[field])
+                        signatures[signer] = bytes(64)
+                        row[field] = tuple(signatures)
+                        rows[index] = tuple(row)
+                        self.assertIsNone(self.verify(transitions=tuple(rows)))
+
+    def test_fully_signed_conflicting_roster_denied_by_external_anchor(self):
+        self.assertIsNotNone(self.verify())
+        fork = self.pair(6, 7)
+        first, d1 = self.transition(self.root, fork, 1, self.initial, 3)
+        second, d2 = self.transition(fork, self.end, 2, d1, 5)
+        self.assertIsNotNone(self.verify(transitions=(first, second),
+            minimum_roster_digest=d1, expected_final_roster_digest=d2))
+        self.assertIsNone(self.verify(transitions=(first, second),
+            expected_final_roster_digest=d2))
+        self.assertIsNone(self.verify(transitions=(first, second), minimum_roster_digest=d1))
+
+    def test_rollback_and_invalid_external_anchors(self):
+        self.assertIsNotNone(self.verify())
+        for changes in (dict(transitions=self.transitions[:1], expected_final_epoch=2,
+                             expected_final_roster_digest=self.args["minimum_roster_digest"],
+                             minimum_epoch=3),
+                        dict(expected_initial_roster_digest=bytes(32)),
+                        dict(minimum_roster_digest=bytes(32)),
+                        dict(expected_final_roster_digest=bytes(32)),
+                        dict(initial_epoch=True), dict(minimum_epoch=True),
+                        dict(expected_final_epoch=True),
+                        dict(transitions=self.transitions * 513)):
+            with self.subTest(changes=tuple(changes)):
+                self.assertIsNone(self.verify(**changes))
+
+    def test_governance_key_overlap_denied(self):
+        self.assertIsNotNone(self.verify())
+        for index in (8, 9):
+            first, d1 = self.transition(self.root, self.pair(index, 2), 1, self.initial, 3)
+            self.assertIsNone(self.verify(transitions=(first,), minimum_roster_digest=d1,
+                expected_final_epoch=2, expected_final_roster_digest=d1))
+        self.assertIsNone(self.verify(governance_pins=(self.root_pins[0], self.governance[0])))
+
+    def test_checkpoint_and_registry_binding(self):
+        self.assertIsNotNone(self.verify())
+        self.assertIsNone(self.verify(registry_id="foreign-registry"))
+        row = list(self.transitions[0])
+        row[2] = bytes(32)
+        self.assertIsNone(self.verify(transitions=(tuple(row), self.transitions[1])))
+        for generation in (3, 2):
+            second, d2 = self.transition(self.mid, self.end, 2,
+                self.args["minimum_roster_digest"], generation)
+            self.assertIsNone(self.verify(transitions=(self.transitions[0], second),
+                expected_final_roster_digest=d2))
+
+    def test_malformed_pairs_and_noop_rotation(self):
+        self.assertIsNotNone(self.verify())
+        for field in (3, 5):
+            row = list(self.transitions[0])
+            row[field] = row[field][::-1]
+            self.assertIsNone(self.verify(transitions=(tuple(row), self.transitions[1])))
+        first, d1 = self.transition(self.root, self.root, 1, self.initial, 3)
+        self.assertIsNone(self.verify(transitions=(first,), minimum_roster_digest=d1,
+            expected_final_epoch=2, expected_final_roster_digest=d1))
+
+
 if __name__ == "__main__":
     unittest.main()
