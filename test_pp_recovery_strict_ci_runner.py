@@ -16307,5 +16307,97 @@ class SeptupleSnapshotV258Tests(unittest.TestCase):
         self.assert_preserved()
 
 
+
+
+class SeptupleWriterV259Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SeptupleSnapshotV258Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def migrate(self, advances=0):
+        self.fixture.migrate(advances)
+        self.historical = self.fixture.fixture.fixture
+        self.args = dict(self.historical.args,
+                         sixth_schema_digest=self.historical.args["expected_schema_digest"],
+                         expected_schema_digest=self.fixture.fixture.new,
+                         sixth_receipt_digest=self.fixture.fixture.row_digest,
+                         seventh_generation=self.fixture.generation,
+                         seventh_digest=self.fixture.digest)
+
+    def advance(self, **changes):
+        return self.runner.advance_v259_septuple_lineage_checkpoint(**dict(self.args, **changes))
+
+    next_transition = HistoricalWriterV253Tests.next_transition
+
+    def assert_preserved(self, generation):
+        self.historical.writer.assert_receipts_preserved()
+        self.assertEqual(self.store.sql("SELECT * FROM pp_seventh_receipt_v256"), self.fixture.seventh)
+        self.assertEqual(self.store.head(), generation)
+
+    def test_three_successive_writes_and_snapshots(self):
+        self.migrate()
+        for generation in (3, 4, 5):
+            self.assertTrue(self.advance())
+            self.assert_preserved(generation)
+            self.assertTrue(self.fixture.verify(final_generation=generation,
+                final_digest=self.args["successor_digest"]))
+            self.next_transition()
+
+    def test_writer_after_historical_migration(self):
+        self.migrate(3)
+        self.assertTrue(self.advance())
+        self.assert_preserved(6)
+        self.assertTrue(self.fixture.verify(final_generation=6, final_digest=self.args["successor_digest"]))
+
+    def test_bad_seventh_anchor(self):
+        self.migrate()
+        for changes in (dict(seventh_digest=bytes(32)), dict(seventh_generation=True),
+                        dict(seventh_generation=3), dict(sixth_receipt_digest=bytes(32)),
+                        dict(sixth_schema_digest=bytes(32))):
+            with self.subTest(changes=changes):
+                self.assertFalse(self.advance(**changes))
+        self.assert_preserved(2)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_seventh_postcheck_rollback(self):
+        self.migrate()
+        original = self.runner._v258_seventh_receipt_locked
+        calls = []
+        def check(connection, args):
+            calls.append(connection)
+            return original(connection, args) if len(calls) == 1 else None
+        with patch.object(self.runner, "_v258_seventh_receipt_locked", side_effect=check):
+            self.assertFalse(self.advance())
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0], calls[1])
+        self.assert_preserved(2)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+
+    def test_stale_replay(self):
+        self.migrate()
+        self.assertTrue(self.advance())
+        self.assertFalse(self.advance())
+        self.assert_preserved(3)
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.migrate()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_preserved(3)
+
+    def test_legacy_writer_denied(self):
+        self.migrate()
+        a = dict(self.args)
+        for key in ("sixth_schema_digest", "sixth_receipt_digest", "seventh_generation", "seventh_digest"):
+            a.pop(key)
+        self.assertFalse(self.runner.advance_v254_sextuple_lineage_checkpoint(**a))
+        self.assert_preserved(2)
+
+
 if __name__ == "__main__":
     unittest.main()
