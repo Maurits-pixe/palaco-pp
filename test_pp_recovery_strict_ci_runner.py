@@ -15512,5 +15512,112 @@ class IndependentFenceV248Tests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), [False, True])
 
 
+
+
+class SixthLineageReceiptV250Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = FifthLineageReceiptV244Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.gov = self.fixture.gov
+        self.assertTrue(self.fixture.migrate())
+        self.before = self.fixture.fixture.receipts()
+        self.fifth = self.store.sql("SELECT * FROM pp_fifth_receipt_v244")
+        encoded = b"PALACO-PP:FIFTH-RECEIPT-ROW:v1\x00"
+        for field in self.fifth[0][1:]:
+            encoded += len(field).to_bytes(4, "big") + field
+        self.fifth_row_digest = hashlib.sha256(encoded).digest()
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V242_FENCE_SQL:
+                    target.execute("DROP TRIGGER " + sql.split()[2])
+                for sql in self.runner._V248_FENCE_SQL + self.runner._V250_RECEIPT_SQL:
+                    target.execute(sql)
+                self.new = hashlib.sha256(self.runner._v250_storage_schema_manifest(target)).digest()
+
+    def migrate(self, **changes):
+        from pp_v249_signed_fence import succession_message
+        a = self.fixture.migration_args()
+        a.update(fifth_schema_digest=self.fixture.new,
+                 successor_schema_digest=self.new,
+                 fifth_generation=a["expected_final_generation"],
+                 fifth_digest=a["expected_final_digest"],
+                 fifth_receipt_digest=self.fifth_row_digest)
+        a.update(changes)
+        lineage = tuple((a[n+"_generation"], a[n+"_digest"]) for n in
+                        ("migration", "epoch", "fence", "succession"))
+        message = succession_message(a["expected_registry_id"], a["expected_final_generation"],
+            a["expected_final_digest"], a["fifth_schema_digest"], a["successor_schema_digest"],
+            lineage + ((a["fifth_generation"], a["fifth_receipt_digest"]),), a["governance_pins"])
+        a.setdefault("sixth_keys", self.gov.public)
+        a.setdefault("sixth_signatures", tuple(k.sign(message) for k in self.gov.keys))
+        return self.runner.migrate_v250_with_signed_sixth_lineage_receipt(**a)
+
+    def assert_history_unchanged(self):
+        self.assertEqual(self.fixture.fixture.receipts(), self.before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_fifth_receipt_v244"), self.fifth)
+        self.assertEqual(self.store.head(), 2)
+
+    def assert_unmigrated(self):
+        self.assert_history_unchanged()
+        self.assertEqual(self.store.sql("SELECT name FROM sqlite_schema WHERE name='pp_sixth_receipt_v250' OR name GLOB 'pp_v248_*'"), [])
+        self.assertEqual(len(self.store.sql("SELECT name FROM sqlite_schema WHERE name GLOB 'pp_v242_*'")), 6)
+
+    def test_atomic_sixth_receipt(self):
+        self.assertTrue(self.migrate())
+        self.assert_history_unchanged()
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_sixth_receipt_v250"), [(1,)])
+        self.assertEqual(len(self.store.sql("SELECT name FROM sqlite_schema WHERE name GLOB 'pp_v248_*'")), 6)
+
+    def test_invalid_signature(self):
+        self.assertFalse(self.migrate(sixth_signatures=(bytes(64), bytes(64))))
+        self.assert_unmigrated()
+
+    def test_signed_wrong_fifth_row_digest(self):
+        self.assertFalse(self.migrate(fifth_receipt_digest=bytes(32)))
+        self.assert_unmigrated()
+
+    def test_signed_wrong_target_catalog(self):
+        self.assertFalse(self.migrate(successor_schema_digest=bytes(32)))
+        self.assert_unmigrated()
+
+    def test_postcheck_failure_rolls_back(self):
+        with patch.object(self.runner, "_v240_succession_receipt_locked", side_effect=[True, False]):
+            self.assertFalse(self.migrate())
+        self.assert_unmigrated()
+
+    def test_repeated_migration_denied(self):
+        self.assertTrue(self.migrate())
+        before = self.store.sql("SELECT * FROM pp_sixth_receipt_v250")
+        self.assertFalse(self.migrate())
+        self.assertEqual(self.store.sql("SELECT * FROM pp_sixth_receipt_v250"), before)
+        self.assert_history_unchanged()
+
+    def test_concurrent_migration(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.migrate(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_history_unchanged()
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_sixth_receipt_v250"), [(1,)])
+
+    def test_sixth_catalog_boundary(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(":memory:")) as db:
+            for i in range(38):
+                db.execute("CREATE TABLE t%d (value INTEGER)" % i)
+            self.assertTrue(self.runner._v250_storage_schema_manifest(db))
+            db.execute("CREATE TABLE overflow (value INTEGER)")
+            with self.assertRaises(ValueError):
+                self.runner._v250_storage_schema_manifest(db)
+
+
 if __name__ == "__main__":
     unittest.main()
