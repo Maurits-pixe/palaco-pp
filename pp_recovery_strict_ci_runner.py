@@ -5672,6 +5672,14 @@ _V256_RECEIPT_SQL = (
 )
 
 
+# Candidate only: installation requires an authenticated schema transition.
+_V257_SEVENTH_INSERT_GUARD_SQL = (
+    "CREATE TRIGGER pp_seventh_v257_no_replace BEFORE INSERT ON pp_seventh_receipt_v256 "
+    "WHEN EXISTS (SELECT 1 FROM pp_seventh_receipt_v256) "
+    "BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END"
+)
+
+
 def _v256_sixth_row_digest(row):
     if type(row) is not tuple or len(row) != 6 or row[0] != 1:
         raise ValueError("sixth receipt row")
