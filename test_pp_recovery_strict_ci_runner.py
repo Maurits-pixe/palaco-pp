@@ -15701,5 +15701,88 @@ class SextupleLineageWriterV251Tests(unittest.TestCase):
         self.assert_receipts_preserved()
 
 
+
+
+class SextupleSnapshotV252Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SextupleLineageWriterV251Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def verify(self, advanced=False, **changes):
+        old = self.fixture.old
+        a = dict(old.fixture.args)
+        for key in ("previous", "successor", "signatures", "governance_keys"):
+            a.pop(key)
+        previous_generation = a.pop("previous_generation")
+        previous_digest = a.pop("previous_digest")
+        successor_generation = a.pop("successor_generation")
+        successor_digest = a.pop("successor_digest")
+        a.update(governance_pins=a.pop("expected_governance_digests"),
+                 final_generation=successor_generation if advanced else previous_generation,
+                 final_digest=successor_digest if advanced else previous_digest,
+                 expected_schema_digest=self.fixture.fixture.new,
+                 succession_schema_digest=old.old, fifth_schema_digest=old.new,
+                 fifth_generation=previous_generation, fifth_digest=previous_digest,
+                 sixth_generation=previous_generation, sixth_digest=previous_digest,
+                 fifth_receipt_digest=self.fixture.fixture.fifth_row_digest)
+        return self.runner.verify_v252_sextuple_lineage_snapshot(**dict(a, **changes))
+
+    def test_initial_snapshot(self):
+        self.assertTrue(self.verify())
+        self.fixture.assert_no_write()
+
+    def test_historical_anchors_after_advance(self):
+        self.assertTrue(self.fixture.advance())
+        self.assertTrue(self.verify(advanced=True))
+        self.assertEqual(self.store.head(), 3)
+        self.fixture.assert_receipts_preserved()
+
+    def test_stale_head_denied(self):
+        self.assertTrue(self.fixture.advance())
+        self.assertFalse(self.verify())
+        self.assertEqual(self.store.head(), 3)
+
+    def test_wrong_historical_digest(self):
+        self.assertFalse(self.verify(fifth_digest=bytes(32)))
+        self.fixture.assert_no_write()
+
+    def test_wrong_sixth_digest(self):
+        self.assertFalse(self.verify(sixth_digest=bytes(32)))
+        self.fixture.assert_no_write()
+
+    def test_wrong_current_schema(self):
+        self.assertFalse(self.verify(expected_schema_digest=bytes(32)))
+        self.fixture.assert_no_write()
+
+    def test_wrong_fifth_row_digest(self):
+        self.assertFalse(self.verify(fifth_receipt_digest=bytes(32)))
+        self.fixture.assert_no_write()
+
+    def test_read_only_snapshot_uses_one_connection(self):
+        import sqlite3
+        observed = []
+        original = self.runner._v251_sixth_receipt_locked
+        def inspect(connection, *args):
+            observed.append(connection)
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_snapshot_write (id INTEGER)")
+            return original(connection, *args)
+        with patch.object(self.runner, "_v251_sixth_receipt_locked", side_effect=inspect):
+            self.assertTrue(self.verify())
+        self.assertEqual(len(observed), 1)
+        self.fixture.assert_no_write()
+
+    def test_missing_database_not_created(self):
+        from pathlib import Path
+        missing = str(Path(self.store.database).with_name("missing-v252-snapshot.sqlite"))
+        self.assertFalse(self.verify(database=missing))
+        self.assertFalse(Path(missing).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
