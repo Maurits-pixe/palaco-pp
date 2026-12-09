@@ -15619,5 +15619,87 @@ class SixthLineageReceiptV250Tests(unittest.TestCase):
                 self.runner._v250_storage_schema_manifest(db)
 
 
+
+
+class SextupleLineageWriterV251Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SixthLineageReceiptV250Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.assertTrue(self.fixture.migrate())
+        self.sixth = self.store.sql("SELECT * FROM pp_sixth_receipt_v250")
+        self.assertEqual(len(self.sixth), 1)
+        self.old = self.fixture.fixture
+
+    def advance(self, **changes):
+        a = dict(self.old.fixture.args,
+                 expected_schema_digest=self.fixture.new,
+                 succession_schema_digest=self.old.old,
+                 fifth_schema_digest=self.old.new,
+                 fifth_generation=self.old.fixture.args["previous_generation"],
+                 fifth_digest=self.old.fixture.args["previous_digest"],
+                 sixth_generation=self.old.fixture.args["previous_generation"],
+                 sixth_digest=self.old.fixture.args["previous_digest"],
+                 fifth_receipt_digest=self.fixture.fifth_row_digest)
+        return self.runner.advance_v251_sextuple_lineage_checkpoint(**dict(a, **changes))
+
+    def assert_receipts_preserved(self):
+        self.assertEqual(self.old.fixture.receipts(), self.fixture.before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_fifth_receipt_v244"), self.fixture.fifth)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_sixth_receipt_v250"), self.sixth)
+
+    def assert_no_write(self):
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(0,)])
+        self.assert_receipts_preserved()
+
+    def test_six_receipts_preserved(self):
+        self.assertTrue(self.advance())
+        self.assertEqual(self.store.head(), 3)
+        self.assert_receipts_preserved()
+
+    def test_wrong_sixth_digest(self):
+        self.assertFalse(self.advance(sixth_digest=bytes(32)))
+        self.assert_no_write()
+
+    def test_future_sixth_generation(self):
+        self.assertFalse(self.advance(sixth_generation=3))
+        self.assert_no_write()
+
+    def test_boolean_sixth_generation(self):
+        self.assertFalse(self.advance(sixth_generation=True))
+        self.assert_no_write()
+
+    def test_wrong_historical_schema(self):
+        self.assertFalse(self.advance(fifth_schema_digest=bytes(32)))
+        self.assert_no_write()
+
+    def test_wrong_current_schema(self):
+        self.assertFalse(self.advance(expected_schema_digest=bytes(32)))
+        self.assert_no_write()
+
+    def test_wrong_fifth_row_digest(self):
+        self.assertFalse(self.advance(fifth_receipt_digest=bytes(32)))
+        self.assert_no_write()
+
+    def test_sixth_postcheck_rollback(self):
+        with patch.object(self.runner, "_v251_sixth_receipt_locked",
+                          side_effect=[self.sixth[0], None]) as check:
+            self.assertFalse(self.advance())
+            self.assertEqual(check.call_count, 2)
+            self.assertIs(check.call_args_list[0].args[0], check.call_args_list[1].args[0])
+        self.assert_no_write()
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.advance(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.store.head(), 3)
+        self.assert_receipts_preserved()
+
+
 if __name__ == "__main__":
     unittest.main()
