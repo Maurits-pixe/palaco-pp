@@ -16662,5 +16662,137 @@ class OctupleSnapshotV262Tests(unittest.TestCase):
             self.assertIs(self.verify(), False)
 
 
+class OctupleWriterV263Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = OctupleSnapshotV262Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def install(self, advances=0):
+        self.fixture.install(advances)
+        self.writer = self.fixture.fixture.fixture
+        self.args = self.writer.args
+        self.protection = {key: self.fixture.args[key] for key in
+                           ("protected_schema_digest", "protection_generation",
+                            "protection_digest")}
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.args, **self.protection)
+        args.update(changes)
+        return self.runner.advance_v263_octuple_lineage_checkpoint(**args)
+
+    def state(self):
+        return (
+            self.store.sql("SELECT * FROM pp_governance_checkpoint_v218"),
+            self.store.sql("SELECT * FROM pp_governance_journal_v219 ORDER BY generation"),
+            tuple(self.store.sql("SELECT * FROM " + table)
+                  for table in self.fixture.fixture.tables),
+            self.store.sql("SELECT * FROM pp_protection_receipt_v261"),
+            self.store.sql("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name"),
+        )
+
+    def assert_preserved(self, generation):
+        self.fixture.fixture.assert_preserved()
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"),
+                         self.fixture.eighth)
+        self.assertEqual(self.store.head(), generation)
+
+    def test_three_successive_writes_and_snapshots(self):
+        self.install()
+        for generation in (3, 4, 5):
+            self.assertIs(self.advance(), True)
+            self.assert_preserved(generation)
+            self.assertIs(self.fixture.verify(final_generation=generation,
+                          final_digest=self.args["successor_digest"]), True)
+            self.writer.next_transition()
+            self.args = self.writer.args
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(3,)])
+
+    def test_write_after_historical_protection(self):
+        self.install(3)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(6)
+        self.assertIs(self.fixture.verify(final_generation=6,
+                      final_digest=self.args["successor_digest"]), True)
+
+    def test_concurrent_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.install()
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_preserved(3)
+        before = self.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(1,)])
+
+    def test_postverification_failure_rolls_back(self):
+        self.install()
+        before = self.state()
+        original = self.runner._v263_verify_locked
+        calls = []
+        def check(connection, **anchors):
+            calls.append((connection, anchors["final_generation"]))
+            self.assertTrue(connection.in_transaction)
+            if len(calls) == 1:
+                return original(connection, **anchors)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (3,))
+            return False
+        with patch.object(self.runner, "_v263_verify_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([generation for _, generation in calls], [2, 3])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_receipt_snapshot_mismatch_rolls_back(self):
+        self.install()
+        before = self.state()
+        original = self.runner._v263_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 1:
+                return rows
+            return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+        with patch.object(self.runner, "_v263_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0], calls[1])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_invalid_anchors_and_signatures(self):
+        self.install()
+        before = self.state()
+        for changes in (dict(protected_schema_digest=bytes(32)),
+                        dict(protection_digest=bytes(32)),
+                        dict(protection_generation=True),
+                        dict(protection_generation=3),
+                        dict(signatures=(bytes(64), bytes(64)))):
+            with self.subTest(changes=changes):
+                self.assertIs(self.advance(**changes), False)
+                self.assertEqual(self.state(), before)
+
+    def test_legacy_writer_denied(self):
+        self.install()
+        before = self.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(3)
+
+
 if __name__ == "__main__":
     unittest.main()
