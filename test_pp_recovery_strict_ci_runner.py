@@ -16941,5 +16941,134 @@ class ExternalWitnessV264Tests(unittest.TestCase):
         self.assertEqual(observed, [True])
 
 
+class WitnessBoundWriterV265Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = ExternalWitnessV264Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.writer = self.fixture.fixture
+        self.store = self.fixture.store
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.args, **self.writer.protection)
+        args.update(self.fixture.witness)
+        args.update(changes)
+        return self.runner.advance_v265_witness_bound_checkpoint(**args)
+
+    def next_transition(self):
+        self.fixture.anchors.update(
+            final_generation=self.writer.args["successor_generation"],
+            final_digest=self.writer.args["successor_digest"])
+        self.writer.writer.next_transition()
+        self.writer.args = self.writer.writer.args
+
+    def test_successive_witness_bound_transactions(self):
+        for generation in (3, 4, 5):
+            self.assertIs(self.advance(), True)
+            self.writer.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.fixture.witness = self.fixture.signed_witness()
+            self.assertIs(self.fixture.verify(), True)
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM pp_governance_journal_v219"), [(3,)])
+
+    def test_invalid_external_evidence_no_mutation(self):
+        before = self.writer.state()
+        for changes in (dict(witness_signatures=(bytes(64), bytes(64))),
+                        dict(minimum_digest=bytes(32)),
+                        dict(witness_digest=bytes(32)),
+                        dict(witness_keys=()),
+                        dict(expected_witness_pins=()),
+                        dict(minimum_generation=True),
+                        dict(witness_generation=3)):
+            with self.subTest(changes=changes):
+                self.assertIs(self.advance(**changes), False)
+                self.assertEqual(self.writer.state(), before)
+
+    def test_post_witness_failure_rolls_back(self):
+        before = self.writer.state()
+        original = self.runner._v265_witness_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"],
+                          connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (3,))
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM pp_governance_journal_v219").fetchone(), (1,))
+            return False
+        with patch.object(self.runner, "_v265_witness_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(2, True), (3, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_concurrent_witness_bound_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.writer.assert_preserved(3)
+        before = self.writer.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_restored_database_below_external_floor(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        restored = Path(self.store.database).with_name("v265-restored.sqlite")
+        old_args = dict(self.writer.args, **self.writer.protection)
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.assertIs(self.advance(), True)
+        self.next_transition()
+        self.fixture.witness = self.fixture.signed_witness()
+        self.assertIs(self.fixture.verify(), True)
+        old_args.update(database=str(restored))
+        with closing(sqlite3.connect(restored)) as db:
+            before = tuple(db.iterdump())
+        self.assertIs(self.runner.advance_v265_witness_bound_checkpoint(
+            **dict(old_args, **self.fixture.witness)), False)
+        with closing(sqlite3.connect(restored)) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
+        self.writer.assert_preserved(3)
+
+    def test_receipt_snapshot_mismatch_rolls_back(self):
+        before = self.writer.state()
+        original = self.runner._v263_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 4:
+                return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+            return rows
+        with patch.object(self.runner, "_v263_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(connection is calls[0] for connection in calls))
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_legacy_v263_writer_still_requires_storage_fence(self):
+        # Document the outstanding migration requirement, not a security PASS:
+        # v263 can still advance without independently provisioned witness evidence.
+        self.assertIs(self.writer.advance(), True)
+        self.writer.assert_preserved(3)
+
+
 if __name__ == "__main__":
     unittest.main()
