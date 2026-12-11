@@ -17638,5 +17638,135 @@ class WitnessSuccessionV269Tests(unittest.TestCase):
             expected_final_epoch=2, expected_final_roster_digest=d1))
 
 
+class LedgerBoundWitnessV270Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = NonupleWriterV268Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.snapshot = self.fixture.fixture
+        self.external = self.fixture.external
+        self.raw = lambda key: key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.pin = lambda key: hashlib.sha256(self.raw(key)).digest()
+        self.old = self.external.keys
+        self.new = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()), key=self.pin))
+        self.old_pins = self.external.pins
+        self.new_pins = tuple(self.pin(key) for key in self.new)
+        self.root = self.runner.v269_witness_roster_digest(1, self.old_pins, bytes(32))
+        self.assertIs(self.fixture.advance(), True)
+        self.fixture.next_transition()
+        self.generation = self.snapshot.args["final_generation"]
+        self.digest = self.snapshot.args["final_digest"]
+        self.assertEqual(self.generation, 3)
+        self.transition, self.end = self.rotation(self.generation, self.digest)
+        self.args = dict(self.snapshot.args)
+        del self.args["expected_witness_pins"]
+        self.args.update(roster_initial_epoch=1, roster_initial_pins=self.old_pins,
+            roster_initial_digest=self.root, roster_transitions=(self.transition,),
+            roster_minimum_epoch=2, roster_minimum_digest=self.end,
+            roster_final_epoch=2, roster_final_digest=self.end)
+        self.args.update(self.witness(self.new, self.generation, self.digest))
+
+    def rotation(self, generation, digest):
+        end = self.runner.v269_witness_roster_digest(2, self.new_pins, self.root)
+        message = self.runner.v269_witness_succession_message(
+            self.snapshot.args["expected_registry_id"], 1, self.root, end, generation, digest)
+        return (self.new_pins, generation, digest, tuple(self.raw(k) for k in self.old),
+                tuple(k.sign(message) for k in self.old), tuple(self.raw(k) for k in self.new),
+                tuple(k.sign(message) for k in self.new)), end
+
+    def witness(self, keys, generation, digest):
+        pins = tuple(self.pin(key) for key in keys)
+        evidence = self.external.signed_witness(keys=keys,
+            public=tuple(self.raw(key) for key in keys), pins=pins)
+        # signed_witness uses the current authenticated head in the fixture.
+        if generation != self.external.anchors["final_generation"] or digest != self.external.anchors["final_digest"]:
+            old = dict(self.external.anchors)
+            try:
+                self.external.anchors.update(final_generation=generation, final_digest=digest)
+                evidence = self.external.signed_witness(keys=keys,
+                    public=tuple(self.raw(key) for key in keys), pins=pins)
+            finally:
+                self.external.anchors.clear()
+                self.external.anchors.update(old)
+        del evidence["expected_witness_pins"]
+        return evidence
+
+    def verify(self, **changes):
+        return self.runner.verify_v270_ledger_bound_nonuple_snapshot(**dict(self.args, **changes))
+
+    def test_real_activation_with_distinct_historical_and_current_pairs(self):
+        before = self.fixture.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.state(), before)
+
+    def test_fully_signed_nonexistent_or_wrong_activation(self):
+        self.assertIs(self.verify(), True)
+        for generation, digest in ((4, bytes(32)), (3, bytes(32)), (1, bytes(32))):
+            transition, end = self.rotation(generation, digest)
+            self.assertIsNotNone(self.runner.verify_v269_witness_succession(
+                registry_id=self.args["expected_registry_id"], initial_epoch=1,
+                initial_pins=self.old_pins, expected_initial_roster_digest=self.root,
+                transitions=(transition,), governance_pins=self.args["governance_pins"],
+                minimum_epoch=2, minimum_roster_digest=end,
+                expected_final_epoch=2, expected_final_roster_digest=end))
+            self.assertIs(self.verify(roster_transitions=(transition,),
+                roster_minimum_digest=end, roster_final_digest=end), False)
+
+    def test_retired_pair_rejected_at_activation_boundary(self):
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(**self.witness(self.old, self.generation, self.digest)), False)
+
+    def test_current_pair_cannot_sign_before_activation(self):
+        self.assertIs(self.verify(), True)
+        generation = self.args["enforcement_generation"]
+        digest = self.args["enforcement_digest"]
+        self.assertIs(self.verify(**self.witness(self.new, generation, digest)), False)
+
+    def test_historical_pair_cannot_be_substituted(self):
+        self.assertIs(self.verify(), True)
+        historical = self.witness(self.new, self.args["enforcement_generation"],
+                                  self.args["enforcement_digest"])
+        self.assertIs(self.verify(enforcement_witness_keys=historical["witness_keys"],
+            enforcement_witness_signatures=historical["witness_signatures"]), False)
+
+    def test_roster_floor_and_final_anchors(self):
+        self.assertIs(self.verify(), True)
+        for key in ("roster_initial_digest", "roster_minimum_digest", "roster_final_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+        self.assertIs(self.verify(roster_transitions=(), roster_final_epoch=1,
+            roster_final_digest=self.root), False)
+
+    def test_exact_epoch_boundary(self):
+        history = ((1, self.old_pins, self.root, 0, bytes(32)),
+                   (2, self.new_pins, self.end, self.generation, self.digest))
+        self.assertEqual(self.runner._v270_pins_at_generation(history, 2), self.old_pins)
+        self.assertEqual(self.runner._v270_pins_at_generation(history, 3), self.new_pins)
+        self.assertEqual(self.runner._v270_pins_at_generation(history, 4), self.new_pins)
+        for value in (True, -1):
+            with self.assertRaises(ValueError):
+                self.runner._v270_pins_at_generation(history, value)
+
+    def test_read_only_snapshot(self):
+        import sqlite3
+        original = self.runner._v270_nonuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v270 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v270_nonuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
