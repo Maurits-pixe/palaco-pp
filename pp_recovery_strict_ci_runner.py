@@ -7567,6 +7567,153 @@ def verify_v273_decuple_snapshot(database, initial_registry, initial_digest, **a
         return False
 
 
+# v274: atomic decuple writer; all three storage capabilities are scoped to one transaction.
+def _v274_all_receipt_rows_locked(connection):
+    rows = connection.execute(
+        "SELECT * FROM main.pp_succession_receipt_v272 LIMIT 2").fetchall()
+    if len(rows) != 1 or len(rows[0]) != 10:
+        raise ValueError("succession receipt cardinality")
+    return _v268_all_receipt_rows_locked(connection) + (rows[0],)
+
+
+def advance_v274_decuple_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes,
+    witness_generation: int, witness_digest: bytes,
+    minimum_generation: int, minimum_digest: bytes,
+    witness_keys: tuple, witness_signatures: tuple,
+    roster_initial_epoch: int, roster_initial_pins: tuple, roster_initial_digest: bytes,
+    roster_transitions: tuple, roster_minimum_epoch: int, roster_minimum_digest: bytes,
+    roster_final_epoch: int, roster_final_digest: bytes,
+    successor_catalog_digest: bytes, enforcement_generation: int, enforcement_digest: bytes,
+    enforcement_witness_keys: tuple, enforcement_witness_signatures: tuple,
+    decuple_catalog_digest: bytes, migration_generation_v272: int,
+    migration_digest_v272: bytes, migration_roster_epoch: int
+) -> bool:
+    """Atomic ten-receipt synthetic update; never authorizes issuance."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        # Require a current-head witness, not merely a historical valid signature.
+        if (type(witness_generation) is not int or witness_generation != previous_generation
+                or type(witness_digest) is not bytes or witness_digest != previous_digest):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            witness = dict(witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, roster_initial_epoch=roster_initial_epoch, roster_initial_pins=roster_initial_pins,
+                roster_initial_digest=roster_initial_digest, roster_transitions=roster_transitions,
+                roster_minimum_epoch=roster_minimum_epoch, roster_minimum_digest=roster_minimum_digest,
+                roster_final_epoch=roster_final_epoch, roster_final_digest=roster_final_digest,
+                successor_catalog_digest=successor_catalog_digest,
+                enforcement_generation=enforcement_generation, enforcement_digest=enforcement_digest,
+                enforcement_witness_keys=enforcement_witness_keys,
+                enforcement_witness_signatures=enforcement_witness_signatures,
+                decuple_catalog_digest=decuple_catalog_digest,
+                migration_generation_v272=migration_generation_v272,
+                migration_digest_v272=migration_digest_v272,
+                migration_roster_epoch=migration_roster_epoch)
+            if _v273_decuple_locked(connection, final_generation=previous_generation,
+                                     **witness,
+                                   final_digest=previous_digest, **anchors) is not True:
+                return False
+            before = _v274_all_receipt_rows_locked(connection)
+            before_catalog = _v272_catalog_locked(connection)
+            # Only expose capabilities after all ten receipts and witness evidence pass.
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            connection.create_function("pp_v266_writer", 0, lambda: 1)
+            connection.create_function("pp_v272_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v273_decuple_locked(connection, final_generation=successor_generation,
+                                     **witness,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if (_v274_all_receipt_rows_locked(connection) != before
+                    or _v272_catalog_locked(connection) != before_catalog):
+                return False
+            connection.create_function("pp_v272_writer", 0, None)
+            connection.create_function("pp_v266_writer", 0, None)
+            connection.create_function("pp_v254_writer", 0, None)
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
