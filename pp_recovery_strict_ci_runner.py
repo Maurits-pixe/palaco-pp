@@ -6940,6 +6940,136 @@ def verify_v269_witness_succession(*, registry_id, initial_epoch, initial_pins,
         return None
 
 
+# v270: roster activation is checked on the same authenticated SQLite snapshot.
+def _v270_pins_at_generation(history, generation):
+    if type(generation) is not int or generation < 0:
+        raise ValueError("invalid witness generation")
+    for _, pins, _, activation, _ in reversed(history):
+        if activation <= generation:
+            return pins
+    raise ValueError("no active witness roster")
+
+
+def _v270_nonuple_locked(connection, initial_registry, initial_digest, *,
+                         successor_catalog_digest, enforcement_generation,
+                         enforcement_digest, enforcement_witness_keys,
+                         enforcement_witness_signatures, roster_initial_epoch,
+                         roster_initial_pins, roster_initial_digest, roster_transitions,
+                         roster_minimum_epoch, roster_minimum_digest, roster_final_epoch,
+                         roster_final_digest,
+                         minimum_generation, minimum_digest, witness_generation,
+                         witness_digest, witness_keys, witness_signatures, **anchors):
+    """Authenticate all nine receipts and independent historical/current witness evidence."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        historical, current = _v266_catalog_locked(connection)
+        if verify_external_integrity_evidence(current, successor_catalog_digest,
+                                              max_bytes=65536) is not True:
+            return False
+        if _v267_historical_schema_locked(connection, historical,
+                anchors["expected_schema_digest"], anchors["protected_schema_digest"],
+                anchors["expected_registry_id"]) is not True:
+            return False
+        if _v267_history_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        if any(type(g) is not int for g in (enforcement_generation, minimum_generation,
+                                           witness_generation, anchors["final_generation"])):
+            return False
+        if not (anchors["protection_generation"] <= enforcement_generation <= witness_generation
+                <= anchors["final_generation"] and
+                anchors["initial_generation"] <= minimum_generation <= witness_generation):
+            return False
+        governance_pins = tuple(sorted(anchors["governance_pins"]))
+        registry = anchors["expected_registry_id"]
+        history = verify_v269_witness_succession(
+            registry_id=registry, initial_epoch=roster_initial_epoch,
+            initial_pins=roster_initial_pins,
+            expected_initial_roster_digest=roster_initial_digest,
+            transitions=roster_transitions, governance_pins=anchors["governance_pins"],
+            minimum_epoch=roster_minimum_epoch, minimum_roster_digest=roster_minimum_digest,
+            expected_final_epoch=roster_final_epoch, expected_final_roster_digest=roster_final_digest)
+        if history is None:
+            return False
+        for _, _, _, activation, digest in history[1:]:
+            if not anchors["initial_generation"] <= activation <= anchors["final_generation"]:
+                return False
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, activation, digest) is not True:
+                return False
+        # The successor pair is active inclusively at its signed activation checkpoint.
+        # Historical enforcement may use an earlier epoch, but current evidence must
+        # belong to the roster active at the authenticated final checkpoint.
+        historical_pins = _v270_pins_at_generation(history, enforcement_generation)
+        current_pins = _v270_pins_at_generation(history, witness_generation)
+        if current_pins != history[-1][1] or witness_generation < history[-1][3]:
+            return False
+        if _v270_pins_at_generation(history, anchors["final_generation"]) != current_pins:
+            return False
+        for generation, digest in ((enforcement_generation, enforcement_digest),
+                                   (minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, generation, digest) is not True:
+                return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        def verify_witness(generation, digest, keys, signatures, expected_witness_pins):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("witness shape")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_witness_pins:
+                raise ValueError("witness pins")
+            message = v264_witness_message(registry, generation, digest,
+                        anchors["protected_schema_digest"], hashes, expected_witness_pins)
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return message
+        historical_witness = verify_witness(enforcement_generation, enforcement_digest,
+                                            enforcement_witness_keys, enforcement_witness_signatures, historical_pins)
+        verify_witness(witness_generation, witness_digest, witness_keys, witness_signatures, current_pins)
+        expected = v266_enforcement_message(historical_witness,
+                    anchors["protected_schema_digest"], successor_catalog_digest, governance_pins)
+        stored = connection.execute(
+            "SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall()
+        if len(stored) != 1 or len(stored[0]) != 6:
+            return False
+        row = stored[0]
+        if row[0] != 1 or row[1] != expected:
+            return False
+        keys, signatures = row[2:4], row[4:6]
+        if any(type(k) is not bytes or len(k) != 32 for k in keys):
+            return False
+        if any(type(sig) is not bytes or len(sig) != 64 for sig in signatures):
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in keys) != governance_pins:
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, expected)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v270_ledger_bound_nonuple_snapshot(database, initial_registry, initial_digest, **anchors):
+    """Read-only roster-bound proof; external roster anchors remain mandatory."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v270_nonuple_locked(connection, initial_registry, initial_digest, **anchors) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
