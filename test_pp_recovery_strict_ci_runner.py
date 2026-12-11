@@ -18394,5 +18394,162 @@ class DecupleWriterV274Tests(unittest.TestCase):
         self.assert_preserved(4)
 
 
+class PublicationV275Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.fixture = DecupleWriterV274Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.ledger = self.fixture.ledger
+        self.store = self.fixture.store
+        self.previous_generation = self.fixture.fixture.args["final_generation"]
+        self.previous_checkpoint = self.fixture.fixture.args["final_digest"]
+        self.previous_publication = hashlib.sha256(b"synthetic external publication root").digest()
+        self.advance_checkpoint()
+
+    def advance_checkpoint(self):
+        self.assertIs(self.fixture.advance(), True)
+        self.fixture.next_transition()
+        self.fixture.refresh_witness()
+        self.assertIs(self.fixture.fixture.verify(), True)
+        self.args = dict(self.fixture.fixture.args)
+        self.publication = self.signed_publication()
+
+    def signed_publication(self, *, keys=None, previous=None, hashes=None, activation=None):
+        import sqlite3
+        from contextlib import closing
+        keys = self.ledger.new if keys is None else keys
+        previous = self.previous_publication if previous is None else previous
+        pins = tuple(self.ledger.pin(key) for key in keys)
+        public = tuple(self.ledger.raw(key) for key in keys)
+        history = self.runner.verify_v269_witness_succession(
+            registry_id=self.args["expected_registry_id"], initial_epoch=self.args["roster_initial_epoch"],
+            initial_pins=self.args["roster_initial_pins"],
+            expected_initial_roster_digest=self.args["roster_initial_digest"],
+            transitions=self.args["roster_transitions"], governance_pins=self.args["governance_pins"],
+            minimum_epoch=self.args["roster_minimum_epoch"],
+            minimum_roster_digest=self.args["roster_minimum_digest"],
+            expected_final_epoch=self.args["roster_final_epoch"],
+            expected_final_roster_digest=self.args["roster_final_digest"])
+        self.assertIsNotNone(history)
+        if hashes is None:
+            with closing(sqlite3.connect(self.store.database)) as db:
+                rows = self.runner._v274_all_receipt_rows_locked(db)
+            hashes = tuple(self.runner._v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+        activation = self.runner._v272_activation_digest(history) if activation is None else activation
+        message = self.runner.v275_publication_message(
+            self.args["expected_registry_id"], self.args["final_generation"], self.args["final_digest"],
+            self.args["decuple_catalog_digest"], history[-1][0], history[-1][2],
+            activation, hashes, pins, previous)
+        signatures = tuple(key.sign(message) for key in keys)
+        return dict(publication_keys=public, publication_signatures=signatures,
+            previous_publication_digest=previous,
+            expected_publication_digest=self.runner.v275_publication_receipt_digest(
+                message, public, signatures),
+            external_previous_generation=self.previous_generation,
+            external_previous_checkpoint_digest=self.previous_checkpoint)
+
+    def verify(self, **changes):
+        args = dict(self.args, **self.publication)
+        args.update(changes)
+        return self.runner.verify_v275_checkpoint_publication(**args)
+
+    def test_three_successive_publications(self):
+        for generation in (4, 5, 6):
+            self.assertEqual(self.args["final_generation"], generation)
+            before = self.fixture.state()
+            self.assertIs(self.verify(), True)
+            self.assertEqual(self.fixture.state(), before)
+            self.fixture.assert_preserved(generation)
+            if generation < 6:
+                self.previous_generation = generation
+                self.previous_checkpoint = self.args["final_digest"]
+                self.previous_publication = self.publication["expected_publication_digest"]
+                self.advance_checkpoint()
+
+    def test_each_publication_signature_and_key_required(self):
+        self.assertIs(self.verify(), True)
+        for field in ("publication_signatures", "publication_keys"):
+            for index in range(2):
+                bad = list(self.publication[field])
+                bad[index] = bytes(len(bad[index]))
+                with self.subTest(field=field, index=index):
+                    self.assertIs(self.verify(**{field: tuple(bad)}), False)
+
+    def test_external_anchor_and_generation_binding(self):
+        self.assertIs(self.verify(), True)
+        for field in ("previous_publication_digest", "expected_publication_digest",
+                      "external_previous_checkpoint_digest", "decuple_catalog_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.verify(**{field: bytes(32)}), False)
+        for generation in (True, 2, 4, 5):
+            self.assertIs(self.verify(external_previous_generation=generation), False)
+
+    def test_signed_conflicting_publication_against_independent_anchor(self):
+        import hashlib
+        alternate = self.signed_publication(previous=hashlib.sha256(b"alternate").digest())
+        self.assertIs(self.verify(**alternate), True)
+        alternate["previous_publication_digest"] = self.previous_publication
+        self.assertIs(self.verify(**alternate), False)
+        self.assertIs(self.verify(), True)
+
+    def test_retired_publication_keys_denied(self):
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(**self.signed_publication(keys=self.ledger.old)), False)
+
+    def test_all_ten_receipt_hashes_and_activation_bound(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            rows = self.runner._v274_all_receipt_rows_locked(db)
+        hashes = tuple(self.runner._v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+        for index in range(10):
+            bad = list(hashes)
+            bad[index] = bytes(32)
+            with self.subTest(receipt=index):
+                self.assertIs(self.verify(**self.signed_publication(hashes=tuple(bad))), False)
+        self.assertIs(self.verify(**self.signed_publication(activation=bytes(32))), False)
+
+    def test_replay_and_restored_database_against_new_external_floor(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        old_args, old_publication = dict(self.args), dict(self.publication)
+        restored = Path(self.store.database).with_name("v275-old-publication.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.previous_generation = self.args["final_generation"]
+        self.previous_checkpoint = self.args["final_digest"]
+        self.previous_publication = self.publication["expected_publication_digest"]
+        self.advance_checkpoint()
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(database=str(restored)), False)
+        self.assertIs(self.verify(**old_publication), False)
+        self.assertIs(self.runner.verify_v275_checkpoint_publication(
+            **dict(old_args, **old_publication, database=str(restored))), True)
+        self.assertIs(self.verify(database=str(restored), **old_publication), False)
+
+    def test_read_only_snapshot_transaction(self):
+        import sqlite3
+        original = self.runner._v273_decuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v275 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v273_decuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
