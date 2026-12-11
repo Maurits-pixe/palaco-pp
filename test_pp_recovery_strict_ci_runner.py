@@ -18051,5 +18051,156 @@ class SuccessionMigrationV272Tests(unittest.TestCase):
         self.assertEqual(self.writer.state(), before)
 
 
+class DecupleSnapshotV273Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SuccessionMigrationV272Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.assertIs(self.fixture.install(), True)
+        self.args = dict(self.fixture.args, decuple_catalog_digest=self.fixture.catalog,
+            migration_generation_v272=self.fixture.args["final_generation"],
+            migration_digest_v272=self.fixture.args["final_digest"],
+            migration_roster_epoch=self.fixture.args["roster_final_epoch"])
+
+    def verify(self, **changes):
+        return self.runner.verify_v273_decuple_snapshot(**dict(self.args, **changes))
+
+    def test_valid_decuple_snapshot_no_mutation(self):
+        before = self.fixture.writer.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v272"),
+                         [self.fixture.receipt])
+        self.assertIs(self.fixture.ledger.verify(), False)
+
+    def test_each_of_nine_storage_triggers_required(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        definitions = [sql for sql in self.runner._V272_SUCCESSION_SQL
+                       if sql.startswith("CREATE TRIGGER ")]
+        self.assertEqual(len(definitions), 9)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in definitions:
+                name = sql.split()[2]
+                with self.subTest(trigger=name):
+                    db.execute("DROP TRIGGER " + name)
+                    db.commit()
+                    self.assertIs(self.verify(), False)
+                    db.execute(sql)
+                    db.commit()
+                    self.assertIs(self.verify(), True)
+
+    def test_each_migration_signature_and_key_required(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        guards = [sql for sql in self.runner._V272_SUCCESSION_SQL
+                  if sql.startswith("CREATE TRIGGER ") and
+                  " ON pp_succession_receipt_v272 " in sql]
+        self.assertEqual(len(guards), 3)
+        row = self.fixture.receipt
+        with closing(sqlite3.connect(self.store.database)) as db:
+            def replace(value):
+                for sql in guards:
+                    db.execute("DROP TRIGGER " + sql.split()[2])
+                db.execute("DELETE FROM pp_succession_receipt_v272")
+                db.execute("INSERT INTO pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)", value)
+                for sql in guards:
+                    db.execute(sql)
+                db.commit()
+            for index in range(2, 10):
+                with self.subTest(index=index):
+                    bad = list(row)
+                    bad[index] = bytes(len(bad[index]))
+                    replace(tuple(bad))
+                    self.assertIs(self.verify(), False)
+                    replace(row)
+                    self.assertIs(self.verify(), True)
+
+    def test_missing_and_corrupted_tenth_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        guards = [sql for sql in self.runner._V272_SUCCESSION_SQL
+                  if sql.startswith("CREATE TRIGGER ") and
+                  " ON pp_succession_receipt_v272 " in sql]
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in guards:
+                db.execute("DROP TRIGGER " + sql.split()[2])
+            db.execute("DELETE FROM pp_succession_receipt_v272")
+            for sql in guards:
+                db.execute(sql)
+            db.commit()
+            self.assertIs(self.verify(), False)
+            row = self.fixture.receipt
+            db.execute("INSERT INTO pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (row[0], row[1] + b"bad", *row[2:]))
+            db.commit()
+            self.assertIs(self.verify(), False)
+
+    def test_external_catalog_checkpoint_and_roster_anchors(self):
+        self.assertIs(self.verify(), True)
+        for key in ("decuple_catalog_digest", "successor_catalog_digest",
+                    "migration_digest_v272", "minimum_digest", "roster_initial_digest",
+                    "roster_minimum_digest", "roster_final_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+        for key in ("migration_generation_v272", "migration_roster_epoch"):
+            for value in (True, 0, self.args[key] + 1):
+                with self.subTest(key=key, value=value):
+                    self.assertIs(self.verify(**{key: value}), False)
+
+    def test_activation_history_binding_independent_of_roster_digest(self):
+        self.assertIs(self.verify(), True)
+        original = self.runner._v272_activation_digest
+        observed = []
+        def check(history):
+            observed.append(history)
+            return bytes(32)
+        with patch.object(self.runner, "_v272_activation_digest", side_effect=check):
+            self.assertIs(self.verify(), False)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][-1][0], self.args["migration_roster_epoch"])
+        self.assertEqual(observed[0][-1][3], self.args["migration_generation_v272"])
+        self.assertNotEqual(original(observed[0]), bytes(32))
+        self.assertIs(self.verify(), True)
+
+    def test_pre_migration_copy_denied(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        restored = Path(self.store.database).with_name("v273-pre-migration.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+                for sql in reversed(self.runner._V272_SUCCESSION_SQL):
+                    if sql.startswith("CREATE TRIGGER "):
+                        target.execute("DROP TRIGGER " + sql.split()[2])
+                target.execute("DROP TABLE pp_succession_receipt_v272")
+                target.commit()
+        self.assertIs(self.fixture.ledger.verify(database=str(restored)), True)
+        self.assertIs(self.verify(database=str(restored)), False)
+        self.assertIs(self.verify(), True)
+
+    def test_read_only_snapshot_transaction(self):
+        import sqlite3
+        original = self.runner._v273_decuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v273 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v273_decuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
