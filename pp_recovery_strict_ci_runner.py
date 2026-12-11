@@ -7825,6 +7825,266 @@ def verify_v275_checkpoint_publication(database, initial_registry, initial_diges
         return False
 
 
+def _v276_verified_publication(database, initial_registry, initial_digest, *,
+                                        publication_keys, publication_signatures,
+                                        previous_publication_digest,
+                                        expected_publication_digest,
+                                        external_previous_generation,
+                                        external_previous_checkpoint_digest,
+                                        **anchors):
+    """Authenticate a portable receipt against one exact read-only decuple snapshot.
+
+    Prior publication digest and checkpoint floor must be supplied by independent
+    custody. This function neither publishes nor persists external evidence.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((publication_keys, 32), (publication_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        if any(type(d) is not bytes or len(d) != 32 for d in
+               (previous_publication_digest, expected_publication_digest,
+                external_previous_checkpoint_digest)):
+            return False
+        if (type(external_previous_generation) is not int
+                or type(anchors["final_generation"]) is not int
+                or not anchors["initial_generation"] <= external_previous_generation
+                       < anchors["final_generation"]
+                or anchors["final_generation"] != external_previous_generation + 1
+                or anchors["witness_generation"] != anchors["final_generation"]
+                or anchors["witness_digest"] != anchors["final_digest"]):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v273_decuple_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+                return False
+            registry = anchors["expected_registry_id"]
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, external_previous_generation,
+                    external_previous_checkpoint_digest) is not True:
+                return False
+            history = verify_v269_witness_succession(
+                registry_id=registry, initial_epoch=anchors["roster_initial_epoch"],
+                initial_pins=anchors["roster_initial_pins"],
+                expected_initial_roster_digest=anchors["roster_initial_digest"],
+                transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+                minimum_epoch=anchors["roster_minimum_epoch"],
+                minimum_roster_digest=anchors["roster_minimum_digest"],
+                expected_final_epoch=anchors["roster_final_epoch"],
+                expected_final_roster_digest=anchors["roster_final_digest"])
+            if history is None:
+                return False
+            pins = history[-1][1]
+            if tuple(hashlib.sha256(key).digest() for key in publication_keys) != pins:
+                return False
+            rows = _v274_all_receipt_rows_locked(connection)
+            if len(rows) != 10:
+                return False
+            hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+            message = v275_publication_message(
+                registry, anchors["final_generation"], anchors["final_digest"],
+                anchors["decuple_catalog_digest"], history[-1][0], history[-1][2],
+                _v272_activation_digest(history), hashes, pins, previous_publication_digest)
+            for key, signature in zip(publication_keys, publication_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            if v275_publication_receipt_digest(message, publication_keys,
+                    publication_signatures) != expected_publication_digest:
+                return False
+            return message
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v276: separate synthetic custody ledger; no production operations.
+_V276_PUBLICATION_SQL = (
+    "CREATE TABLE publication_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), registry TEXT NOT NULL, generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL)",
+    "CREATE TABLE publication_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL)",
+    "CREATE TABLE publication_history (generation INTEGER PRIMARY KEY, checkpoint BLOB NOT NULL, predecessor BLOB NOT NULL, publication BLOB NOT NULL UNIQUE, message BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, sig1 BLOB NOT NULL, sig2 BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable publication'); END"
+    for table in ("publication_root", "publication_history")
+    for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable publication'); END"
+    for table, predicate in (("publication_root", "singleton=NEW.singleton"),
+                             ("publication_history", "generation=NEW.generation OR publication=NEW.publication"))
+)
+
+
+def _v276_anchor(generation, checkpoint, publication):
+    return (type(generation) is int and 1 <= generation <= 2**63 - 1
+            and all(type(d) is bytes and len(d) == 32 for d in (checkpoint, publication)))
+
+
+def _v276_catalog_locked(connection):
+    rows = connection.execute("SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
+    expected = sorted((("table" if sql.startswith("CREATE TABLE") else "trigger"),
+                       sql.split()[2], sql) for sql in _V276_PUBLICATION_SQL)
+    actual = sorted(row for row in rows if row != ("index", "sqlite_autoindex_publication_history_1", None))
+    return actual == expected and len(rows) == len(expected) + 1 and (
+        "index", "sqlite_autoindex_publication_history_1", None) in rows
+
+
+def initialize_v276_publication_ledger(ledger, *, registry, generation, checkpoint, publication):
+    """Explicit bootstrap from externally trusted root; never overwrite existing schema."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(registry) is not str or not 1 <= len(registry) <= 256
+                or not _v276_anchor(generation, checkpoint, publication)):
+            return False
+        connection = sqlite3.connect(Path(ledger).resolve().as_uri() + "?mode=rwc",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V276_PUBLICATION_SQL:
+                connection.execute(sql)
+            connection.execute("INSERT INTO main.publication_root VALUES (1,?,?,?,?)",
+                               (registry, generation, checkpoint, publication))
+            connection.execute("INSERT INTO main.publication_head VALUES (1,?,?,?)",
+                               (generation, checkpoint, publication))
+            if not _v276_catalog_locked(connection):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def _v276_audit_locked(connection, registry, root, expected_head):
+    """Verify stored receipt bytes and chain; historical roster trust is established at admission."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if not _v276_catalog_locked(connection):
+        return False
+    if connection.execute("SELECT * FROM main.publication_root LIMIT 2").fetchall() != [(1, registry, *root)]:
+        return False
+    if connection.execute("SELECT * FROM main.publication_head LIMIT 2").fetchall() != [(1, *expected_head)]:
+        return False
+    if not _v276_anchor(*root) or not _v276_anchor(*expected_head):
+        return False
+    if not 0 <= expected_head[0] - root[0] <= 4096:
+        return False
+    previous = root
+    for generation, checkpoint, predecessor, publication, message, k1, k2, s1, s2 in connection.execute(
+            "SELECT * FROM main.publication_history ORDER BY generation LIMIT 4097"):
+        if (not _v276_anchor(generation, checkpoint, publication)
+                or generation != previous[0] + 1 or predecessor != previous[2]
+                or v275_publication_receipt_digest(message, (k1, k2), (s1, s2)) != publication):
+            return False
+        domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+        if not message.startswith(domain):
+            return False
+        value = json.loads(message[len(domain):])
+        if (type(value) is not list or len(value) != 4 or value[0] != registry
+                or type(value[1]) is not int or value[1] != generation
+                or type(value[2]) is not int or type(value[3]) is not list or len(value[3]) != 17):
+            return False
+        digests = tuple(bytes.fromhex(d) for d in value[3])
+        pins = tuple(hashlib.sha256(k).digest() for k in (k1, k2))
+        if (digests[0] != checkpoint or digests[4] != predecessor or digests[-2:] != pins
+                or v275_publication_message(registry, generation, checkpoint, digests[1],
+                    value[2], digests[2], digests[3], digests[5:15], pins, predecessor) != message):
+            return False
+        for key, signature in ((k1, s1), (k2, s2)):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        previous = (generation, checkpoint, publication)
+    return previous == expected_head
+
+
+def append_v276_publication(ledger, database, initial_registry, initial_digest, *,
+                             trusted_root, publication_keys, publication_signatures,
+                             previous_publication_digest, expected_publication_digest,
+                             external_previous_generation, external_previous_checkpoint_digest,
+                             **anchors):
+    """Atomically append verified evidence and advance independent custody head."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(database) is not str or not database or database == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3):
+            return False
+        path = Path(ledger).resolve(strict=True)
+        if path.samefile(Path(database).resolve(strict=True)):
+            return False
+        previous = (external_previous_generation, external_previous_checkpoint_digest,
+                    previous_publication_digest)
+        successor = (anchors["final_generation"], anchors["final_digest"],
+                     expected_publication_digest)
+        if not all(_v276_anchor(*a) for a in (trusted_root, previous, successor)):
+            return False
+        registry = anchors["expected_registry_id"]
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            if not _v276_audit_locked(connection, registry, trusted_root, previous):
+                return False
+            message = _v276_verified_publication(database, initial_registry, initial_digest,
+                publication_keys=publication_keys, publication_signatures=publication_signatures,
+                previous_publication_digest=previous_publication_digest,
+                expected_publication_digest=expected_publication_digest,
+                external_previous_generation=external_previous_generation,
+                external_previous_checkpoint_digest=external_previous_checkpoint_digest, **anchors)
+            if type(message) is not bytes:
+                return False
+            connection.execute("INSERT INTO main.publication_history VALUES (?,?,?,?,?,?,?,?,?)",
+                (successor[0], successor[1], previous[2], successor[2], message,
+                 *publication_keys, *publication_signatures))
+            result = connection.execute(
+                "UPDATE main.publication_head SET generation=?,checkpoint=?,publication=? "
+                "WHERE singleton=1 AND generation=? AND checkpoint=? AND publication=?",
+                (*successor, *previous))
+            if result.rowcount != 1 or not _v276_audit_locked(connection, registry, trusted_root, successor):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def verify_v276_publication_ledger(ledger, *, registry, trusted_root, expected_head):
+    """Read-only chain audit against external root and head anchors."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3):
+            return False
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v276_audit_locked(connection, registry, trusted_root, expected_head) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
