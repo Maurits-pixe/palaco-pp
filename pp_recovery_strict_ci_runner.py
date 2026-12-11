@@ -7714,6 +7714,117 @@ def advance_v274_decuple_checkpoint(
 
 
 
+# v275: independently signed, portable checkpoint publication evidence.
+def v275_publication_message(registry_id, generation, checkpoint_digest,
+                             catalog_digest, roster_epoch, roster_digest,
+                             activation_digest, receipt_digests, witness_pins,
+                             previous_publication_digest):
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or any(type(n) is not int or not 1 <= n <= 2**63 - 1
+                   for n in (generation, roster_epoch))
+            or type(receipt_digests) is not tuple or len(receipt_digests) != 10
+            or type(witness_pins) is not tuple or len(witness_pins) != 2):
+        raise ValueError("publication context")
+    digests = (checkpoint_digest, catalog_digest, roster_digest, activation_digest,
+               previous_publication_digest) + receipt_digests + witness_pins
+    if (any(type(d) is not bytes or len(d) != 32 for d in digests)
+            or witness_pins[0] >= witness_pins[1]):
+        raise ValueError("publication digest")
+    return b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00" + json.dumps(
+        [registry_id, generation, roster_epoch, [d.hex() for d in digests]],
+        ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def v275_publication_receipt_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 8192
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(sig) is not bytes or len(sig) != 64 for sig in signatures)):
+        raise ValueError("publication receipt")
+    return hashlib.sha256(b"PALACO-PP:PUBLICATION-RECEIPT:v275\x00" +
+                          len(message).to_bytes(4, "big") + message +
+                          b"".join(keys + signatures)).digest()
+
+
+def verify_v275_checkpoint_publication(database, initial_registry, initial_digest, *,
+                                        publication_keys, publication_signatures,
+                                        previous_publication_digest,
+                                        expected_publication_digest,
+                                        external_previous_generation,
+                                        external_previous_checkpoint_digest,
+                                        **anchors):
+    """Authenticate a portable receipt against one exact read-only decuple snapshot.
+
+    Prior publication digest and checkpoint floor must be supplied by independent
+    custody. This function neither publishes nor persists external evidence.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((publication_keys, 32), (publication_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        if any(type(d) is not bytes or len(d) != 32 for d in
+               (previous_publication_digest, expected_publication_digest,
+                external_previous_checkpoint_digest)):
+            return False
+        if (type(external_previous_generation) is not int
+                or type(anchors["final_generation"]) is not int
+                or not anchors["initial_generation"] <= external_previous_generation
+                       < anchors["final_generation"]
+                or anchors["final_generation"] != external_previous_generation + 1
+                or anchors["witness_generation"] != anchors["final_generation"]
+                or anchors["witness_digest"] != anchors["final_digest"]):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v273_decuple_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+                return False
+            registry = anchors["expected_registry_id"]
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, external_previous_generation,
+                    external_previous_checkpoint_digest) is not True:
+                return False
+            history = verify_v269_witness_succession(
+                registry_id=registry, initial_epoch=anchors["roster_initial_epoch"],
+                initial_pins=anchors["roster_initial_pins"],
+                expected_initial_roster_digest=anchors["roster_initial_digest"],
+                transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+                minimum_epoch=anchors["roster_minimum_epoch"],
+                minimum_roster_digest=anchors["roster_minimum_digest"],
+                expected_final_epoch=anchors["roster_final_epoch"],
+                expected_final_roster_digest=anchors["roster_final_digest"])
+            if history is None:
+                return False
+            pins = history[-1][1]
+            if tuple(hashlib.sha256(key).digest() for key in publication_keys) != pins:
+                return False
+            rows = _v274_all_receipt_rows_locked(connection)
+            if len(rows) != 10:
+                return False
+            hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+            message = v275_publication_message(
+                registry, anchors["final_generation"], anchors["final_digest"],
+                anchors["decuple_catalog_digest"], history[-1][0], history[-1][2],
+                _v272_activation_digest(history), hashes, pins, previous_publication_digest)
+            for key, signature in zip(publication_keys, publication_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return v275_publication_receipt_digest(message, publication_keys,
+                publication_signatures) == expected_publication_digest
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
