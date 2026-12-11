@@ -17768,5 +17768,127 @@ class LedgerBoundWitnessV270Tests(unittest.TestCase):
         self.assertEqual(observed, [True])
 
 
+class SuccessionWriterV271Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = LedgerBoundWitnessV270Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.writer = self.fixture.fixture
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.writer.args, **self.writer.writer.protection)
+        for key in ("successor_catalog_digest", "enforcement_generation",
+                    "enforcement_digest", "enforcement_witness_keys",
+                    "enforcement_witness_signatures", "witness_generation",
+                    "witness_digest", "minimum_generation", "minimum_digest",
+                    "witness_keys", "witness_signatures", "roster_initial_epoch",
+                    "roster_initial_pins", "roster_initial_digest", "roster_transitions",
+                    "roster_minimum_epoch", "roster_minimum_digest", "roster_final_epoch",
+                    "roster_final_digest"):
+            args[key] = self.fixture.args[key]
+        args.update(changes)
+        return self.runner.advance_v271_succession_checkpoint(**args)
+
+    def next_transition(self):
+        self.writer.next_transition()
+        self.fixture.args.update(final_generation=self.writer.fixture.args["final_generation"],
+                                 final_digest=self.writer.fixture.args["final_digest"])
+
+    def test_successive_rotated_witness_transactions(self):
+        for generation in (4, 5, 6):
+            self.assertIs(self.advance(), True)
+            self.writer.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.fixture.args.update(self.fixture.witness(self.fixture.new,
+                self.fixture.args["final_generation"], self.fixture.args["final_digest"]))
+            self.assertIs(self.fixture.verify(), True)
+
+    def test_historical_but_stale_witness_denied(self):
+        self.assertIs(self.advance(), True)
+        self.next_transition()
+        self.assertIs(self.fixture.verify(), True)
+        before = self.writer.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.fixture.args.update(self.fixture.witness(self.fixture.new,
+            self.fixture.args["final_generation"], self.fixture.args["final_digest"]))
+        self.assertIs(self.advance(), True)
+        self.writer.assert_preserved(5)
+
+    def test_retired_witness_and_invalid_roster_denied(self):
+        before = self.writer.state()
+        retired = self.fixture.witness(self.fixture.old, self.fixture.generation, self.fixture.digest)
+        self.assertIs(self.advance(**retired), False)
+        for key in ("roster_initial_digest", "roster_minimum_digest", "roster_final_digest",
+                    "enforcement_digest", "successor_catalog_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.advance(**{key: bytes(32)}), False)
+                self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_signed_false_activation_denied(self):
+        before = self.writer.state()
+        transition, digest = self.fixture.rotation(3, bytes(32))
+        self.assertIs(self.advance(roster_transitions=(transition,),
+            roster_minimum_digest=digest, roster_final_digest=digest), False)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_concurrent_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.writer.assert_preserved(4)
+        before = self.writer.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_postverification_rollback(self):
+        before = self.writer.state()
+        original = self.runner._v270_nonuple_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"], connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (4,))
+            return False
+        with patch.object(self.runner, "_v270_nonuple_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(3, True), (4, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.writer.state(), before)
+
+    def test_catalog_snapshot_mismatch_rolls_back(self):
+        before = self.writer.state()
+        original = self.runner._v266_catalog_locked
+        calls = []
+        def check(connection):
+            catalog = original(connection)
+            calls.append(connection)
+            if len(calls) == 4:
+                return catalog[0], catalog[1] + b"mismatch"
+            return catalog
+        with patch.object(self.runner, "_v266_catalog_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c is calls[0] for c in calls))
+        self.assertEqual(self.writer.state(), before)
+
+    def test_legacy_v268_gap_remains(self):
+        # Explicitly document the outstanding storage fence migration.
+        self.assertIs(self.writer.advance(), True)
+        self.writer.assert_preserved(4)
+
+
 if __name__ == "__main__":
     unittest.main()
