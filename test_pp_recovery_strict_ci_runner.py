@@ -17890,5 +17890,166 @@ class SuccessionWriterV271Tests(unittest.TestCase):
         self.writer.assert_preserved(4)
 
 
+class SuccessionMigrationV272Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = SuccessionWriterV271Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.ledger = self.fixture.fixture
+        self.writer = self.fixture.writer
+        self.store = self.writer.store
+        self.args = dict(self.ledger.args)
+        self.gov = self.writer.fixture.fixture.keys
+        self.gov_public = tuple(self.ledger.raw(key) for key in self.gov)
+        self.assertEqual(tuple(self.ledger.pin(key) for key in self.gov),
+                         tuple(sorted(self.args["governance_pins"])))
+        with closing(sqlite3.connect(self.store.database)) as source:
+            self.previous_catalog = self.runner._v266_catalog_locked(source)[1]
+            self.rows = self.runner._v268_all_receipt_rows_locked(source)
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V272_SUCCESSION_SQL:
+                    target.execute(sql)
+                historical, current = self.runner._v272_catalog_locked(target)
+                self.assertEqual(historical, self.previous_catalog)
+                self.catalog = hashlib.sha256(current).digest()
+        history = self.runner.verify_v269_witness_succession(
+            registry_id=self.args["expected_registry_id"], initial_epoch=self.args["roster_initial_epoch"],
+            initial_pins=self.args["roster_initial_pins"],
+            expected_initial_roster_digest=self.args["roster_initial_digest"],
+            transitions=self.args["roster_transitions"], governance_pins=self.args["governance_pins"],
+            minimum_epoch=self.args["roster_minimum_epoch"],
+            minimum_roster_digest=self.args["roster_minimum_digest"],
+            expected_final_epoch=self.args["roster_final_epoch"],
+            expected_final_roster_digest=self.args["roster_final_digest"])
+        self.assertIsNotNone(history)
+        hashes = tuple(self.runner._v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261, 266), self.rows))
+        self.message = self.runner.v272_succession_enforcement_message(
+            self.args["expected_registry_id"], self.args["final_generation"], self.args["final_digest"],
+            self.args["successor_catalog_digest"], self.catalog, history[-1][0], history[-1][2],
+            self.runner._v272_activation_digest(history), hashes,
+            tuple(sorted(self.args["governance_pins"])), history[-1][1])
+        self.signatures = tuple(key.sign(self.message) for key in self.gov)
+        self.witness_signatures = tuple(key.sign(self.message) for key in self.ledger.new)
+        self.receipt = (1, self.message, *self.gov_public, *self.signatures,
+                        *self.args["witness_keys"], *self.witness_signatures)
+
+    def install(self, **changes):
+        args = dict(self.args, decuple_catalog_digest=self.catalog,
+                    migration_keys=self.gov_public, migration_signatures=self.signatures,
+                    migration_witness_signatures=self.witness_signatures)
+        args.update(changes)
+        return self.runner.install_v272_succession_enforcement(**args)
+
+    def test_signed_migration_preserves_nine_receipts_and_catalog(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            historical, current = self.runner._v272_catalog_locked(db)
+            self.assertEqual(historical, self.previous_catalog)
+            self.assertEqual(hashlib.sha256(current).digest(), self.catalog)
+            self.assertEqual(self.runner._v268_all_receipt_rows_locked(db), self.rows)
+            self.assertEqual(db.execute("SELECT * FROM pp_succession_receipt_v272").fetchall(),
+                             [self.receipt])
+            self.assertEqual(len(db.execute(
+                "SELECT name FROM sqlite_schema WHERE name GLOB 'pp_succession_v272_*'").fetchall()), 9)
+
+    def test_every_migration_signature_required(self):
+        before = self.writer.state()
+        for field, signatures in (("migration_signatures", self.signatures),
+                                  ("migration_witness_signatures", self.witness_signatures)):
+            for index in range(2):
+                bad = list(signatures)
+                bad[index] = bytes(64)
+                with self.subTest(field=field, index=index):
+                    self.assertIs(self.install(**{field: tuple(bad)}), False)
+                    self.assertEqual(self.writer.state(), before)
+                    self.assertIs(self.ledger.verify(), True)
+
+    def test_legacy_writers_frozen(self):
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.fixture.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v272"), [self.receipt])
+
+    def test_tenth_receipt_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        for recursive in (0, 1):
+            with closing(sqlite3.connect(self.store.database)) as db:
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                    with self.subTest(recursive=recursive, verb=verb):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(verb + " INTO pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                       self.receipt)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE pp_succession_receipt_v272 SET statement=?", (b"bad",))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM pp_succession_receipt_v272")
+                self.assertEqual(db.execute("SELECT * FROM pp_succession_receipt_v272").fetchall(),
+                                 [self.receipt])
+
+    def test_activation_digest_and_catalog_binding(self):
+        before = self.writer.state()
+        with patch.object(self.runner, "_v272_activation_digest", return_value=bytes(32)):
+            self.assertIs(self.install(), False)
+        self.assertIs(self.install(decuple_catalog_digest=bytes(32)), False)
+        transition, digest = self.ledger.rotation(3, bytes(32))
+        self.assertIs(self.install(roster_transitions=(transition,),
+            roster_minimum_digest=digest, roster_final_digest=digest), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.ledger.verify(), True)
+
+    def test_postcheck_failure_rolls_back_schema_and_receipt(self):
+        before = self.writer.state()
+        with patch.object(self.runner, "_v272_catalog_locked", side_effect=ValueError("injected")) as check:
+            self.assertIs(self.install(), False)
+        check.assert_called_once()
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.ledger.verify(), True)
+
+    def test_concurrent_migration_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.install()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        before = self.writer.state()
+        self.assertIs(self.install(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v272"), [self.receipt])
+
+    def test_storage_fence_rejects_both_old_capabilities(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.create_function("pp_v254_writer", 0, lambda: 1)
+            db.create_function("pp_v266_writer", 0, lambda: 1)
+            for statement in (
+                    "UPDATE pp_governance_checkpoint_v218 SET generation=generation",
+                    "DELETE FROM pp_governance_checkpoint_v218"):
+                with self.subTest(statement=statement):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(statement)
+        self.assertEqual(self.writer.state(), before)
+
+
 if __name__ == "__main__":
     unittest.main()
