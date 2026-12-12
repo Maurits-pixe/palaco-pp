@@ -18727,5 +18727,133 @@ class PublicationLedgerV276Tests(unittest.TestCase):
         self.assertEqual(before[2], ())
 
 
+
+class PublicationAuthorityV277Tests(unittest.TestCase):
+    def setUp(self):
+        self.custody = PublicationLedgerV276Tests()
+        self.custody.setUp()
+        self.addCleanup(self.custody.doCleanups)
+        self.runner = self.custody.runner
+        a = self.custody.fixture.args
+        self.roster = dict(initial_epoch=a["roster_initial_epoch"],
+                           initial_pins=a["roster_initial_pins"],
+                           initial_roster_digest=a["roster_initial_digest"],
+                           transitions=a["roster_transitions"],
+                           governance_pins=a["governance_pins"],
+                           minimum_epoch=a["roster_minimum_epoch"],
+                           minimum_roster_digest=a["roster_minimum_digest"],
+                           final_epoch=a["roster_final_epoch"],
+                           final_roster_digest=a["roster_final_digest"])
+        history = self.runner.verify_v269_witness_succession(
+            registry_id=self.custody.registry,
+            initial_epoch=self.roster["initial_epoch"],
+            initial_pins=self.roster["initial_pins"],
+            expected_initial_roster_digest=self.roster["initial_roster_digest"],
+            transitions=self.roster["transitions"],
+            governance_pins=self.roster["governance_pins"],
+            minimum_epoch=self.roster["minimum_epoch"],
+            minimum_roster_digest=self.roster["minimum_roster_digest"],
+            expected_final_epoch=self.roster["final_epoch"],
+            expected_final_roster_digest=self.roster["final_roster_digest"])
+        self.assertIsNotNone(history)
+        self.root_activation = self.runner._v272_activation_digest(
+            tuple(e for e in history if e[3] <= self.custody.root[0]))
+        self.final_activation = self.runner._v272_activation_digest(history)
+
+    def verify(self, head, **changes):
+        args = dict(self.roster, ledger=self.custody.path,
+                    registry=self.custody.registry, trusted_root=self.custody.root,
+                    expected_head=head, root_activation_digest=self.root_activation,
+                    expected_activation_digest=self.final_activation)
+        args.update(changes)
+        return self.runner.verify_v277_publication_authority(**args)
+
+    def test_authentic_three_publications_and_read_only_audit(self):
+        for i in range(3):
+            self.assertIs(self.custody.append(), True)
+            before = self.custody.snapshot()
+            self.assertIs(self.verify(self.custody.current()), True)
+            self.assertEqual(self.custody.snapshot(), before)
+            if i < 2:
+                self.custody.advance()
+
+    def test_independent_activation_and_roster_anchors_required(self):
+        self.assertIs(self.custody.append(), True)
+        head = self.custody.current()
+        self.assertIs(self.verify(head), True)
+        for field in ("root_activation_digest", "expected_activation_digest",
+                      "initial_roster_digest", "minimum_roster_digest", "final_roster_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.verify(head, **{field: bytes(32)}), False)
+        self.assertIs(self.verify(head, final_epoch=True), False)
+
+    def test_truncated_or_modified_succession_denied(self):
+        self.assertIs(self.custody.append(), True)
+        head = self.custody.current()
+        transitions = self.roster["transitions"]
+        self.assertTrue(transitions)
+        self.assertIs(self.verify(head, transitions=transitions[:-1]), False)
+        transition = list(transitions[0])
+        transition[4] = (bytes(64), transition[4][1])
+        self.assertIs(self.verify(head, transitions=(tuple(transition),) + transitions[1:]), False)
+
+    def forged_receipt(self, *, retired=False, alter_activation=False, alter_epoch=False):
+        import json
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.custody.append(), True)
+        row = self.custody.snapshot()[2][0]
+        domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+        value = json.loads(row[4][len(domain):])
+        fixture = self.custody.fixture
+        keys = fixture.ledger.old if retired else fixture.ledger.new
+        public = tuple(fixture.ledger.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in public)
+        digests = tuple(bytes.fromhex(d) for d in value[3])
+        message = self.runner.v275_publication_message(
+            value[0], row[0], row[1], digests[1],
+            value[2] + 1 if alter_epoch else value[2], digests[2],
+            bytes(32) if alter_activation else digests[3],
+            digests[5:15], pins, row[2])
+        signatures = tuple(k.sign(message) for k in keys)
+        digest = self.runner.v275_publication_receipt_digest(message, public, signatures)
+        forged = str(Path(self.custody.path).with_name("v277-forged.sqlite"))
+        root = self.custody.root
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            forged, registry=self.custody.registry, generation=root[0],
+            checkpoint=root[1], publication=root[2]), True)
+        # Model storage replacement with an externally supplied forged head.
+        # This deliberately bypasses v276 admission, not its read-only audit.
+        with closing(sqlite3.connect(forged)) as db:
+            with db:
+                db.execute("INSERT INTO publication_history VALUES (?,?,?,?,?,?,?,?,?)",
+                           (*row[:3], digest, message, *public, *signatures))
+                db.execute("UPDATE publication_head SET generation=?,checkpoint=?,publication=?",
+                           (row[0], row[1], digest))
+        return forged, (row[0], row[1], digest)
+
+    def test_retired_keys_valid_signatures_not_historical_authority(self):
+        forged, head = self.forged_receipt(retired=True)
+        self.assertIs(self.custody.audit(head, forged), True)
+        self.assertIs(self.verify(head, ledger=forged), False)
+
+    def test_signed_false_activation_digest_denied(self):
+        forged, head = self.forged_receipt(alter_activation=True)
+        self.assertIs(self.custody.audit(head, forged), True)
+        self.assertIs(self.verify(head, ledger=forged), False)
+
+    def test_signed_false_epoch_denied(self):
+        forged, head = self.forged_receipt(alter_epoch=True)
+        self.assertIs(self.custody.audit(head, forged), True)
+        self.assertIs(self.verify(head, ledger=forged), False)
+
+    def test_stale_head_and_wrong_registry_denied(self):
+        self.assertIs(self.custody.append(), True)
+        head = self.custody.current()
+        self.assertIs(self.verify(head), True)
+        self.assertIs(self.verify(self.custody.root), False)
+        self.assertIs(self.verify(head, registry="wrong-registry"), False)
+
+
 if __name__ == "__main__":
     unittest.main()
