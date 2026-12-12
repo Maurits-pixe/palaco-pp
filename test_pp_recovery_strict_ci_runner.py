@@ -18551,5 +18551,181 @@ class PublicationV275Tests(unittest.TestCase):
         self.assertEqual(observed, [True])
 
 
+
+class PublicationLedgerV276Tests(unittest.TestCase):
+    """Synthetic custody regressions using real signed decuple publications."""
+
+    def setUp(self):
+        self.fixture = PublicationV275Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.path = str(Path(self.fixture.store.database).with_name("v276-custody.sqlite"))
+        self.registry = self.fixture.args["expected_registry_id"]
+        self.root = (self.fixture.previous_generation, self.fixture.previous_checkpoint,
+                     self.fixture.previous_publication)
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            self.path, registry=self.registry, generation=self.root[0],
+            checkpoint=self.root[1], publication=self.root[2]), True)
+        self.assertIs(self.audit(self.root), True)
+
+    def audit(self, head, path=None):
+        return self.runner.verify_v276_publication_ledger(
+            self.path if path is None else path, registry=self.registry,
+            trusted_root=self.root, expected_head=head)
+
+    def current(self):
+        return (self.fixture.args["final_generation"], self.fixture.args["final_digest"],
+                self.fixture.publication["expected_publication_digest"])
+
+    def arguments(self, **changes):
+        args = dict(self.fixture.args, **self.fixture.publication)
+        args.update(ledger=self.path, trusted_root=self.root)
+        args.update(changes)
+        return args
+
+    def append(self, **changes):
+        return self.runner.append_v276_publication(**self.arguments(**changes))
+
+    def advance(self):
+        (self.fixture.previous_generation, self.fixture.previous_checkpoint,
+         self.fixture.previous_publication) = self.current()
+        self.fixture.advance_checkpoint()
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("publication_root", "publication_head", "publication_history"))
+
+    def test_three_publications_reopen_and_preserve_history(self):
+        for index in range(3):
+            previous = self.snapshot()
+            head = self.current()
+            self.assertIs(self.append(), True)
+            self.assertIs(self.audit(head), True)
+            self.assertEqual(self.snapshot()[0], previous[0])
+            self.assertEqual(self.snapshot()[2][:-1], previous[2])
+            self.assertEqual(len(self.snapshot()[2]), index + 1)
+            if index < 2:
+                self.advance()
+
+    def test_replay_conflict_and_reinitialization_leave_state_unchanged(self):
+        self.assertIs(self.append(), True)
+        state = self.snapshot()
+        self.assertIs(self.append(), False)
+        alternate = self.fixture.signed_publication(previous=hashlib.sha256(b"fork").digest())
+        self.assertIs(self.append(**alternate), False)
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            self.path, registry=self.registry, generation=self.root[0],
+            checkpoint=self.root[1], publication=self.root[2]), False)
+        self.assertEqual(self.snapshot(), state)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_concurrent_replay_only_one_writer_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        args = self.arguments()
+        def submit():
+            barrier.wait()
+            return self.runner.append_v276_publication(**args)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(submit), pool.submit(submit)
+            results = (first.result(timeout=30), second.result(timeout=30))
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(len(self.snapshot()[2]), 1)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_failed_post_write_audit_rolls_back_both_rows(self):
+        before = self.snapshot()
+        original = self.runner._v276_audit_locked
+        calls = []
+        def reject_successor(db, registry, root, head):
+            calls.append(head)
+            if head == self.current():
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM publication_history").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT generation FROM publication_head").fetchone(), (head[0],))
+                return False
+            return original(db, registry, root, head)
+        with patch.object(self.runner, "_v276_audit_locked", side_effect=reject_successor):
+            self.assertIs(self.append(), False)
+        self.assertEqual(calls, [self.root, self.current()])
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.audit(self.root), True)
+        self.assertIs(self.append(), True)
+
+    def test_immutable_root_and_history_reject_update_delete_replace(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.path)) as db:
+            for table, field in (("publication_root", "generation"),
+                                 ("publication_history", "generation")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_restored_ledger_rejected_against_new_external_head(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        old = self.current()
+        restored = str(Path(self.path).with_name("v276-restored.sqlite"))
+        with closing(sqlite3.connect(self.path)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.advance()
+        self.assertIs(self.append(), True)
+        self.assertIs(self.audit(self.current(), restored), False)
+        self.assertIs(self.audit(old, restored), True)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_same_database_and_invalid_signature_are_rejected(self):
+        before = self.snapshot()
+        self.assertIs(self.append(ledger=self.fixture.store.database), False)
+        keys = self.fixture.publication["publication_signatures"]
+        self.assertIs(self.append(publication_signatures=(bytes(64), keys[1])), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.audit(self.root), True)
+
+    def test_interrupted_sqlite_writer_recovers_uncommitted_head_and_history(self):
+        import subprocess
+        import sys
+        before = self.snapshot()
+        self.assertIs(self.append(), True)
+        row = self.snapshot()[2][0]
+        # Use a second ledger at the original root, and kill a real SQLite
+        # transaction after inserting the authentic receipt and updating its head.
+        crash_path = str(Path(self.path).with_name("v276-crash.sqlite"))
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            crash_path, registry=self.registry, generation=self.root[0],
+            checkpoint=self.root[1], publication=self.root[2]), True)
+        program = ("import os, sqlite3, sys, ast\n"
+                   "db=sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                   "row=ast.literal_eval(sys.argv[2])\n"
+                   "db.execute('PRAGMA synchronous=FULL')\n"
+                   "db.execute('BEGIN IMMEDIATE')\n"
+                   "db.execute('INSERT INTO publication_history VALUES (?,?,?,?,?,?,?,?,?)', row)\n"
+                   "db.execute('UPDATE publication_head SET generation=?,checkpoint=?,publication=?', (row[0],row[1],row[3]))\n"
+                   "os._exit(73)\n")
+        result = subprocess.run([sys.executable, "-c", program, crash_path, repr(row)],
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIs(self.audit(self.root, crash_path), True)
+        self.assertIs(self.audit(self.current(), crash_path), False)
+        self.assertIs(self.append(ledger=crash_path), True)
+        self.assertIs(self.audit(self.current(), crash_path), True)
+        self.assertEqual(before[2], ())
+
+
 if __name__ == "__main__":
     unittest.main()
