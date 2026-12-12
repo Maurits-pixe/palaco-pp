@@ -20028,5 +20028,135 @@ class DurableRecoveryDecisionLedgerV286Tests(unittest.TestCase):
         self.assertIs(self.verify(), True)
 
 
+
+class CrossLedgerRecoveryBarrierV287Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = DurableRecoveryDecisionLedgerV286Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.assertIs(self.fixture.append(), True)
+
+    def seal(self, **changes):
+        return self.runner.seal_v287_recovery_barrier(**self.fixture.common(**changes))
+
+    def verify(self, **changes):
+        return self.runner.verify_v287_recovery_barrier(**self.fixture.common(**changes))
+
+    def append(self, **changes):
+        a = self.fixture.common(previous_recovery_head=self.fixture.previous)
+        a.update(changes)
+        return self.runner.append_v287_recovery_decision(**a)
+
+    def test_seal_preserves_history_and_rejects_legacy_writer(self):
+        before = self.fixture.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.fixture.advance()
+        self.assertIs(self.fixture.append(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_both_source_writers_blocked_through_post_audit(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        self.fixture.advance()
+        a = self.fixture.common()
+        paths = (a["journal"], a["ledger"])
+        original = self.runner._v286_audit_locked
+        checks = []
+        def check(db, **kwargs):
+            if kwargs["exact"]:
+                self.assertTrue(db.in_transaction)
+                for path in paths:
+                    with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            other.execute("BEGIN IMMEDIATE")
+                    checks.append(path)
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v286_audit_locked", side_effect=check):
+            self.assertIs(self.append(), True)
+        self.assertEqual(checks, list(paths))
+        for path in paths:
+            with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+        self.assertIs(self.verify(), True)
+
+    def test_source_lock_failure_cannot_append_and_releases_first_lock(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        self.fixture.advance()
+        before = self.fixture.snapshot()
+        a = self.fixture.common()
+        with closing(sqlite3.connect(a["ledger"], isolation_level=None)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            self.assertIs(self.append(), False)
+            self.assertEqual(self.fixture.snapshot(), before)
+            with closing(sqlite3.connect(a["journal"], timeout=0, isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            blocker.rollback()
+        self.assertIs(self.append(), True)
+
+    def test_new_conflict_requires_updated_recovery_decision(self):
+        self.assertIs(self.seal(), True)
+        self.fixture.advance()
+        q = self.fixture.tribunal.quarantine
+        first = q.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"v287 conflict").digest(),)
+        alternate = q.attest.record(head, 1, q.attest.rotation.initial_digest, (), q.attest.origin)
+        current = q.record(observed_view=(alternate,))
+        self.assertEqual(len(current), 2)
+        before = self.fixture.snapshot()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.fixture.tribunal.receipt = self.fixture.tribunal.signed_decision(
+            sequence=self.fixture.previous[0]+1, predecessor=self.fixture.previous[1],
+            conflicts=current)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertIs(q.verify(), False)
+
+    def test_migration_postcheck_failure_rolls_back_schema(self):
+        before = self.fixture.snapshot()
+        original = self.runner._v286_audit_locked
+        def reject(db, **kwargs):
+            if kwargs.get("barrier"):
+                self.assertTrue(db.in_transaction)
+                return False
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v286_audit_locked", side_effect=reject):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.fixture.verify(), True)
+        self.assertIs(self.seal(), True)
+
+    def test_barrier_marker_immutable_and_old_copy_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.fixture.path).with_name("v287-preseal.sqlite"))
+        with closing(sqlite3.connect(self.fixture.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(recovery=restored), False)
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            for sql in ("UPDATE recovery_barrier SET digest=digest",
+                        "DELETE FROM recovery_barrier",
+                        "INSERT OR REPLACE INTO recovery_barrier SELECT * FROM recovery_barrier"):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                    db.rollback()
+        self.assertIs(self.verify(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
