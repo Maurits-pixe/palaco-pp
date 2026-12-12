@@ -18855,5 +18855,128 @@ class PublicationAuthorityV277Tests(unittest.TestCase):
         self.assertIs(self.verify(head, registry="wrong-registry"), False)
 
 
+
+class MandatoryPublicationAuthorityV278Tests(unittest.TestCase):
+    def setUp(self):
+        self.authority = PublicationAuthorityV277Tests()
+        self.authority.setUp()
+        self.addCleanup(self.authority.doCleanups)
+        self.custody = self.authority.custody
+        self.runner = self.custody.runner
+        self.assertIs(self.custody.append(), True)
+        self.head = self.custody.current()
+
+    def audit_args(self, **changes):
+        args = dict(self.custody.fixture.args)
+        args.update(ledger=self.custody.path, registry=self.custody.registry,
+                    trusted_root=self.custody.root, expected_head=self.head,
+                    root_activation_digest=self.authority.root_activation,
+                    expected_activation_digest=self.authority.final_activation)
+        args.update(changes)
+        return args
+
+    def seal(self, **changes):
+        return self.runner.seal_v278_publication_ledger(**self.audit_args(**changes))
+
+    def verify(self, **changes):
+        return self.runner.verify_v278_publication_ledger(**self.audit_args(**changes))
+
+    def append(self, **changes):
+        args = self.custody.arguments(
+            root_activation_digest=self.authority.root_activation,
+            previous_activation_digest=self.authority.final_activation,
+            expected_activation_digest=self.authority.final_activation)
+        args.update(changes)
+        return self.runner.append_v278_publication(**args)
+
+    def test_seal_preserves_history_and_disables_legacy_admission(self):
+        before = self.custody.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.custody.advance()
+        self.assertIs(self.custody.append(), False)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.head = self.custody.current()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.custody.snapshot()[2][:-1], before[2])
+
+    def test_unsealed_ledger_cannot_use_new_writer(self):
+        before = self.custody.snapshot()
+        self.custody.advance()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.custody.snapshot(), before)
+
+    def test_invalid_activation_anchors_reject_and_roll_back(self):
+        self.assertIs(self.seal(root_activation_digest=bytes(32)), False)
+        self.assertIs(self.seal(), True)
+        self.custody.advance()
+        before = self.custody.snapshot()
+        for field in ("root_activation_digest", "previous_activation_digest",
+                      "expected_activation_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.append(**{field: bytes(32)}), False)
+                self.assertEqual(self.custody.snapshot(), before)
+                self.assertIs(self.verify(), True)
+        self.assertIs(self.append(), True)
+
+    def test_migration_postcheck_failure_rolls_back_catalog(self):
+        original = self.runner._v278_audit_locked
+        def reject(*args, **kwargs):
+            if kwargs["sealed"]:
+                return False
+            return original(*args, **kwargs)
+        before = self.custody.snapshot()
+        with patch.object(self.runner, "_v278_audit_locked", side_effect=reject):
+            self.assertIs(self.seal(), False)
+        self.assertIs(self.custody.audit(self.head), True)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.seal(), True)
+
+    def test_authority_policy_is_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        with closing(sqlite3.connect(self.custody.path)) as db:
+            for sql in ("UPDATE publication_authority SET policy=zeroblob(32)",
+                        "DELETE FROM publication_authority",
+                        "INSERT OR REPLACE INTO publication_authority VALUES (1,zeroblob(32))"):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                    db.rollback()
+        self.assertIs(self.verify(), True)
+
+    def test_competing_new_writers_commit_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.assertIs(self.seal(), True)
+        self.custody.advance()
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one, two = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((one.result(timeout=30), two.result(timeout=30))), [False, True])
+        self.head = self.custody.current()
+        self.assertEqual(len(self.custody.snapshot()[2]), 2)
+        self.assertIs(self.verify(), True)
+
+    def test_preseal_copy_rejected_by_new_audit(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.custody.path).with_name("v278-preseal.sqlite"))
+        with closing(sqlite3.connect(self.custody.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(ledger=restored), False)
+        self.assertIs(self.verify(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
