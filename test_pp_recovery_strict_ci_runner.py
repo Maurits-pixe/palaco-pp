@@ -21023,5 +21023,135 @@ class IndependentRuntimeFenceAttestationV294Tests(unittest.TestCase):
                 self.assertEqual(self.audit(self.receipt), "QUARANTINE")
 
 
+
+class DurableRuntimeChallengeLedgerV295Tests(unittest.TestCase):
+    def setUp(self):
+        self.runtime = IndependentRuntimeFenceAttestationV294Tests()
+        self.runtime.setUp()
+        self.addCleanup(self.runtime.doCleanups)
+        self.runner = self.runtime.runner
+        self.context = self.runtime.external.c.context
+        self.origin = hashlib.sha256(b"synthetic independent challenge ledger origin").digest()
+        self.path = str(Path(self.runtime.external.args()["recovery"]).with_name("v295-challenges.sqlite"))
+        self.genesis = (0, self.runner.v295_challenge_genesis(self.context, self.origin))
+        self.assertIs(self.runner.initialize_v295_challenge_ledger(
+            self.path, context=self.context, origin=self.origin), True)
+
+    def consume(self, head=None, evidence=None, **changes):
+        args = self.runtime.external.args(
+            runtime_evidence=self.runtime.receipt if evidence is None else evidence,
+            challenge_ledger=self.path, challenge_origin=self.origin,
+            expected_challenge_head=self.genesis if head is None else head)
+        args.update(changes)
+        return self.runner.consume_v295_runtime_challenge(**args)
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(db.execute("SELECT * FROM runtime_challenge_history ORDER BY sequence"))
+
+    def fresh(self):
+        return self.runtime.sign(self.runtime.keys,
+            challenge=hashlib.sha256(b"another independently issued challenge").digest())
+
+    def test_consumption_is_durable_and_replay_is_denied_even_at_current_head(self):
+        with self.runtime.fence.default_runtime():
+            first = self.consume()
+            self.assertIs(type(first), tuple)
+            self.assertEqual(first[0], 1)
+            self.assertIsNone(self.consume())
+            self.assertIsNone(self.consume(head=first))
+            second = self.consume(head=first, evidence=self.fresh())
+            self.assertIs(type(second), tuple)
+            self.assertEqual(second[0], 2)
+        self.assertEqual(len(self.snapshot()), 2)
+        self.assertEqual(self.snapshot()[-1][-1], second[1])
+
+    def test_read_only_attestation_does_not_consume_challenge(self):
+        with self.runtime.fence.default_runtime():
+            self.assertEqual(self.runtime.audit(self.runtime.receipt), "QUARANTINE")
+            self.assertEqual(self.snapshot(), ())
+            self.assertIs(type(self.consume()), tuple)
+
+    def test_stale_database_copy_rejected_against_external_minimum(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.path).with_name("v295-restored.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        with self.runtime.fence.default_runtime():
+            first = self.consume()
+            self.assertIs(type(first), tuple)
+            self.assertIsNone(self.consume(head=first, evidence=self.fresh(),
+                                          challenge_ledger=restored))
+
+    def test_missing_anchor_invalid_attestation_and_aliased_ledger_denied(self):
+        with self.runtime.fence.default_runtime():
+            for changes in (dict(expected_challenge_head=None),
+                            dict(challenge_origin=bytes(32)),
+                            dict(runtime_evidence=None),
+                            dict(runtime_evidence=dict(self.runtime.receipt, expected_digest=bytes(32))),
+                            dict(challenge_ledger=self.runtime.external.args()["recovery"]),
+                            dict(challenge_ledger=self.runtime.external.args()["journal"]),
+                            dict(challenge_ledger=self.runtime.external.args()["ledger"])):
+                with self.subTest(changes=changes):
+                    self.assertIsNone(self.consume(**changes))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_parallel_replay_only_one_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.consume()
+        with self.runtime.fence.default_runtime():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a, b = pool.submit(submit), pool.submit(submit)
+                results = (a.result(timeout=30), b.result(timeout=30))
+        self.assertEqual(sum(type(r) is tuple for r in results), 1)
+        self.assertEqual(sum(r is None for r in results), 1)
+        self.assertEqual(len(self.snapshot()), 1)
+
+    def test_immutable_receipts_and_catalog_tampering(self):
+        import sqlite3
+        from contextlib import closing
+        with self.runtime.fence.default_runtime():
+            first = self.consume()
+            self.assertIs(type(first), tuple)
+            with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+                for sql in ("UPDATE runtime_challenge_history SET digest=digest",
+                            "DELETE FROM runtime_challenge_history",
+                            "INSERT OR REPLACE INTO runtime_challenge_history SELECT * FROM runtime_challenge_history",
+                            "DELETE FROM runtime_challenge_root"):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                db.execute("DROP TRIGGER runtime_challenge_history_delete")
+            self.assertIsNone(self.consume(head=first, evidence=self.fresh()))
+
+    def test_post_insert_failure_rolls_back_without_consuming(self):
+        # Test storage rollback directly; live runtime attestation intentionally
+        # rejects monkey-patching of the replay and consume functions.
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            original = self.runner._v295_replay_locked
+            def reject_after_insert(connection, context, origin, head):
+                if head[0] == 1:
+                    return None
+                return original(connection, context, origin, head)
+            with patch.object(self.runner, "_v295_replay_locked", side_effect=reject_after_insert):
+                self.assertIsNone(self.runner._v295_consume_locked(
+                    db, self.context, self.origin, self.genesis,
+                    self.runtime.receipt["challenge"], self.runtime.receipt["expected_digest"]))
+            db.rollback()
+        self.assertEqual(self.snapshot(), ())
+        with self.runtime.fence.default_runtime():
+            self.assertIs(type(self.consume()), tuple)
+
+
 if __name__ == "__main__":
     unittest.main()
