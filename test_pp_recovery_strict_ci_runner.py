@@ -21153,5 +21153,171 @@ class DurableRuntimeChallengeLedgerV295Tests(unittest.TestCase):
             self.assertIs(type(self.consume()), tuple)
 
 
+
+class IndependentChallengePublicationV296Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.local = DurableRuntimeChallengeLedgerV295Tests()
+        self.local.setUp()
+        self.addCleanup(self.local.doCleanups)
+        self.runner = self.local.runner
+        self.context = self.local.context
+        self.origin = hashlib.sha256(b"synthetic independent publication origin").digest()
+        self.path = str(Path(self.local.path).with_name("v296-publication.sqlite"))
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.local.runtime.external.c.raw(k)).digest()))
+        self.raw = tuple(self.local.runtime.external.c.raw(k) for k in self.keys)
+        self.pins = tuple(hashlib.sha256(k).digest() for k in self.raw)
+        self.genesis = (0, self.runner.v296_publication_genesis(
+            self.context, self.local.origin, self.origin, self.pins))
+        self.assertIs(self.runner.initialize_v296_publication_ledger(
+            self.path, context=self.context, challenge_origin=self.local.origin,
+            origin=self.origin, pins=self.pins), True)
+        with self.local.runtime.fence.default_runtime():
+            self.first = self.local.consume()
+        self.assertIs(type(self.first), tuple)
+
+    def receipt(self, consumed=None, previous=None, keys=None, **changes):
+        consumed = self.first if consumed is None else consumed
+        previous = self.genesis if previous is None else previous
+        keys = self.keys if keys is None else keys
+        raw = tuple(self.local.runtime.external.c.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in raw)
+        fields = dict(context=self.context, challenge_origin=self.local.origin,
+                      origin=self.origin, pins=pins, sequence=consumed[0],
+                      consumption=consumed[1], predecessor=previous[1])
+        fields.update(changes)
+        msg = self.runner.v296_publication_message(**fields)
+        sigs = tuple(k.sign(msg) for k in keys)
+        return (raw, sigs, self.runner.v296_publication_digest(msg, raw, sigs))
+
+    def args(self, **changes):
+        a = self.local.runtime.external.args(
+            runtime_evidence=self.local.runtime.receipt,
+            challenge_ledger=self.local.path, challenge_origin=self.local.origin,
+            expected_challenge_head=self.first, publication_ledger=self.path,
+            publication_origin=self.origin, publication_pins=self.pins,
+            expected_publication_head=self.genesis)
+        a.update(changes)
+        return a
+
+    def publish(self, receipt=None, **changes):
+        with self.local.runtime.fence.default_runtime():
+            return self.runner.record_v296_challenge_publication(
+                **self.args(publication_receipt=self.receipt() if receipt is None else receipt,
+                            **changes))
+
+    def audit(self, **changes):
+        with self.local.runtime.fence.default_runtime():
+            return self.runner.audit_v296_challenge_publications(**self.args(**changes))
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(db.execute("SELECT * FROM challenge_publication_history ORDER BY sequence"))
+
+    def test_signed_receipt_durable_and_duplicate_publication_denied(self):
+        self.assertEqual(self.audit(), self.genesis)
+        first = self.publish()
+        self.assertEqual(first, (1, self.receipt()[2]))
+        self.assertEqual(self.audit(expected_publication_head=first), first)
+        self.assertIsNone(self.publish())
+        self.assertIsNone(self.publish(expected_publication_head=first))
+        self.assertEqual(len(self.snapshot()), 1)
+        self.assertIs(self.runner.append_v293_recovery_decision(**self.args()), False)
+
+    def test_two_receipts_must_publish_in_order_and_bind_predecessor(self):
+        with self.local.runtime.fence.default_runtime():
+            second = self.local.consume(head=self.first, evidence=self.local.fresh())
+        self.assertIs(type(second), tuple)
+        self.assertIsNone(self.publish(self.receipt(second), expected_challenge_head=second))
+        first = self.publish(expected_challenge_head=second)
+        self.assertIs(type(first), tuple)
+        self.assertIsNone(self.publish(self.receipt(second), expected_challenge_head=second,
+                                       expected_publication_head=first))
+        end = self.publish(self.receipt(second, first), expected_challenge_head=second,
+                           expected_publication_head=first)
+        self.assertEqual(end[0], 2)
+        self.assertEqual(self.audit(expected_challenge_head=second,
+                                    expected_publication_head=end), end)
+
+    def test_wrong_signatures_and_signed_conflicting_consumption_denied(self):
+        raw, sigs, digest = self.receipt()
+        self.assertIsNone(self.publish((raw, (bytes(64), sigs[1]), digest)))
+        self.assertIsNone(self.publish(self.receipt(consumption=bytes(32))))
+        self.assertIsNone(self.publish(self.receipt(origin=bytes(32))))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_publication_keys_separate_from_runtime_witnesses(self):
+        keys = self.local.runtime.keys
+        raw = tuple(self.local.runtime.external.c.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in raw)
+        other = str(Path(self.path).with_name("v296-overlap.sqlite"))
+        self.assertIs(self.runner.initialize_v296_publication_ledger(
+            other, context=self.context, challenge_origin=self.local.origin,
+            origin=self.origin, pins=pins), True)
+        root = (0, self.runner.v296_publication_genesis(
+            self.context, self.local.origin, self.origin, pins))
+        self.assertIsNone(self.publish(self.receipt(keys=keys, predecessor=root[1]),
+                                       publication_ledger=other, publication_pins=pins,
+                                       expected_publication_head=root))
+
+    def test_rollback_copy_rejected_and_exact_receipt_can_reconstruct(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.path).with_name("v296-restored.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        first = self.publish()
+        self.assertIs(type(first), tuple)
+        self.assertIsNone(self.audit(publication_ledger=restored,
+                                     expected_publication_head=first))
+        self.assertEqual(self.publish(publication_ledger=restored), first)
+        self.assertEqual(self.audit(publication_ledger=restored,
+                                    expected_publication_head=first), first)
+
+    def test_immutable_receipts_and_catalog_tampering(self):
+        import sqlite3
+        from contextlib import closing
+        first = self.publish()
+        self.assertIs(type(first), tuple)
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            for sql in ("UPDATE challenge_publication_history SET digest=digest",
+                        "DELETE FROM challenge_publication_history",
+                        "INSERT OR REPLACE INTO challenge_publication_history SELECT * FROM challenge_publication_history",
+                        "DELETE FROM challenge_publication_root"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+            db.execute("DROP TRIGGER challenge_publication_history_delete")
+        self.assertIsNone(self.audit(expected_publication_head=first))
+
+    def test_alias_and_missing_independent_anchor_denied(self):
+        for changes in (dict(publication_ledger=self.local.path),
+                        dict(publication_ledger=self.local.runtime.external.args()["recovery"]),
+                        dict(expected_publication_head=None),
+                        dict(expected_challenge_head=None)):
+            self.assertIsNone(self.publish(**changes))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_parallel_publication_only_one_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        receipt = self.receipt()
+        def submit():
+            barrier.wait()
+            return self.runner.record_v296_challenge_publication(
+                **self.args(publication_receipt=receipt))
+        with self.local.runtime.fence.default_runtime():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a, b = pool.submit(submit), pool.submit(submit)
+                results = (a.result(timeout=30), b.result(timeout=30))
+        self.assertEqual(sum(type(r) is tuple for r in results), 1)
+        self.assertEqual(sum(r is None for r in results), 1)
+        self.assertEqual(len(self.snapshot()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
