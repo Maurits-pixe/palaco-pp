@@ -9877,6 +9877,159 @@ def verify_v287_recovery_barrier(recovery, journal, ledger, **anchors):
     return _v287_guarded(recovery, journal, ledger, operation="verify", **anchors)
 
 
+
+# v288: tribunal-specific succession context, reusing the strict v281 four-signature protocol.
+def v288_tribunal_succession_context(recovery_context, seal_head, roster_digest,
+                                       initial_pins, decision_origin):
+    if type(decision_origin) is not bytes or len(decision_origin) != 32:
+        raise ValueError("invalid tribunal origin")
+    custody = v286_recovery_context(recovery_context, seal_head, roster_digest, initial_pins)
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-TRIBUNAL-SUCCESSION:v288\x00" +
+                            custody + decision_origin).digest()
+
+
+def verify_v288_tribunal_succession(*, context, seal_head, decision_origin,
+        initial_pins, initial_roster_digest, transitions, forbidden_pins,
+        minimum_epoch, minimum_roster_digest, final_epoch, final_roster_digest):
+    """Reuse the v281 transition grammar in a tribunal-specific trust context."""
+    try:
+        if not _v280_anchor(seal_head):
+            return None
+        root = (0, *seal_head[1:4], decision_origin)
+        return verify_v281_external_witness_succession(
+            context=context, seal_root=root, initial_pins=initial_pins,
+            initial_roster_digest=initial_roster_digest, transitions=transitions,
+            forbidden_pins=forbidden_pins, minimum_epoch=minimum_epoch,
+            minimum_roster_digest=minimum_roster_digest, final_epoch=final_epoch,
+            final_roster_digest=final_roster_digest)
+    except Exception:
+        return None
+
+
+def _v288_recovery_locked(db, *, recovery_context, seal_head, roster_digest,
+                           origin, head, current_conflicts, witnesses):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v286_anchor(head) or head[0] < 1
+            or type(origin) is not bytes or len(origin) != 32
+            or not _v286_catalog(db, barrier=True)):
+        return False
+    context = v286_recovery_context(recovery_context, seal_head, roster_digest, witnesses[0][1])
+    if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
+            or db.execute("SELECT * FROM main.recovery_head LIMIT 2").fetchall() != [(1, *head)]
+            or db.execute("SELECT * FROM main.recovery_barrier LIMIT 2").fetchall()
+                != [(1, _v287_barrier_digest(context, origin))]):
+        return False
+    previous = (0, origin)
+    prior_conflicts = set()
+    index = 0
+    for seq, digest, predecessor, packed, decision, plan, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.recovery_history ORDER BY sequence LIMIT 4097"):
+        if (not _v286_anchor((seq, digest)) or seq != previous[0]+1
+                or predecessor != previous[1] or type(packed) is not bytes
+                or not 32 <= len(packed) <= 512 or len(packed) % 32):
+            return False
+        if index+1 < len(witnesses) and witnesses[index+1][3] == seq:
+            index += 1
+            if witnesses[index][4] != predecessor:
+                return False
+        pins = witnesses[index][1]
+        conflicts = tuple(packed[i:i+32] for i in range(0, len(packed), 32))
+        if not prior_conflicts <= set(conflicts) <= set(current_conflicts):
+            return False
+        keys, signatures = (k1, k2), (s1, s2)
+        message = v285_recovery_message(recovery_context, seal_head, roster_digest,
+            conflicts, decision, plan, seq, predecessor, pins)
+        if (v285_recovery_digest(message, keys, signatures) != digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        previous, prior_conflicts = (seq, digest), set(conflicts)
+    return (previous == head and index == len(witnesses)-1
+            and prior_conflicts == set(current_conflicts))
+
+
+def verify_v288_recovery_authority(recovery, journal, ledger, *, decision_origin,
+        tribunal_initial_pins, tribunal_initial_roster_digest, tribunal_transitions,
+        tribunal_minimum_epoch, tribunal_minimum_roster_digest,
+        tribunal_final_epoch, tribunal_final_roster_digest, **anchors):
+    """Audit historical tribunal authority under three local writer reservations.
+
+    Transition evidence and exact initial/minimum/final roster digests are external
+    inputs. This is a read-only audit; it neither persists transitions nor enables
+    a rotating writer or releases quarantine.
+    """
+    try:
+        if type(recovery) is not str or not recovery or recovery == ":memory:":
+            return False
+        j, l = _v280_paths(journal, ledger)
+        path = Path(recovery).resolve(strict=True)
+        if path.samefile(j) or path.samefile(l):
+            return False
+        registry = anchors["registry"]
+        trusted_root = anchors["trusted_root"]
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        forbidden = set(anchors["governance_pins"])
+        for entry in history:
+            forbidden.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, anchors["root_activation_digest"],
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        custody = _v280_context(registry, trusted_root, policy, anchors["external_initial_pins"])
+        external = verify_v281_external_witness_succession(
+            context=custody, seal_root=anchors["seal_root"],
+            initial_pins=anchors["external_initial_pins"],
+            initial_roster_digest=anchors["external_initial_roster_digest"],
+            transitions=anchors["external_transitions"], forbidden_pins=tuple(sorted(forbidden)),
+            minimum_epoch=anchors["external_minimum_epoch"],
+            minimum_roster_digest=anchors["external_minimum_roster_digest"],
+            final_epoch=anchors["external_final_epoch"],
+            final_roster_digest=anchors["external_final_roster_digest"])
+        if external is None:
+            return False
+        for entry in external:
+            forbidden.update(entry[1])
+        qcontext = v283_attestation_context(custody, anchors["seal_root"],
+                    anchors["external_initial_roster_digest"], anchors["quarantine_pins"])
+        if set(anchors["quarantine_pins"]).intersection(forbidden):
+            return False
+        forbidden.update(anchors["quarantine_pins"])
+        recovery_context = hashlib.sha256(b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" +
+                    qcontext + anchors["quarantine_origin"]).digest()
+        seal_head = anchors["expected_seal_head"]
+        roster = anchors["external_final_roster_digest"]
+        context = v288_tribunal_succession_context(recovery_context, seal_head, roster,
+                    tribunal_initial_pins, decision_origin)
+        witnesses = verify_v288_tribunal_succession(
+            context=context, seal_head=seal_head, decision_origin=decision_origin,
+            initial_pins=tribunal_initial_pins, initial_roster_digest=tribunal_initial_roster_digest,
+            transitions=tribunal_transitions, forbidden_pins=tuple(sorted(forbidden)),
+            minimum_epoch=tribunal_minimum_epoch, minimum_roster_digest=tribunal_minimum_roster_digest,
+            final_epoch=tribunal_final_epoch, final_roster_digest=tribunal_final_roster_digest)
+        head = (anchors["decision_sequence"], anchors["expected_decision_digest"])
+        if (witnesses is None or not _v286_anchor(head) or witnesses[-1][3] > head[0]
+                or witnesses[-1][1] != anchors["tribunal_pins"]):
+            return False
+        with contextlib.ExitStack() as stack:
+            for source in (j, l, path):
+                db = sqlite3.connect(source.as_uri() + "?mode=rw", uri=True,
+                                     timeout=5, isolation_level=None)
+                stack.callback(db.close)
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN IMMEDIATE")
+                stack.callback(db.rollback)
+            if verify_v285_recovery_decision(str(j), str(l), **anchors) not in (
+                    "KEEP_QUARANTINE", "RECOMMEND_RECOVERY"):
+                return False
+            return _v288_recovery_locked(db, recovery_context=recovery_context,
+                    seal_head=seal_head, roster_digest=roster, origin=decision_origin,
+                    head=head, current_conflicts=anchors["conflict_digests"],
+                    witnesses=witnesses) is True
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
