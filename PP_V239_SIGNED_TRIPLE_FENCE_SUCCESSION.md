@@ -1,0 +1,5 @@
+# v239 — Signed Triple-Lineage Fence Succession & Unified Protocol Verification
+
+The new verifier checks two distinct pinned Ed25519 keys over canonical ASCII JSON under domain PALACO-PP:TRIPLE-LINEAGE-FENCE:v1 plus one NUL byte. The statement binds fence 234 to 238, source and target catalog digests, registry identity and all four ordered checkpoint generations and hashes, sorted governance pins and threshold 2. The new reader requires the statement, v238 catalog, anchored journal, all three durable receipts, historical succession checkpoint and registered evidence in a single read-only storage snapshot. Sixteen synthetic regression methods cover the reader and succession bindings.
+
+The statement is not proof of actual execution or trusted time. The v238 migration does not yet require or atomically store it. Earlier interfaces remain callable. Independently authenticated catalog pins, fresh anchors, durable succession execution evidence, physical storage protection and independent witnesses remain necessary. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

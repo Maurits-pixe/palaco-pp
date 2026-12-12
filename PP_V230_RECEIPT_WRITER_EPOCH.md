@@ -1,0 +1,5 @@
+# v230 — Receipt-Enforced Writer Epoch & Legacy Capability Revocation
+
+An explicit atomic migration replaces the six v225 writer triggers with v230 equivalents after checking source catalog, anchored history and the signed migration receipt. The target catalog has a separate external digest. History and exact receipt rows are checked again before commit. The new writer uses the v230 connection-local function and retains v229 pre/post receipt checks, distinguishing the historical receipt schema digest from the current catalog digest. Twelve synthetic tests exercise migration, rollback, legacy interfaces and concurrency.
+
+This is compatibility fencing, not privilege isolation. A fully privileged client can alter schema or register the new function. The epoch rotation is not separately signed or durably journaled; externally provisioned catalog pins remain required. Older read gateways reject the new schema until an epoch-aware reader is added. No live database changed; no actual power-loss tests. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

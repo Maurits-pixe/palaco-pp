@@ -1,0 +1,5 @@
+# v220 — Historical Journal Replay & Independent Checkpoint Continuity Audit
+
+Read-only SQLite transaction replays all journal rows for the selected registry from externally supplied initial bytes, digest and generation to separately expected final digest and generation. Every adjacent transition is verified with v217 dual signatures, exact prior bytes and digest, fixed governance pins and v215 continuity. The final reconstructed snapshot and pins must equal the stored head. Missing, extra, modified or out-of-sequence rows fail closed. Maximum 4096 transitions. Fourteen synthetic regression methods include a two-transition history.
+
+External authenticity and freshness of both anchors and governance pins remain prerequisites. This is a separate audit function, not an independent process or a mandatory admission gate. No protection against replacement with an older database and matching stale external anchors, legacy writers, malicious schema, or governance key rotation is established. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

@@ -1,0 +1,5 @@
+# v219 — Atomic Transition Evidence Journal & Crash Recovery Reconciliation
+
+The v218 writer now inserts exact prior and successor snapshots, digests, public keys and quorum signatures into a generation-keyed journal in the same SQLite transaction as the head CAS. Bootstrap creates the journal table. Reconciliation uses a read-only transaction and revalidates the attempted quorum, then compares exact stored head and proof. COMMITTED requires exact current successor and journal row; NOT_COMMITTED requires exact prior head and no target row; missing table, later head, inconsistent data or errors are UNKNOWN. Twelve synthetic tests include injected INSERT failure and competing writers.
+
+This is local outcome reconciliation, not independent external attestation or full historical replay. It assumes a trusted database path and schema; older writers, database rollback/replacement and direct SQL edits are not excluded. Existing pre-v219 histories are not reconstructed. Actual process-kill/power-loss testing is not included. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

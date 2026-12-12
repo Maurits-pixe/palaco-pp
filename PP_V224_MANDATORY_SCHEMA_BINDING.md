@@ -1,0 +1,5 @@
+# v224 — Mandatory Schema Attestation Gate & Transactional Writer Binding
+
+New attested writer requires an external SHA-256 schema pin, exact v222 fence, sole registry and no foreign journal rows before and after the atomic CAS/journal write, alongside historical replay under one BEGIN IMMEDIATE transaction. New evidence wrapper requires v223 schema/history attestation before registered signer verification, using the exact externally pinned registry bytes. Thirteen synthetic regression methods cover both interfaces.
+
+Older APIs remain callable and v222 writers are not physically fenced out by this increment. Mandatory means mandatory within the new interfaces only. The evidence verdict is a snapshot, not a live lease. SQLite trusted_schema is not disabled on the writer because its triggers require a connection-local Python function. Independent pin provisioning, physical storage protection, process isolation and external signed attestations remain prerequisites. No live database modified. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

@@ -1,0 +1,5 @@
+# v238 — Triple-Lineage Writer Capability Enforcement & Legacy Bypass Prevention
+
+Explicit atomic migration checks the pinned v234 catalog, anchored history and all three signed receipts, rotates six writer triggers to v238, checks the independently pinned successor catalog and repeats history and exact receipt comparison before commit. The new writer uses the v238 connection-local function and checks all three receipts before and after the CAS/journal write. The historical fence catalog pin remains distinct from the current catalog pin. Twelve synthetic tests cover legacy rejection, rollback, concurrency and receipt preservation.
+
+This is compatibility fencing, not authentication or privilege isolation against arbitrary SQL clients. Unmigrated stores and old interfaces remain available. The v238 migration is not separately signed or durably journaled, and older readers reject the migrated catalog. External authenticated pins, independent execution witnesses, physical storage protection and fresh anchors remain prerequisites. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

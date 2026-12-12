@@ -1,0 +1,5 @@
+# v223 — Independent Storage Schema Integrity & Writer Fence Attestation
+
+Read-only snapshot checks a canonical ASCII JSON manifest of main.sqlite_schema (type, name, table and exact SQL), bounded to 32 objects and 64 KiB, against an independently provisioned SHA-256 reference. All six v222 triggers, single-registry ownership and complete anchored history must also validate in the same transaction. Twelve synthetic tests capture a reference before tampering; this is not independent production provisioning.
+
+This is a catalog snapshot verdict, not a signed external attestation, physical file integrity check, live lease or protection against privileged SQL clients. Exact schema SQL may differ across SQLite versions or migrations. The new function is not yet mandatory for the writer or admission gateway. External reference authenticity, freshness, trusted database path and process isolation remain prerequisites. GO-13 DRAFT / HOLD / DENY. No live database migration, issuance, merge or deployment.

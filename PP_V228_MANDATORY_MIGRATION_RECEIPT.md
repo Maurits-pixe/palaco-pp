@@ -1,0 +1,5 @@
+# v228 — Mandatory Migration Receipt Gate & Execution Evidence Continuity
+
+The new evidence interface requires a pinned v225/v227 catalog, complete anchored journal replay and exactly one durable migration receipt in the same read-only SQLite transaction. Exact receipt table and trigger SQL, both pinned governance signatures, externally expected source/target schema digests and historical migration checkpoint are checked before registered evidence verification. Thirteen synthetic regression methods include shared connection identity and rejection before evidence verification.
+
+Mandatory means within this new interface only. Earlier reader and writer APIs remain callable; the writer does not yet require the receipt on every advance. The snapshot verdict is not a live lease or issuance authority. Local receipts are not independent witnesses of execution or time, and privileged database modification or whole-file rollback is outside the guarantee without independently fresh anchors. No live database changed. GO-13 DRAFT / HOLD / DENY. No issuance, merge or deployment.

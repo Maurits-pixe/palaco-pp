@@ -1,0 +1,9774 @@
+"""Strict, synthetic-only PP recovery security test runner.
+
+Missing suites, skipped tests, unexpected success, failures and errors all
+produce nonzero exit status. Intended for CI; no production operations.
+"""
+from __future__ import annotations
+
+import _thread
+import asyncio
+import argparse
+import ast
+import array
+import bz2
+import collections
+import collections.abc
+import concurrent.futures
+import configparser
+import contextlib
+import contextvars
+import csv
+import decimal
+import email.feedparser
+import email.message
+import functools
+import hashlib
+import hmac
+import html.parser
+import http.client
+import http.cookiejar
+import inspect
+import io
+import itertools
+import json
+import lzma
+import logging
+import multiprocessing.process
+import pickle
+import queue
+import random
+import re
+import selectors
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tarfile
+import threading
+import types
+import unittest
+import unittest.mock
+import urllib.request
+import weakref
+import zipfile
+import zlib
+import xml.dom.minidom
+import xml.etree.ElementTree
+from pathlib import Path
+
+from pp_recovery_ci_inventory import CRITICAL_MODULES, ROOT, audit_security_inventory
+
+# v211: externally supplied reference digest; never an authorization decision.
+def verify_external_integrity_evidence(
+    artifact: bytes, expected_digest: bytes, *, max_bytes: int = 16 * 1024 * 1024
+) -> bool:
+    """Compare exact artifact bytes against an independently provisioned SHA-256.
+
+    The caller must establish the provenance of the reference outside this
+    process. A matching digest proves neither signer identity nor authorization.
+    No filesystem, network or key discovery is performed here.
+    """
+    if (type(artifact) is not bytes or type(expected_digest) is not bytes
+            or type(max_bytes) is not int or not 1 <= max_bytes <= 16 * 1024 * 1024
+            or not 1 <= len(artifact) <= max_bytes or len(expected_digest) != 32):
+        return False
+    try:
+        return hmac.compare_digest(hashlib.sha256(artifact).digest(),
+                                   expected_digest) is True
+    except Exception:
+        return False
+
+
+# v212: bind a canonical evidence manifest to independently expected context.
+def verify_external_evidence_manifest(
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes, *,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Verify exact canonical manifest bytes and artifact, never authorize.
+
+    The expected manifest digest and context must be provisioned independently.
+    A matching manifest does not prove signer identity, freshness or authority.
+    """
+    try:
+        if (type(expected_revision) is not str
+                or re.fullmatch(r"[0-9a-f]{40}", expected_revision) is None
+                or type(expected_purpose) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", expected_purpose) is None
+                or type(expected_artifact_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_artifact_id) is None
+                or type(artifact) is not bytes
+                or not 1 <= len(artifact) <= 16 * 1024 * 1024):
+            return False
+        if verify_external_integrity_evidence(
+                manifest, expected_manifest_digest, max_bytes=4096) is not True:
+            return False
+        record = json.loads(manifest.decode("ascii"))
+        if type(record) is not dict or set(record) != {
+                "schema", "revision", "purpose", "artifact_id", "size", "sha256"}:
+            return False
+        if (type(record["schema"]) is not str
+                or record["schema"] != "palaco-pp-evidence-v1"
+                or type(record["revision"]) is not str
+                or record["revision"] != expected_revision
+                or type(record["purpose"]) is not str
+                or record["purpose"] != expected_purpose
+                or type(record["artifact_id"]) is not str
+                or record["artifact_id"] != expected_artifact_id
+                or type(record["size"]) is not int
+                or record["size"] != len(artifact)
+                or type(record["sha256"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None):
+            return False
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False).encode("ascii")
+        if canonical != manifest:
+            return False
+        return verify_external_integrity_evidence(
+            artifact, bytes.fromhex(record["sha256"])) is True
+    except Exception:
+        return False
+
+
+# v213: authenticate a canonical manifest under a separately pinned Ed25519 key.
+def verify_signed_external_evidence_manifest(
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, expected_signer_digest: bytes, *,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Verify domain-separated signature and pinned key, never authorize.
+
+    The expected signer digest and manifest context must be provisioned
+    independently. The optional cryptography backend is required here.
+    """
+    try:
+        if (type(signature) is not bytes or len(signature) != 64
+                or type(public_key) is not bytes or len(public_key) != 32
+                or type(expected_signer_digest) is not bytes
+                or len(expected_signer_digest) != 32
+                or type(manifest) is not bytes or not 1 <= len(manifest) <= 4096):
+            return False
+        if verify_external_integrity_evidence(
+                public_key, expected_signer_digest, max_bytes=32) is not True:
+            return False
+        if verify_external_evidence_manifest(
+                artifact, manifest, expected_manifest_digest,
+                expected_revision=expected_revision,
+                expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is not True:
+            return False
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        key = Ed25519PublicKey.from_public_bytes(public_key)
+        return key.verify(
+            signature, b"PALACO-PP:EXTERNAL-EVIDENCE-MANIFEST:v1\x00" + manifest
+        ) is None
+    except Exception:
+        return False
+
+
+# v214: independently pinned registry snapshot, with explicit revocation.
+def verify_registered_external_evidence(
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, registry: bytes,
+    expected_registry_digest: bytes, *, expected_generation: int,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Require a registered, active, purpose-bound signer; never authorize."""
+    try:
+        if (type(expected_generation) is not int
+                or not 1 <= expected_generation <= 2**63 - 1
+                or type(public_key) is not bytes or len(public_key) != 32
+                or type(expected_purpose) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", expected_purpose) is None):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        record = json.loads(registry.decode("ascii"))
+        if (type(record) is not dict or set(record) != {"schema", "generation", "signers"}
+                or record["schema"] != "palaco-pp-signer-registry-v1"
+                or type(record["generation"]) is not int
+                or record["generation"] != expected_generation
+                or type(record["signers"]) is not list
+                or not 1 <= len(record["signers"]) <= 256):
+            return False
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True, allow_nan=False).encode("ascii")
+        if canonical != registry:
+            return False
+        signer_digest = hashlib.sha256(public_key).digest()
+        seen = set()
+        eligible = False
+        for entry in record["signers"]:
+            if (type(entry) is not dict or set(entry) != {"sha256", "status", "purposes"}
+                    or type(entry["sha256"]) is not str
+                    or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                    or entry["sha256"] in seen
+                    or type(entry["status"]) is not str
+                    or entry["status"] not in ("active", "revoked")
+                    or type(entry["purposes"]) is not list
+                    or not 1 <= len(entry["purposes"]) <= 32):
+                return False
+            purposes = entry["purposes"]
+            if any(type(purpose) is not str
+                   or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", purpose) is None
+                   for purpose in purposes):
+                return False
+            if len(set(purposes)) != len(purposes):
+                return False
+            seen.add(entry["sha256"])
+            if hmac.compare_digest(bytes.fromhex(entry["sha256"]), signer_digest):
+                eligible = entry["status"] == "active" and expected_purpose in purposes
+        if eligible is not True:
+            return False
+        return verify_signed_external_evidence_manifest(
+            artifact, manifest, expected_manifest_digest, signature, public_key,
+            signer_digest, expected_revision=expected_revision,
+            expected_purpose=expected_purpose,
+            expected_artifact_id=expected_artifact_id) is True
+    except Exception:
+        return False
+
+
+# v215: validate both snapshots before evaluating a consecutive transition.
+def _decode_transition_registry(raw: bytes, digest: bytes, generation: int):
+    if (type(generation) is not int or not 1 <= generation <= 2**63 - 1
+            or verify_external_integrity_evidence(raw, digest, max_bytes=65536) is not True):
+        raise ValueError("invalid registry anchor")
+    record = json.loads(raw.decode("ascii"))
+    if (type(record) is not dict or set(record) != {"schema", "generation", "signers"}
+            or record["schema"] != "palaco-pp-signer-registry-v1"
+            or type(record["generation"]) is not int or record["generation"] != generation
+            or type(record["signers"]) is not list
+            or not 1 <= len(record["signers"]) <= 256
+            or json.dumps(record, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True, allow_nan=False).encode("ascii") != raw):
+        raise ValueError("invalid registry schema")
+    entries = {}
+    for entry in record["signers"]:
+        if (type(entry) is not dict or set(entry) != {"sha256", "status", "purposes"}
+                or type(entry["sha256"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                or entry["sha256"] in entries
+                or type(entry["status"]) is not str
+                or entry["status"] not in ("active", "revoked")
+                or type(entry["purposes"]) is not list
+                or not 1 <= len(entry["purposes"]) <= 32):
+            raise ValueError("invalid signer entry")
+        purposes = entry["purposes"]
+        if (any(type(value) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", value) is None
+                for value in purposes) or len(set(purposes)) != len(purposes)):
+            raise ValueError("invalid signer purposes")
+        entries[entry["sha256"]] = (entry["status"], frozenset(purposes))
+    return entries
+
+
+def verify_signer_registry_transition(
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, *, previous_generation: int,
+    successor_generation: int
+) -> bool:
+    """Check anchored adjacent snapshots, preserving all historical key IDs.
+
+    No persistence or authorization: callers must independently authenticate
+    both anchors and retain the accepted head outside this process.
+    """
+    try:
+        if (type(previous_generation) is not int
+                or type(successor_generation) is not int
+                or not 1 <= previous_generation < 2**63 - 1
+                or successor_generation != previous_generation + 1):
+            return False
+        old = _decode_transition_registry(previous, previous_digest, previous_generation)
+        new = _decode_transition_registry(successor, successor_digest, successor_generation)
+        for fingerprint, (status, purposes) in old.items():
+            if fingerprint not in new:
+                return False
+            new_status, new_purposes = new[fingerprint]
+            if status == "revoked" and (new_status != "revoked" or new_purposes != purposes):
+                return False
+            if not new_purposes.issubset(purposes):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+# v216: authenticate the exact transition under a separately pinned governance key.
+def verify_signed_signer_registry_transition(
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signature: bytes, governance_key: bytes,
+    expected_governance_digest: bytes, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Verify a governance-bound adjacent transition; never authorize issuance.
+
+    Registry identity, prior head and governance pin must be independently
+    provisioned. No persistence or external trust discovery is performed.
+    """
+    try:
+        if (type(signature) is not bytes or len(signature) != 64
+                or type(governance_key) is not bytes or len(governance_key) != 32
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        if verify_external_integrity_evidence(
+                governance_key, expected_governance_digest, max_bytes=32) is not True:
+            return False
+        if verify_signer_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation) is not True:
+            return False
+        # Keep governance and evidence signing roles disjoint, including tombstones.
+        fingerprint = expected_governance_digest.hex()
+        for raw, digest, generation in (
+                (previous, previous_digest, previous_generation),
+                (successor, successor_digest, successor_generation)):
+            if fingerprint in _decode_transition_registry(raw, digest, generation):
+                return False
+        record = {
+            "schema": "palaco-pp-registry-transition-v1",
+            "registry_id": expected_registry_id,
+            "governance_sha256": fingerprint,
+            "previous_generation": previous_generation,
+            "successor_generation": successor_generation,
+            "previous_sha256": previous_digest.hex(),
+            "successor_sha256": successor_digest.hex(),
+        }
+        message = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=True, allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        key = Ed25519PublicKey.from_public_bytes(governance_key)
+        return key.verify(
+            signature, b"PALACO-PP:SIGNER-REGISTRY-TRANSITION:v1\x00" + message
+        ) is None
+    except Exception:
+        return False
+
+
+# v217: both independently pinned governance keys sign the same quorum contract.
+def verify_dual_governance_registry_transition(
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Verify a fixed 2-of-2 quorum without granting operational authority."""
+    try:
+        if (type(signatures) is not tuple or len(signatures) != 2
+                or type(governance_keys) is not tuple or len(governance_keys) != 2
+                or type(expected_governance_digests) is not tuple
+                or len(expected_governance_digests) != 2
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        for signature, key, pin in zip(signatures, governance_keys, expected_governance_digests):
+            if (type(signature) is not bytes or len(signature) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or type(pin) is not bytes or len(pin) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if (governance_keys[0] == governance_keys[1]
+                or expected_governance_digests[0] == expected_governance_digests[1]):
+            return False
+        if verify_signer_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation) is not True:
+            return False
+        pins = sorted(pin.hex() for pin in expected_governance_digests)
+        for raw, digest, generation in (
+                (previous, previous_digest, previous_generation),
+                (successor, successor_digest, successor_generation)):
+            entries = _decode_transition_registry(raw, digest, generation)
+            if any(pin in entries for pin in pins):
+                return False
+        record = {
+            "schema": "palaco-pp-registry-quorum-v1",
+            "registry_id": expected_registry_id,
+            "governance_sha256": pins,
+            "threshold": 2,
+            "previous_generation": previous_generation,
+            "successor_generation": successor_generation,
+            "previous_sha256": previous_digest.hex(),
+            "successor_sha256": successor_digest.hex(),
+        }
+        message = b"PALACO-PP:SIGNER-REGISTRY-QUORUM:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        for signature, key in zip(signatures, governance_keys):
+            if Ed25519PublicKey.from_public_bytes(key).verify(signature, message) is not None:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+# v218: dedicated local checkpoint store, never a production admission database.
+def initialize_governance_checkpoint(
+    database: str, registry_id: str, registry: bytes, digest: bytes, *,
+    generation: int, governance_pins: tuple
+) -> bool:
+    """Explicit bootstrap from independently authenticated anchors; no overwrite."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or type(governance_pins) is not tuple or len(governance_pins) != 2
+                or any(type(pin) is not bytes or len(pin) != 32 for pin in governance_pins)
+                or governance_pins[0] == governance_pins[1]):
+            return False
+        entries = _decode_transition_registry(registry, digest, generation)
+        if any(pin.hex() in entries for pin in governance_pins):
+            return False
+        pins = sorted(governance_pins)
+        connection = sqlite3.connect(database, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS pp_governance_checkpoint_v218 ("
+                "registry_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, "
+                "digest BLOB NOT NULL, registry BLOB NOT NULL, "
+                "pin_a BLOB NOT NULL, pin_b BLOB NOT NULL)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS pp_governance_journal_v219 ("
+                "registry_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+                "previous_digest BLOB NOT NULL, successor_digest BLOB NOT NULL, "
+                "previous_registry BLOB NOT NULL, successor_registry BLOB NOT NULL, "
+                "key_a BLOB NOT NULL, key_b BLOB NOT NULL, "
+                "signature_a BLOB NOT NULL, signature_b BLOB NOT NULL, "
+                "PRIMARY KEY (registry_id, generation))")
+            connection.execute(
+                "INSERT INTO pp_governance_checkpoint_v218 VALUES (?, ?, ?, ?, ?, ?)",
+                (registry_id, generation, digest, registry, *pins))
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_governance_checkpoint(
+    database: str, previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Verify quorum and atomically compare/update the dedicated local head."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        pins = sorted(expected_governance_digests)
+        # Existing file only; avoid creating an empty store on a failed advance.
+        from pathlib import Path
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?, digest=?, registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? "
+                "AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                connection.rollback()
+                return False
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS pp_governance_journal_v219 ("
+                "registry_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+                "previous_digest BLOB NOT NULL, successor_digest BLOB NOT NULL, "
+                "previous_registry BLOB NOT NULL, successor_registry BLOB NOT NULL, "
+                "key_a BLOB NOT NULL, key_b BLOB NOT NULL, "
+                "signature_a BLOB NOT NULL, signature_b BLOB NOT NULL, "
+                "PRIMARY KEY (registry_id, generation))")
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (expected_registry_id, successor_generation, previous_digest,
+                 successor_digest, previous, successor, pairs[0][1], pairs[1][1],
+                 pairs[0][2], pairs[1][2]))
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v219: conservative read-only reconciliation of the exact attempted transition.
+def reconcile_governance_transition(
+    database: str, previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, previous_generation: int,
+    successor_generation: int, expected_registry_id: str
+) -> str:
+    """Return COMMITTED, NOT_COMMITTED, or UNKNOWN; never grant authority.
+
+    Only reconcile an exact attempted transition against the current head.
+    A later head, missing proof, or inconsistent storage is UNKNOWN.
+    """
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return "UNKNOWN"
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation,
+                successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return "UNKNOWN"
+        pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+        pins = tuple(item[0] for item in pairs)
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            head = connection.execute(
+                "SELECT generation, digest, registry, pin_a, pin_b "
+                "FROM pp_governance_checkpoint_v218 WHERE registry_id=?",
+                (expected_registry_id,)).fetchone()
+            exists = connection.execute(
+                "SELECT type FROM sqlite_master WHERE name='pp_governance_journal_v219'"
+            ).fetchone()
+            if exists is None:
+                # A pre-journal store cannot establish whether a proof was lost.
+                return "UNKNOWN"
+            if exists != ("table",):
+                return "UNKNOWN"
+            row = connection.execute(
+                "SELECT previous_digest, successor_digest, previous_registry, "
+                "successor_registry, key_a, key_b, signature_a, signature_b "
+                "FROM pp_governance_journal_v219 WHERE registry_id=? AND generation=?",
+                (expected_registry_id, successor_generation)).fetchone()
+            expected_row = (previous_digest, successor_digest, previous, successor,
+                            pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2])
+            if head == (successor_generation, successor_digest, successor, *pins):
+                return "COMMITTED" if row == expected_row else "UNKNOWN"
+            if head == (previous_generation, previous_digest, previous, *pins) and row is None:
+                return "NOT_COMMITTED"
+            return "UNKNOWN"
+        finally:
+            connection.close()
+    except Exception:
+        return "UNKNOWN"
+
+
+# v220: read-only historical replay from externally supplied start and end anchors.
+def audit_governance_journal(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str,
+    governance_pins: tuple
+) -> bool:
+    """Verify a bounded complete journal against independently supplied anchors."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None
+                or type(initial_generation) is not int
+                or type(expected_final_generation) is not int
+                or not 1 <= initial_generation <= expected_final_generation <= 2**63 - 1
+                or expected_final_generation - initial_generation > 4096
+                or type(expected_final_digest) is not bytes or len(expected_final_digest) != 32
+                or type(governance_pins) is not tuple or len(governance_pins) != 2
+                or any(type(pin) is not bytes or len(pin) != 32 for pin in governance_pins)
+                or governance_pins[0] == governance_pins[1]):
+            return False
+        pins = tuple(sorted(governance_pins))
+        entries = _decode_transition_registry(initial_registry, initial_digest, initial_generation)
+        if any(pin.hex() in entries for pin in pins):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            head = connection.execute(
+                "SELECT generation, digest, registry, pin_a, pin_b "
+                "FROM pp_governance_checkpoint_v218 WHERE registry_id=?",
+                (expected_registry_id,)).fetchone()
+            if head is None or head[0] != expected_final_generation or head[1] != expected_final_digest:
+                return False
+            cursor = connection.execute(
+                "SELECT generation, previous_digest, successor_digest, previous_registry, "
+                "successor_registry, key_a, key_b, signature_a, signature_b "
+                "FROM pp_governance_journal_v219 WHERE registry_id=? ORDER BY generation",
+                (expected_registry_id,))
+            generation, digest, registry = initial_generation, initial_digest, initial_registry
+            for row in cursor:
+                next_generation, od, nd, old, new, ka, kb, sa, sb = row
+                if (generation >= expected_final_generation
+                        or next_generation != generation + 1
+                        or od != digest or old != registry):
+                    return False
+                if verify_dual_governance_registry_transition(
+                        old, new, od, nd, (sa, sb), (ka, kb), pins,
+                        previous_generation=generation,
+                        successor_generation=next_generation,
+                        expected_registry_id=expected_registry_id) is not True:
+                    return False
+                generation, digest, registry = next_generation, nd, new
+            return (generation == expected_final_generation
+                    and digest == expected_final_digest
+                    and head == (generation, digest, registry, *pins))
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v221: gate evidence on a complete audited history and the exact anchored registry.
+def verify_historically_audited_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str
+) -> bool:
+    """Require historical replay before evidence verification; never authorize.
+
+    Exact externally pinned registry bytes are used for evidence verification,
+    not a second database read. This is a snapshot verdict, not a live lease.
+    """
+    try:
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if audit_governance_journal(
+                database, initial_registry, initial_digest,
+                initial_generation=initial_generation,
+                expected_final_generation=expected_generation,
+                expected_final_digest=expected_registry_digest,
+                expected_registry_id=expected_registry_id,
+                governance_pins=governance_pins) is not True:
+            return False
+        return verify_registered_external_evidence(
+            artifact, manifest, expected_manifest_digest, signature, public_key,
+            registry, expected_registry_digest,
+            expected_generation=expected_generation,
+            expected_revision=expected_revision, expected_purpose=expected_purpose,
+            expected_artifact_id=expected_artifact_id) is True
+    except Exception:
+        return False
+
+
+# v222: opt-in storage fence for a verified existing checkpoint.
+# A connection-local function is deliberately absent from legacy writers.
+_V222_FENCE_SQL = (
+    "CREATE TRIGGER pp_v222_head_update BEFORE UPDATE ON pp_governance_checkpoint_v218 "
+    "BEGIN SELECT CASE WHEN pp_v222_writer() IS NOT 1 THEN RAISE(ABORT, 'writer fenced') END; END",
+    "CREATE TRIGGER pp_v222_head_insert BEFORE INSERT ON pp_governance_checkpoint_v218 "
+    "BEGIN SELECT CASE WHEN pp_v222_writer() IS NOT 1 THEN RAISE(ABORT, 'writer fenced') END; END",
+    "CREATE TRIGGER pp_v222_head_delete BEFORE DELETE ON pp_governance_checkpoint_v218 "
+    "BEGIN SELECT RAISE(ABORT, 'checkpoint deletion forbidden'); END",
+    "CREATE TRIGGER pp_v222_journal_insert BEFORE INSERT ON pp_governance_journal_v219 "
+    "BEGIN SELECT CASE WHEN pp_v222_writer() IS NOT 1 THEN RAISE(ABORT, 'writer fenced') END; END",
+    "CREATE TRIGGER pp_v222_journal_update BEFORE UPDATE ON pp_governance_journal_v219 "
+    "BEGIN SELECT RAISE(ABORT, 'journal immutable'); END",
+    "CREATE TRIGGER pp_v222_journal_delete BEFORE DELETE ON pp_governance_journal_v219 "
+    "BEGIN SELECT RAISE(ABORT, 'journal immutable'); END",
+)
+
+
+def _v222_fence_intact(connection):
+    expected = {sql.split()[2]: sql for sql in _V222_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+        "AND name GLOB 'pp_v222_*'").fetchall()
+    return dict(rows) == expected
+
+
+def _v222_audit_locked(connection, registry_id, initial_registry, initial_digest,
+                       initial_generation, final_generation, final_digest, pins):
+    """Replay using the very connection holding the write reservation."""
+    if (type(initial_generation) is not int or type(final_generation) is not int
+            or not 1 <= initial_generation <= final_generation <= 2**63 - 1
+            or final_generation - initial_generation > 4096
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(pin) is not bytes or len(pin) != 32 for pin in pins)
+            or pins[0] == pins[1]):
+        return False
+    pins = tuple(sorted(pins))
+    entries = _decode_transition_registry(initial_registry, initial_digest, initial_generation)
+    if any(pin.hex() in entries for pin in pins):
+        return False
+    head = connection.execute(
+        "SELECT generation,digest,registry,pin_a,pin_b FROM pp_governance_checkpoint_v218 "
+        "WHERE registry_id=?", (registry_id,)).fetchone()
+    generation, digest, registry = initial_generation, initial_digest, initial_registry
+    for g, od, nd, old, new, ka, kb, sa, sb in connection.execute(
+            "SELECT generation,previous_digest,successor_digest,previous_registry,"
+            "successor_registry,key_a,key_b,signature_a,signature_b "
+            "FROM pp_governance_journal_v219 WHERE registry_id=? ORDER BY generation",
+            (registry_id,)):
+        if generation >= final_generation or g != generation + 1 or od != digest or old != registry:
+            return False
+        if verify_dual_governance_registry_transition(
+                old, new, od, nd, (sa, sb), (ka, kb), pins,
+                previous_generation=generation, successor_generation=g,
+                expected_registry_id=registry_id) is not True:
+            return False
+        generation, digest, registry = g, nd, new
+    return (generation == final_generation and digest == final_digest
+            and head == (generation, digest, registry, *pins))
+
+
+def install_governance_writer_fence(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Explicit, database-wide migration after auditing its sole registry."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if type(expected_registry_id) is not str or re.fullmatch(
+                r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                    "SELECT registry_id FROM pp_governance_checkpoint_v218").fetchall() != [(expected_registry_id,)]:
+                return False
+            if connection.execute(
+                    "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                    (expected_registry_id,)).fetchone() is not None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            for sql in _V222_FENCE_SQL:
+                connection.execute(sql)
+            if _v222_fence_intact(connection) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_fenced_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str
+) -> bool:
+    """Audit and advance under one write reservation; no authorization."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v222_fence_intact(connection) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            connection.create_function("pp_v222_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v223: exact catalog contract, independently pinned by a trusted caller.
+def _v223_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 33").fetchall()
+    if not 1 <= len(rows) <= 32:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+
+
+# v247: bounded catalog extension for the fifth receipt generation.
+def _v247_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 36").fetchall()
+    if not 1 <= len(rows) <= 35:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+
+def attest_governance_storage_schema(
+    database: str, expected_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Check exact catalog, writer fence and replay in one read-only snapshot.
+
+    Expected digest and history anchors must come from an independently
+    authenticated reference, not from the database under examination.
+    This is not a signed attestation or a live authorization lease.
+    """
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            manifest = _v223_storage_schema_manifest(connection)
+            if verify_external_integrity_evidence(
+                    manifest, expected_schema_digest, max_bytes=65536) is not True:
+                return False
+            if _v222_fence_intact(connection) is not True:
+                return False
+            if connection.execute(
+                    "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                    ).fetchall() != [(expected_registry_id,)]:
+                return False
+            if connection.execute(
+                    "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                    (expected_registry_id,)).fetchone() is not None:
+                return False
+            return _v222_audit_locked(
+                connection, expected_registry_id, initial_registry, initial_digest,
+                initial_generation, expected_final_generation, expected_final_digest,
+                governance_pins) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v224: mandatory schema binding in the new writer and evidence interfaces.
+def _v224_schema_locked(connection, expected_schema_digest, registry_id):
+    return (verify_external_integrity_evidence(
+                _v223_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and _v222_fence_intact(connection) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def verify_schema_attested_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes
+) -> bool:
+    """Verify evidence against an anchored schema and history snapshot."""
+    try:
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if attest_governance_storage_schema(
+                database, expected_schema_digest, initial_registry=initial_registry,
+                initial_digest=initial_digest, initial_generation=initial_generation,
+                expected_final_generation=expected_generation,
+                expected_final_digest=expected_registry_digest,
+                expected_registry_id=expected_registry_id,
+                governance_pins=governance_pins) is not True:
+            return False
+        return verify_registered_external_evidence(
+            artifact, manifest, expected_manifest_digest, signature, public_key,
+            registry, expected_registry_digest, expected_generation=expected_generation,
+            expected_revision=expected_revision, expected_purpose=expected_purpose,
+            expected_artifact_id=expected_artifact_id) is True
+    except Exception:
+        return False
+
+
+def advance_attested_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes
+) -> bool:
+    """Require pinned schema and history before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v224_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            connection.create_function("pp_v222_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v224_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v225: migrate the existing fence to a distinct connection-local protocol.
+_V225_FENCE_SQL = tuple(sql.replace("pp_v222_", "pp_v225_") for sql in _V222_FENCE_SQL)
+
+
+def _v225_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V225_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v225_*' OR name GLOB 'pp_v222_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v223_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def migrate_governance_writer_protocol(
+    database: str, previous_schema_digest: bytes, successor_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Explicit atomic fence migration between independently pinned catalogs."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v224_schema_locked(connection, previous_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            for sql in _V222_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V225_FENCE_SQL:
+                connection.execute(sql)
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_protocol_bound_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes
+) -> bool:
+    """Advance only under the explicitly migrated v225 protocol."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            connection.create_function("pp_v225_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v226: authenticate the protocol migration separately from registry transitions.
+def verify_signed_protocol_migration(
+    previous_schema_digest: bytes, successor_schema_digest: bytes,
+    checkpoint_digest: bytes, signatures: tuple, governance_keys: tuple,
+    governance_pins: tuple, *, checkpoint_generation: int, registry_id: str
+) -> bool:
+    """Verify a fixed 2-of-2 migration statement, not proof of execution."""
+    try:
+        if (any(type(d) is not bytes or len(d) != 32 for d in
+                (previous_schema_digest, successor_schema_digest, checkpoint_digest))
+                or previous_schema_digest == successor_schema_digest
+                or type(checkpoint_generation) is not int
+                or not 1 <= checkpoint_generation <= 2**63 - 1
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or any(type(v) is not tuple or len(v) != 2 for v in
+                       (signatures, governance_keys, governance_pins))):
+            return False
+        for sig, key, pin in zip(signatures, governance_keys, governance_pins):
+            if (type(sig) is not bytes or len(sig) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if governance_keys[0] == governance_keys[1] or governance_pins[0] == governance_pins[1]:
+            return False
+        record = {"schema": "palaco-pp-protocol-migration-v1",
+                  "source_protocol": 222, "target_protocol": 225,
+                  "registry_id": registry_id, "generation": checkpoint_generation,
+                  "checkpoint_sha256": checkpoint_digest.hex(),
+                  "source_schema_sha256": previous_schema_digest.hex(),
+                  "target_schema_sha256": successor_schema_digest.hex(),
+                  "governance_sha256": sorted(p.hex() for p in governance_pins),
+                  "threshold": 2}
+        message = b"PALACO-PP:PROTOCOL-MIGRATION:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        return all(Ed25519PublicKey.from_public_bytes(key).verify(sig, message) is None
+                   for sig, key in zip(signatures, governance_keys))
+    except Exception:
+        return False
+
+
+def verify_protocol_bound_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    migration_signatures: tuple, migration_keys: tuple
+) -> bool:
+    """Require signed migration statement and anchored v225 history snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_protocol_migration(
+                previous_schema_digest, expected_schema_digest, migration_digest,
+                migration_signatures, migration_keys, governance_pins,
+                checkpoint_generation=migration_generation,
+                registry_id=expected_registry_id) is not True:
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if migration_generation == initial_generation:
+                if migration_digest != initial_digest:
+                    return False
+            elif connection.execute(
+                    "SELECT successor_digest FROM pp_governance_journal_v219 "
+                    "WHERE registry_id=? AND generation=?",
+                    (expected_registry_id, migration_generation)).fetchone() != (migration_digest,):
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v227: atomically retain the signed migration statement alongside its execution.
+# A distinct catalog pin covers the receipt table and its immutable-row triggers.
+_V227_RECEIPT_SQL = (
+    "CREATE TABLE pp_protocol_migration_v227 (registry_id TEXT PRIMARY KEY, "
+    "generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, source_schema BLOB NOT NULL, "
+    "target_schema BLOB NOT NULL, key_a BLOB NOT NULL, key_b BLOB NOT NULL, "
+    "signature_a BLOB NOT NULL, signature_b BLOB NOT NULL)",
+    "CREATE TRIGGER pp_v227_receipt_update BEFORE UPDATE ON pp_protocol_migration_v227 "
+    "BEGIN SELECT RAISE(ABORT, 'migration receipt immutable'); END",
+    "CREATE TRIGGER pp_v227_receipt_delete BEFORE DELETE ON pp_protocol_migration_v227 "
+    "BEGIN SELECT RAISE(ABORT, 'migration receipt immutable'); END",
+    "CREATE TRIGGER pp_v227_receipt_insert BEFORE INSERT ON pp_protocol_migration_v227 "
+    "BEGIN SELECT CASE WHEN pp_v227_migration() IS NOT 1 THEN RAISE(ABORT, 'migration fenced') END; END",
+)
+
+
+def migrate_with_signed_execution_receipt(
+    database: str, previous_schema_digest: bytes, successor_schema_digest: bytes,
+    signatures: tuple, governance_keys: tuple, *, initial_registry: bytes,
+    initial_digest: bytes, initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str, governance_pins: tuple
+) -> bool:
+    """Atomically migrate and store the exact signed statement; never authorize."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_protocol_migration(
+                previous_schema_digest, successor_schema_digest, expected_final_digest,
+                signatures, governance_keys, governance_pins,
+                checkpoint_generation=expected_final_generation,
+                registry_id=expected_registry_id) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v224_schema_locked(connection, previous_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            for sql in _V222_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V225_FENCE_SQL + _V227_RECEIPT_SQL:
+                connection.execute(sql)
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            pairs = sorted(zip(governance_pins, governance_keys, signatures))
+            connection.create_function("pp_v227_migration", 0, lambda: 1)
+            connection.execute(
+                "INSERT INTO pp_protocol_migration_v227 VALUES (?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, expected_final_generation, expected_final_digest,
+                 previous_schema_digest, successor_schema_digest, pairs[0][1], pairs[1][1],
+                 pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def audit_signed_migration_execution_receipt(
+    database: str, previous_schema_digest: bytes, successor_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Read-only receipt, catalog and history reconciliation in one snapshot."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(initial_generation) is not int
+                or type(expected_final_generation) is not int
+                or type(migration_generation) is not int
+                or not initial_generation <= migration_generation <= expected_final_generation):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v225_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            rows = connection.execute(
+                "SELECT registry_id,generation,checkpoint,source_schema,target_schema,"
+                "key_a,key_b,signature_a,signature_b FROM pp_protocol_migration_v227 LIMIT 2"
+                ).fetchall()
+            if len(rows) != 1:
+                return False
+            rid, generation, checkpoint, source, target, ka, kb, sa, sb = rows[0]
+            if (rid, generation, checkpoint, source, target) != (
+                    expected_registry_id, migration_generation, migration_digest,
+                    previous_schema_digest, successor_schema_digest):
+                return False
+            if verify_signed_protocol_migration(
+                    source, target, checkpoint, (sa, sb), (ka, kb),
+                    tuple(sorted(governance_pins)), checkpoint_generation=generation,
+                    registry_id=rid) is not True:
+                return False
+            if _v222_audit_locked(connection, rid, initial_registry, initial_digest,
+                                  initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if generation == initial_generation:
+                return checkpoint == initial_digest
+            return connection.execute(
+                "SELECT successor_digest FROM pp_governance_journal_v219 "
+                "WHERE registry_id=? AND generation=?", (rid, generation)
+                ).fetchone() == (checkpoint,)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v228: require durable migration execution evidence in the same read snapshot.
+def _v228_receipt_locked(connection, previous_schema_digest, successor_schema_digest, *,
+                         initial_digest, initial_generation, expected_generation,
+                         expected_registry_id, governance_pins, migration_generation,
+                         migration_digest):
+    if (type(initial_generation) is not int or type(expected_generation) is not int
+            or type(migration_generation) is not int
+            or not initial_generation <= migration_generation <= expected_generation):
+        return False
+    expected = {sql.split()[2]: sql for sql in _V227_RECEIPT_SQL}
+    objects = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name='pp_protocol_migration_v227' "
+        "OR name GLOB 'pp_v227_receipt_*'").fetchall()
+    if dict(objects) != expected:
+        return False
+    rows = connection.execute(
+        "SELECT registry_id,generation,checkpoint,source_schema,target_schema,"
+        "key_a,key_b,signature_a,signature_b FROM pp_protocol_migration_v227 LIMIT 2"
+        ).fetchall()
+    if len(rows) != 1:
+        return False
+    rid, generation, checkpoint, source, target, ka, kb, sa, sb = rows[0]
+    if (rid, generation, checkpoint, source, target) != (
+            expected_registry_id, migration_generation, migration_digest,
+            previous_schema_digest, successor_schema_digest):
+        return False
+    if verify_signed_protocol_migration(
+            source, target, checkpoint, (sa, sb), (ka, kb),
+            tuple(sorted(governance_pins)), checkpoint_generation=generation,
+            registry_id=rid) is not True:
+        return False
+    if generation == initial_generation:
+        return checkpoint == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=?", (rid, generation)
+        ).fetchone() == (checkpoint,)
+
+
+def verify_receipt_bound_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Require the stored receipt, schema and history in a single snapshot."""
+    try:
+        if (type(database) is not str or not database or database == ":memory:"
+                or type(expected_registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", expected_registry_id) is None):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, expected_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v229: receipt continuity under the same write reservation.
+def advance_receipt_bound_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Require migration receipt continuity before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, expected_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v225_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v225_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, expected_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v230: preserve the historical migration receipt while rotating the writer epoch.
+_V230_FENCE_SQL = tuple(sql.replace("pp_v225_", "pp_v230_") for sql in _V225_FENCE_SQL)
+
+
+def _v230_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V230_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' OR name GLOB 'pp_v230_*')"
+    ).fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v223_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def migrate_receipt_writer_epoch(
+    database: str, receipt_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, initial_registry: bytes, initial_digest: bytes,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Rotate compatibility fence atomically without rewriting historical receipts."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v225_schema_locked(connection, receipt_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            def receipt_valid():
+                return _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is True
+            if not receipt_valid():
+                return False
+            before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            for sql in _V225_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V230_FENCE_SQL:
+                connection.execute(sql)
+            if _v230_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if not receipt_valid() or connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_epoch_bound_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes
+) -> bool:
+    """Require migration receipt continuity before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v230_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v231: separately signed epoch succession and epoch-aware evidence reader.
+def verify_signed_writer_epoch(
+    source_digest: bytes, target_digest: bytes, checkpoint_digest: bytes,
+    migration_digest: bytes, signatures: tuple, governance_keys: tuple,
+    governance_pins: tuple, *, checkpoint_generation: int,
+    migration_generation: int, registry_id: str
+) -> bool:
+    """Verify a statement of succession, not independent proof of execution."""
+    try:
+        if (any(type(d) is not bytes or len(d) != 32 for d in
+                (source_digest, target_digest, checkpoint_digest, migration_digest))
+                or source_digest == target_digest
+                or type(checkpoint_generation) is not int
+                or type(migration_generation) is not int
+                or not 1 <= migration_generation <= checkpoint_generation <= 2**63 - 1
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or any(type(v) is not tuple or len(v) != 2 for v in
+                       (signatures, governance_keys, governance_pins))):
+            return False
+        for sig, key, pin in zip(signatures, governance_keys, governance_pins):
+            if (type(sig) is not bytes or len(sig) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if governance_keys[0] == governance_keys[1] or governance_pins[0] == governance_pins[1]:
+            return False
+        record = {"schema": "palaco-pp-writer-epoch-v1",
+                  "source_epoch": 225, "target_epoch": 230,
+                  "registry_id": registry_id,
+                  "generation": checkpoint_generation,
+                  "checkpoint_sha256": checkpoint_digest.hex(),
+                  "migration_generation": migration_generation,
+                  "migration_sha256": migration_digest.hex(),
+                  "source_schema_sha256": source_digest.hex(),
+                  "target_schema_sha256": target_digest.hex(),
+                  "governance_sha256": sorted(p.hex() for p in governance_pins),
+                  "threshold": 2}
+        message = b"PALACO-PP:WRITER-EPOCH:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        return all(Ed25519PublicKey.from_public_bytes(key).verify(sig, message) is None
+                   for sig, key in zip(signatures, governance_keys))
+    except Exception:
+        return False
+
+
+def verify_epoch_bound_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes, epoch_signatures: tuple, epoch_keys: tuple
+) -> bool:
+    """Check receipt, epoch succession, schema and history in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_writer_epoch(
+                receipt_schema_digest, expected_schema_digest, epoch_digest,
+                migration_digest, epoch_signatures, epoch_keys, governance_pins,
+                checkpoint_generation=epoch_generation, migration_generation=migration_generation,
+                registry_id=expected_registry_id) is not True:
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if epoch_generation == initial_generation:
+                if epoch_digest != initial_digest:
+                    return False
+            elif connection.execute(
+                    "SELECT successor_digest FROM pp_governance_journal_v219 "
+                    "WHERE registry_id=? AND generation=?",
+                    (expected_registry_id, epoch_generation)).fetchone() != (epoch_digest,):
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v232: durable signed epoch receipt; its catalog is independently pinned.
+_V232_RECEIPT_SQL = (
+    "CREATE TABLE pp_epoch_receipt_v232 (registry_id TEXT PRIMARY KEY, "
+    "generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, "
+    "migration_generation INTEGER NOT NULL, migration_digest BLOB NOT NULL, "
+    "source_schema BLOB NOT NULL, target_schema BLOB NOT NULL, "
+    "key_a BLOB NOT NULL, key_b BLOB NOT NULL, signature_a BLOB NOT NULL, signature_b BLOB NOT NULL)",
+    "CREATE TRIGGER pp_v232_epoch_update BEFORE UPDATE ON pp_epoch_receipt_v232 "
+    "BEGIN SELECT RAISE(ABORT, 'epoch receipt immutable'); END",
+    "CREATE TRIGGER pp_v232_epoch_delete BEFORE DELETE ON pp_epoch_receipt_v232 "
+    "BEGIN SELECT RAISE(ABORT, 'epoch receipt immutable'); END",
+    "CREATE TRIGGER pp_v232_epoch_insert BEFORE INSERT ON pp_epoch_receipt_v232 "
+    "BEGIN SELECT CASE WHEN pp_v232_epoch() IS NOT 1 THEN RAISE(ABORT, 'epoch fenced') END; END",
+)
+
+
+def _v232_epoch_receipt_locked(connection, source_digest, target_digest, *,
+                               initial_generation, initial_digest, final_generation,
+                               registry_id, governance_pins, migration_generation,
+                               migration_digest, epoch_generation, epoch_digest):
+    if (any(type(g) is not int for g in
+            (initial_generation, migration_generation, epoch_generation, final_generation))
+            or not initial_generation <= migration_generation <= epoch_generation <= final_generation):
+        return False
+    expected = {sql.split()[2]: sql for sql in _V232_RECEIPT_SQL}
+    objects = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name='pp_epoch_receipt_v232' "
+        "OR name GLOB 'pp_v232_epoch_*'").fetchall()
+    if dict(objects) != expected:
+        return False
+    rows = connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        return False
+    rid, gen, digest, mg, md, source, target, ka, kb, sa, sb = rows[0]
+    if (rid, gen, digest, mg, md, source, target) != (
+            registry_id, epoch_generation, epoch_digest, migration_generation,
+            migration_digest, source_digest, target_digest):
+        return False
+    if verify_signed_writer_epoch(
+            source, target, digest, md, (sa, sb), (ka, kb),
+            tuple(sorted(governance_pins)), checkpoint_generation=gen,
+            migration_generation=mg, registry_id=rid) is not True:
+        return False
+    if gen == initial_generation:
+        return digest == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=?", (rid, gen)).fetchone() == (digest,)
+
+
+def audit_dual_migration_lineage(
+    database: str, previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    expected_schema_digest: bytes, *, initial_registry: bytes, initial_digest: bytes,
+    initial_generation: int, expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple, migration_generation: int,
+    migration_digest: bytes, epoch_generation: int, epoch_digest: bytes
+) -> bool:
+    """Verify both durable receipts, schema and history in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            return _v232_epoch_receipt_locked(
+                connection, receipt_schema_digest, expected_schema_digest,
+                initial_generation=initial_generation, initial_digest=initial_digest,
+                final_generation=expected_final_generation, registry_id=expected_registry_id,
+                governance_pins=governance_pins, migration_generation=migration_generation,
+                migration_digest=migration_digest, epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def migrate_with_signed_epoch_receipt(
+    database: str, receipt_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, initial_registry: bytes, initial_digest: bytes,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_signatures: tuple, epoch_keys: tuple
+) -> bool:
+    """Rotate fence and persist the signed epoch statement atomically."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_writer_epoch(
+                receipt_schema_digest, successor_schema_digest, expected_final_digest,
+                migration_digest, epoch_signatures, epoch_keys, governance_pins,
+                checkpoint_generation=expected_final_generation,
+                migration_generation=migration_generation, registry_id=expected_registry_id) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v225_schema_locked(connection, receipt_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            def receipt_valid():
+                return _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is True
+            if not receipt_valid():
+                return False
+            before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            for sql in _V225_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V230_FENCE_SQL + _V232_RECEIPT_SQL:
+                connection.execute(sql)
+            if _v230_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if not receipt_valid() or connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != before:
+                return False
+            pairs = sorted(zip(governance_pins, epoch_keys, epoch_signatures))
+            connection.create_function("pp_v232_epoch", 0, lambda: 1)
+            connection.execute(
+                "INSERT INTO pp_epoch_receipt_v232 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, expected_final_generation, expected_final_digest,
+                 migration_generation, migration_digest, receipt_schema_digest,
+                 successor_schema_digest, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, successor_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=expected_final_generation,
+                    epoch_digest=expected_final_digest) is not True:
+                return False
+            if _v230_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if not receipt_valid() or connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v233: mandatory dual lineage gates.
+def verify_dual_lineage_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes
+) -> bool:
+    """Require both durable signed receipts in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_dual_lineage_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes
+) -> bool:
+    """Require both durable receipts before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v230_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v230_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v234: rotate the writer fence without changing either historical receipt.
+_V234_FENCE_SQL = tuple(sql.replace("pp_v230_", "pp_v234_") for sql in _V230_FENCE_SQL)
+
+
+def _v234_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V234_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v223_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def migrate_dual_lineage_writer_fence(
+    database: str, epoch_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes
+) -> bool:
+    """Explicit compatibility migration with exact dual receipt preservation."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall())
+
+            if _v230_schema_locked(connection, epoch_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V230_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V234_FENCE_SQL:
+                connection.execute(sql)
+            if _v234_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_dual_lineage_fenced_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes
+) -> bool:
+    """Require both durable receipts before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v234_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v235: authenticate succession of the dual-lineage writer fence.
+def verify_signed_dual_lineage_fence(
+    source_digest: bytes, target_digest: bytes, checkpoint_digest: bytes,
+    migration_digest: bytes, epoch_digest: bytes, signatures: tuple,
+    governance_keys: tuple, governance_pins: tuple, *, fence_generation: int,
+    migration_generation: int, epoch_generation: int, registry_id: str
+) -> bool:
+    """Verify a signed succession statement, not an execution receipt."""
+    try:
+        if (any(type(d) is not bytes or len(d) != 32 for d in
+                (source_digest, target_digest, checkpoint_digest, migration_digest, epoch_digest))
+                or source_digest == target_digest
+                or any(type(g) is not int for g in
+                       (migration_generation, epoch_generation, fence_generation))
+                or not 1 <= migration_generation <= epoch_generation <= fence_generation <= 2**63 - 1
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or any(type(v) is not tuple or len(v) != 2 for v in
+                       (signatures, governance_keys, governance_pins))):
+            return False
+        for sig, key, pin in zip(signatures, governance_keys, governance_pins):
+            if (type(sig) is not bytes or len(sig) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if governance_keys[0] == governance_keys[1] or governance_pins[0] == governance_pins[1]:
+            return False
+        record = {"schema": "palaco-pp-dual-lineage-fence-v1",
+                  "source_fence": 230, "target_fence": 234, "registry_id": registry_id,
+                  "generation": fence_generation, "checkpoint_sha256": checkpoint_digest.hex(),
+                  "migration_generation": migration_generation, "migration_sha256": migration_digest.hex(),
+                  "epoch_generation": epoch_generation, "epoch_sha256": epoch_digest.hex(),
+                  "source_schema_sha256": source_digest.hex(), "target_schema_sha256": target_digest.hex(),
+                  "governance_sha256": sorted(p.hex() for p in governance_pins), "threshold": 2}
+        message = b"PALACO-PP:DUAL-LINEAGE-FENCE:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        return all(Ed25519PublicKey.from_public_bytes(key).verify(sig, message) is None
+                   for sig, key in zip(signatures, governance_keys))
+    except Exception:
+        return False
+
+
+def verify_fence_succession_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes, fence_signatures: tuple, fence_keys: tuple
+) -> bool:
+    """Verify signed fence succession and both durable receipts in one snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if verify_signed_dual_lineage_fence(
+                epoch_schema_digest, expected_schema_digest, fence_digest,
+                migration_digest, epoch_digest, fence_signatures, fence_keys,
+                governance_pins, fence_generation=fence_generation,
+                migration_generation=migration_generation, epoch_generation=epoch_generation,
+                registry_id=expected_registry_id) is not True:
+            return False
+        if not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= expected_generation:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            if fence_generation == initial_generation:
+                if fence_digest != initial_digest:
+                    return False
+            elif connection.execute(
+                    "SELECT successor_digest FROM pp_governance_journal_v219 "
+                    "WHERE registry_id=? AND generation=?",
+                    (expected_registry_id, fence_generation)).fetchone() != (fence_digest,):
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v236: durable third signed migration receipt.
+_V236_RECEIPT_SQL = (
+    "CREATE TABLE pp_fence_receipt_v236 (registry_id TEXT PRIMARY KEY, "
+    "generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, "
+    "migration_generation INTEGER NOT NULL, migration_digest BLOB NOT NULL, "
+    "epoch_generation INTEGER NOT NULL, epoch_digest BLOB NOT NULL, "
+    "source_schema BLOB NOT NULL, target_schema BLOB NOT NULL, "
+    "key_a BLOB NOT NULL, key_b BLOB NOT NULL, signature_a BLOB NOT NULL, signature_b BLOB NOT NULL)",
+    "CREATE TRIGGER pp_v236_fence_update BEFORE UPDATE ON pp_fence_receipt_v236 "
+    "BEGIN SELECT RAISE(ABORT, 'fence receipt immutable'); END",
+    "CREATE TRIGGER pp_v236_fence_delete BEFORE DELETE ON pp_fence_receipt_v236 "
+    "BEGIN SELECT RAISE(ABORT, 'fence receipt immutable'); END",
+    "CREATE TRIGGER pp_v236_fence_insert BEFORE INSERT ON pp_fence_receipt_v236 "
+    "BEGIN SELECT CASE WHEN pp_v236_fence() IS NOT 1 THEN RAISE(ABORT, 'fence receipt fenced') END; END",
+)
+
+
+def _v236_fence_receipt_locked(connection, source_digest, target_digest, *,
+                               initial_generation, initial_digest, final_generation,
+                               registry_id, governance_pins, migration_generation,
+                               migration_digest, epoch_generation, epoch_digest,
+                               fence_generation, fence_digest):
+    if (any(type(g) is not int for g in
+            (initial_generation, migration_generation, epoch_generation, fence_generation, final_generation))
+            or not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= final_generation):
+        return False
+    expected = {sql.split()[2]: sql for sql in _V236_RECEIPT_SQL}
+    objects = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name='pp_fence_receipt_v236' "
+        "OR name GLOB 'pp_v236_fence_*'").fetchall()
+    if dict(objects) != expected:
+        return False
+    rows = connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        return False
+    rid, gen, digest, mg, md, eg, ed, source, target, ka, kb, sa, sb = rows[0]
+    if (rid, gen, digest, mg, md, eg, ed, source, target) != (
+            registry_id, fence_generation, fence_digest, migration_generation,
+            migration_digest, epoch_generation, epoch_digest, source_digest, target_digest):
+        return False
+    if verify_signed_dual_lineage_fence(
+            source, target, digest, md, ed, (sa, sb), (ka, kb),
+            tuple(sorted(governance_pins)), fence_generation=gen,
+            migration_generation=mg, epoch_generation=eg, registry_id=rid) is not True:
+        return False
+    if gen == initial_generation:
+        return digest == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=?", (rid, gen)).fetchone() == (digest,)
+
+
+def audit_triple_migration_lineage(
+    database: str, previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    epoch_schema_digest: bytes, expected_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple, migration_generation: int,
+    migration_digest: bytes, epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes
+) -> bool:
+    """Verify all three durable receipts in one read-only historical snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            return _v236_fence_receipt_locked(
+                connection, epoch_schema_digest, expected_schema_digest,
+                initial_generation=initial_generation, initial_digest=initial_digest,
+                final_generation=expected_final_generation, registry_id=expected_registry_id,
+                governance_pins=governance_pins, migration_generation=migration_generation,
+                migration_digest=migration_digest, epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest, fence_generation=fence_generation,
+                fence_digest=fence_digest) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def migrate_with_signed_fence_receipt(
+    database: str, epoch_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_signatures: tuple, fence_keys: tuple
+) -> bool:
+    """Atomically rotate fence and store the signed third receipt."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_dual_lineage_fence(
+                epoch_schema_digest, successor_schema_digest, expected_final_digest,
+                migration_digest, epoch_digest, fence_signatures, fence_keys, governance_pins,
+                fence_generation=expected_final_generation, migration_generation=migration_generation,
+                epoch_generation=epoch_generation, registry_id=expected_registry_id) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall())
+
+            if _v230_schema_locked(connection, epoch_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V230_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V234_FENCE_SQL + _V236_RECEIPT_SQL:
+                connection.execute(sql)
+            if _v234_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            pairs = sorted(zip(governance_pins, fence_keys, fence_signatures))
+            connection.create_function("pp_v236_fence", 0, lambda: 1)
+            connection.execute(
+                "INSERT INTO pp_fence_receipt_v236 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, expected_final_generation, expected_final_digest,
+                 migration_generation, migration_digest, epoch_generation, epoch_digest,
+                 epoch_schema_digest, successor_schema_digest,
+                 pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, successor_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=expected_final_generation,
+                    fence_digest=expected_final_digest) is not True:
+                return False
+            if (_v234_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True
+                    or history_valid() is not True or receipts() != before):
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v237: mandatory triple lineage reader and writer.
+def verify_triple_lineage_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes
+) -> bool:
+    """Require all three durable signed receipts in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= expected_generation:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_triple_lineage_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes
+) -> bool:
+    """Require all three durable receipts before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v234_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v234_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v238: rotate triple-lineage writer capability.
+_V238_FENCE_SQL = tuple(sql.replace("pp_v234_", "pp_v238_") for sql in _V234_FENCE_SQL)
+
+
+def _v238_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V238_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v223_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def migrate_triple_lineage_writer_fence(
+    database: str, fence_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes
+) -> bool:
+    """Explicit compatibility migration with exact triple receipt preservation."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall())
+
+            if _v234_schema_locked(connection, fence_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V234_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V238_FENCE_SQL:
+                connection.execute(sql)
+            if _v238_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_triple_lineage_fenced_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes
+) -> bool:
+    """Require all three durable receipts before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v238_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v239: signed succession of the triple-lineage fence.
+def verify_signed_triple_lineage_fence(
+    source_digest: bytes, target_digest: bytes, checkpoint_digest: bytes,
+    migration_digest: bytes, epoch_digest: bytes, fence_digest: bytes,
+    signatures: tuple, governance_keys: tuple, governance_pins: tuple, *,
+    succession_generation: int, migration_generation: int, epoch_generation: int,
+    fence_generation: int, registry_id: str
+) -> bool:
+    """Verify a signed protocol succession statement, not execution evidence."""
+    try:
+        if (any(type(d) is not bytes or len(d) != 32 for d in
+                (source_digest, target_digest, checkpoint_digest,
+                 migration_digest, epoch_digest, fence_digest))
+                or source_digest == target_digest
+                or any(type(g) is not int for g in
+                       (migration_generation, epoch_generation, fence_generation, succession_generation))
+                or not 1 <= migration_generation <= epoch_generation <= fence_generation <= succession_generation <= 2**63 - 1
+                or type(registry_id) is not str
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", registry_id) is None
+                or any(type(v) is not tuple or len(v) != 2 for v in
+                       (signatures, governance_keys, governance_pins))):
+            return False
+        for sig, key, pin in zip(signatures, governance_keys, governance_pins):
+            if (type(sig) is not bytes or len(sig) != 64
+                    or type(key) is not bytes or len(key) != 32
+                    or verify_external_integrity_evidence(key, pin, max_bytes=32) is not True):
+                return False
+        if governance_keys[0] == governance_keys[1] or governance_pins[0] == governance_pins[1]:
+            return False
+        record = {"schema": "palaco-pp-triple-lineage-fence-v1",
+                  "source_fence": 234, "target_fence": 238, "registry_id": registry_id,
+                  "generation": succession_generation, "checkpoint_sha256": checkpoint_digest.hex(),
+                  "migration_generation": migration_generation, "migration_sha256": migration_digest.hex(),
+                  "epoch_generation": epoch_generation, "epoch_sha256": epoch_digest.hex(),
+                  "fence_generation": fence_generation, "fence_sha256": fence_digest.hex(),
+                  "source_schema_sha256": source_digest.hex(), "target_schema_sha256": target_digest.hex(),
+                  "governance_sha256": sorted(p.hex() for p in governance_pins), "threshold": 2}
+        message = b"PALACO-PP:TRIPLE-LINEAGE-FENCE:v1\x00" + json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False).encode("ascii")
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        return all(Ed25519PublicKey.from_public_bytes(key).verify(sig, message) is None
+                   for sig, key in zip(signatures, governance_keys))
+    except Exception:
+        return False
+
+
+def verify_triple_fence_succession_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    succession_signatures: tuple, succession_keys: tuple
+) -> bool:
+    """Require all three durable signed receipts in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= expected_generation:
+            return False
+        if verify_signed_triple_lineage_fence(
+                fence_schema_digest, expected_schema_digest, succession_digest,
+                migration_digest, epoch_digest, fence_digest,
+                succession_signatures, succession_keys, governance_pins,
+                succession_generation=succession_generation,
+                migration_generation=migration_generation, epoch_generation=epoch_generation,
+                fence_generation=fence_generation, registry_id=expected_registry_id) is not True:
+            return False
+        if not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= succession_generation <= expected_generation:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if succession_generation == initial_generation:
+                if succession_digest != initial_digest:
+                    return False
+            elif connection.execute(
+                    "SELECT successor_digest FROM pp_governance_journal_v219 "
+                    "WHERE registry_id=? AND generation=?",
+                    (expected_registry_id, succession_generation)).fetchone() != (succession_digest,):
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v240: durable fourth signed migration receipt.
+_V240_RECEIPT_SQL = (
+    "CREATE TABLE pp_succession_receipt_v240 (registry_id TEXT PRIMARY KEY, "
+    "generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, "
+    "migration_generation INTEGER NOT NULL, migration_digest BLOB NOT NULL, "
+    "epoch_generation INTEGER NOT NULL, epoch_digest BLOB NOT NULL, "
+    "fence_generation INTEGER NOT NULL, fence_digest BLOB NOT NULL, "
+    "source_schema BLOB NOT NULL, target_schema BLOB NOT NULL, "
+    "key_a BLOB NOT NULL, key_b BLOB NOT NULL, signature_a BLOB NOT NULL, signature_b BLOB NOT NULL)",
+    "CREATE TRIGGER pp_v240_succession_update BEFORE UPDATE ON pp_succession_receipt_v240 "
+    "BEGIN SELECT RAISE(ABORT, 'succession receipt immutable'); END",
+    "CREATE TRIGGER pp_v240_succession_delete BEFORE DELETE ON pp_succession_receipt_v240 "
+    "BEGIN SELECT RAISE(ABORT, 'succession receipt immutable'); END",
+    "CREATE TRIGGER pp_v240_succession_insert BEFORE INSERT ON pp_succession_receipt_v240 "
+    "BEGIN SELECT CASE WHEN pp_v240_succession() IS NOT 1 THEN RAISE(ABORT, 'succession receipt fenced') END; END",
+)
+
+
+def _v240_succession_receipt_locked(connection, source_digest, target_digest, *,
+                                    initial_generation, initial_digest, final_generation,
+                                    registry_id, governance_pins, migration_generation,
+                                    migration_digest, epoch_generation, epoch_digest,
+                                    fence_generation, fence_digest, succession_generation,
+                                    succession_digest):
+    if (any(type(g) is not int for g in
+            (initial_generation, migration_generation, epoch_generation, fence_generation,
+             succession_generation, final_generation))
+            or not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= succession_generation <= final_generation):
+        return False
+    expected = {sql.split()[2]: sql for sql in _V240_RECEIPT_SQL}
+    objects = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name='pp_succession_receipt_v240' "
+        "OR name GLOB 'pp_v240_succession_*'").fetchall()
+    if dict(objects) != expected:
+        return False
+    rows = connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        return False
+    rid, gen, digest, mg, md, eg, ed, fg, fd, source, target, ka, kb, sa, sb = rows[0]
+    if (rid, gen, digest, mg, md, eg, ed, fg, fd, source, target) != (
+            registry_id, succession_generation, succession_digest, migration_generation,
+            migration_digest, epoch_generation, epoch_digest, fence_generation, fence_digest,
+            source_digest, target_digest):
+        return False
+    if verify_signed_triple_lineage_fence(
+            source, target, digest, md, ed, fd, (sa, sb), (ka, kb),
+            tuple(sorted(governance_pins)), succession_generation=gen,
+            migration_generation=mg, epoch_generation=eg, fence_generation=fg,
+            registry_id=rid) is not True:
+        return False
+    if gen == initial_generation:
+        return digest == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=?", (rid, gen)).fetchone() == (digest,)
+
+
+def audit_quadruple_migration_lineage(
+    database: str, previous_schema_digest: bytes, receipt_schema_digest: bytes,
+    epoch_schema_digest: bytes, fence_schema_digest: bytes, expected_schema_digest: bytes, *,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple, migration_generation: int,
+    migration_digest: bytes, epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes
+) -> bool:
+    """Verify all four durable receipts in one read-only historical snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                connection, epoch_schema_digest, fence_schema_digest,
+                initial_generation=initial_generation, initial_digest=initial_digest,
+                final_generation=expected_final_generation, registry_id=expected_registry_id,
+                governance_pins=governance_pins, migration_generation=migration_generation,
+                migration_digest=migration_digest, epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest, fence_generation=fence_generation,
+                fence_digest=fence_digest) is not True:
+                return False
+            return _v240_succession_receipt_locked(
+                connection, fence_schema_digest, expected_schema_digest,
+                initial_generation=initial_generation, initial_digest=initial_digest,
+                final_generation=expected_final_generation, registry_id=expected_registry_id,
+                governance_pins=governance_pins, migration_generation=migration_generation,
+                migration_digest=migration_digest, epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest, fence_generation=fence_generation,
+                fence_digest=fence_digest, succession_generation=succession_generation,
+                succession_digest=succession_digest) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def migrate_with_signed_succession_receipt(
+    database: str, fence_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_signatures: tuple, succession_keys: tuple
+) -> bool:
+    """Atomically rotate fence and store the signed fourth receipt."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_signed_triple_lineage_fence(
+                fence_schema_digest, successor_schema_digest, expected_final_digest,
+                migration_digest, epoch_digest, fence_digest,
+                succession_signatures, succession_keys, governance_pins,
+                succession_generation=expected_final_generation,
+                migration_generation=migration_generation, epoch_generation=epoch_generation,
+                fence_generation=fence_generation, registry_id=expected_registry_id) is not True:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall())
+
+            if _v234_schema_locked(connection, fence_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V234_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V238_FENCE_SQL + _V240_RECEIPT_SQL:
+                connection.execute(sql)
+            if _v238_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            pairs = sorted(zip(governance_pins, succession_keys, succession_signatures))
+            connection.create_function("pp_v240_succession", 0, lambda: 1)
+            connection.execute(
+                "INSERT INTO pp_succession_receipt_v240 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, expected_final_generation, expected_final_digest,
+                 migration_generation, migration_digest, epoch_generation, epoch_digest,
+                 fence_generation, fence_digest, fence_schema_digest, successor_schema_digest,
+                 pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, successor_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=expected_final_generation,
+                    succession_digest=expected_final_digest) is not True:
+                return False
+            if (_v238_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True
+                    or history_valid() is not True or receipts() != before):
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v241: mandatory quadruple lineage reader and writer.
+def verify_quadruple_lineage_external_evidence(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    registry: bytes, expected_registry_digest: bytes,
+    artifact: bytes, manifest: bytes, expected_manifest_digest: bytes,
+    signature: bytes, public_key: bytes, *, initial_generation: int,
+    expected_generation: int, expected_registry_id: str, governance_pins: tuple,
+    expected_revision: str, expected_purpose: str, expected_artifact_id: str,
+    expected_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes, migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes
+) -> bool:
+    """Require all four durable signed receipts in one read snapshot."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if (type(initial_generation) is not int or type(expected_generation) is not int
+                or not initial_generation <= migration_generation <= epoch_generation <= expected_generation):
+            return False
+        if verify_external_integrity_evidence(
+                registry, expected_registry_digest, max_bytes=65536) is not True:
+            return False
+        if not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= expected_generation:
+            return False
+        if not initial_generation <= migration_generation <= epoch_generation <= fence_generation <= succession_generation <= expected_generation:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_generation,
+                                  expected_registry_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            return verify_registered_external_evidence(
+                artifact, manifest, expected_manifest_digest, signature, public_key,
+                registry, expected_registry_digest, expected_generation=expected_generation,
+                expected_revision=expected_revision, expected_purpose=expected_purpose,
+                expected_artifact_id=expected_artifact_id) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_quadruple_lineage_governance_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes
+) -> bool:
+    """Require all four durable receipts before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v238_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v238_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, expected_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v242: rotate quadruple-lineage writer capability.
+_V242_FENCE_SQL = tuple(sql.replace("pp_v238_", "pp_v242_") for sql in _V238_FENCE_SQL)
+
+
+def _v242_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V242_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' OR name GLOB 'pp_v242_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                (_v247_storage_schema_manifest(connection)
+                 if connection.execute("SELECT 1 FROM main.sqlite_schema WHERE name='pp_fifth_receipt_v244' AND type='table'").fetchone()
+                 else _v223_storage_schema_manifest(connection)), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def migrate_quadruple_lineage_writer_fence(
+    database: str, succession_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    fence_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes
+) -> bool:
+    """Explicit compatibility migration with exact quadruple receipt preservation."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True
+                    and _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall())
+
+            if _v238_schema_locked(connection, succession_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V238_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V242_FENCE_SQL:
+                connection.execute(sql)
+            if _v242_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v244: atomic fifth signed receipt, experimental draft path.
+def migrate_with_signed_fifth_lineage_receipt(
+    database: str, succession_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    fence_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_keys: tuple, fifth_signatures: tuple
+) -> bool:
+    """Atomic fence rotation and signed statement persistence; not authorization."""
+    try:
+        from pp_v243_signed_fence import succession_message, verify_signed_quadruple_lineage_fence
+        args = (expected_registry_id, expected_final_generation, expected_final_digest,
+                succession_schema_digest, successor_schema_digest,
+                ((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                 (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins)
+        if verify_signed_quadruple_lineage_fence(*args, fifth_keys, fifth_signatures) is not True:
+            return False
+        message = succession_message(*args)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True
+                    and _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall())
+
+            if _v238_schema_locked(connection, succession_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V238_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V242_FENCE_SQL:
+                connection.execute(sql)
+            connection.execute("CREATE TABLE pp_fifth_receipt_v244 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)")
+            connection.execute("CREATE TRIGGER pp_fifth_v244_no_update BEFORE UPDATE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END")
+            connection.execute("CREATE TRIGGER pp_fifth_v244_no_delete BEFORE DELETE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END")
+            expected = (1, message, *fifth_keys, *fifth_signatures)
+            connection.execute("INSERT INTO pp_fifth_receipt_v244 VALUES (?,?,?,?,?,?)", expected)
+            if connection.execute("SELECT * FROM pp_fifth_receipt_v244 LIMIT 2").fetchall() != [expected]:
+                return False
+            if _v242_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_quadruple_lineage_fenced_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes
+) -> bool:
+    """Require all four durable receipts before and after the atomic write."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            # v246: the four-receipt interface must never write a five-receipt store.
+            if connection.execute(
+                    "SELECT 1 FROM main.sqlite_schema WHERE name='pp_fifth_receipt_v244' COLLATE NOCASE LIMIT 1"
+                    ).fetchone() is not None:
+                return False
+            if _v242_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v242_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v242_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v245: fifth receipt verification on the caller's locked connection.
+def _v245_fifth_receipt_locked(connection, *, registry_id, fifth_generation,
+                               fifth_digest, succession_schema_digest,
+                               fifth_schema_digest, lineage, governance_pins):
+    from pp_v243_signed_fence import succession_message, verify_signed_quadruple_lineage_fence
+    args = (registry_id, fifth_generation, fifth_digest, succession_schema_digest,
+            fifth_schema_digest, lineage, governance_pins)
+    rows = connection.execute("SELECT * FROM pp_fifth_receipt_v244 LIMIT 2").fetchall()
+    if len(rows) != 1 or len(rows[0]) != 6:
+        return None
+    row = rows[0]
+    if row[0] != 1 or row[1] != succession_message(*args):
+        return None
+    if verify_signed_quadruple_lineage_fence(*args, tuple(row[2:4]), tuple(row[4:6])) is not True:
+        return None
+    return row
+
+def advance_quintuple_lineage_fenced_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes
+) -> bool:
+    """Require five durable receipts on the same locked connection; draft only."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v242_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= previous_generation:
+                return False
+            if fifth_schema_digest != expected_schema_digest:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=expected_governance_digests)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, fifth_generation,
+                                  fifth_digest, expected_governance_digests) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v242_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v242_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            if _v245_fifth_receipt_locked(connection, **fifth_args) != fifth_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+# v248: independent compatibility fence for fresh five-receipt migrations.
+_V248_FENCE_SQL = tuple(sql.replace('pp_v242_', 'pp_v248_') for sql in _V242_FENCE_SQL)
+
+def _v248_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V248_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                (_v247_storage_schema_manifest(connection)
+                 if connection.execute("SELECT 1 FROM main.sqlite_schema WHERE name='pp_fifth_receipt_v244' AND type='table'").fetchone()
+                 else _v223_storage_schema_manifest(connection)), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def migrate_v248_with_signed_fifth_lineage_receipt(
+    database: str, succession_schema_digest: bytes, successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    fence_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_keys: tuple, fifth_signatures: tuple
+) -> bool:
+    """Atomic fence rotation and signed statement persistence; not authorization."""
+    try:
+        from pp_v243_signed_fence import succession_message, verify_signed_quadruple_lineage_fence
+        args = (expected_registry_id, expected_final_generation, expected_final_digest,
+                succession_schema_digest, successor_schema_digest,
+                ((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                 (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins)
+        if verify_signed_quadruple_lineage_fence(*args, fifth_keys, fifth_signatures) is not True:
+            return False
+        message = succession_message(*args)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True
+                    and _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall())
+
+            if _v238_schema_locked(connection, succession_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            before = receipts()
+            for sql in _V238_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V248_FENCE_SQL:
+                connection.execute(sql)
+            connection.execute("CREATE TABLE pp_fifth_receipt_v244 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)")
+            connection.execute("CREATE TRIGGER pp_fifth_v244_no_update BEFORE UPDATE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END")
+            connection.execute("CREATE TRIGGER pp_fifth_v244_no_delete BEFORE DELETE ON pp_fifth_receipt_v244 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END")
+            expected = (1, message, *fifth_keys, *fifth_signatures)
+            connection.execute("INSERT INTO pp_fifth_receipt_v244 VALUES (?,?,?,?,?,?)", expected)
+            if connection.execute("SELECT * FROM pp_fifth_receipt_v244 LIMIT 2").fetchall() != [expected]:
+                return False
+            if _v248_schema_locked(connection, successor_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True or receipts() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+# v250: separate six-receipt catalog; historical manifests remain unchanged.
+def _v250_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 39").fetchall()
+    if not 1 <= len(rows) <= 38:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+_V250_RECEIPT_SQL = (
+    "CREATE TABLE pp_sixth_receipt_v250 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_sixth_v250_no_update BEFORE UPDATE ON pp_sixth_receipt_v250 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_sixth_v250_no_delete BEFORE DELETE ON pp_sixth_receipt_v250 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+)
+
+
+def migrate_v250_with_signed_sixth_lineage_receipt(
+    database: str, succession_schema_digest: bytes, fifth_schema_digest: bytes,
+    successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    fence_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_keys: tuple, sixth_signatures: tuple
+) -> bool:
+    """Rotate a legacy fifth-receipt store atomically; never grant authorization."""
+    try:
+        from pp_v249_signed_fence import succession_message, verify_signed_quintuple_lineage_fence
+        if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= expected_final_generation:
+            return False
+        lineage = ((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                   (fence_generation, fence_digest), (succession_generation, succession_digest))
+        args = (expected_registry_id, expected_final_generation, expected_final_digest,
+                fifth_schema_digest, successor_schema_digest,
+                lineage + ((fifth_generation, fifth_receipt_digest),), governance_pins)
+        if verify_signed_quintuple_lineage_fence(*args, sixth_keys, sixth_signatures) is not True:
+            return False
+        message = succession_message(*args)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True
+                    and _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall())
+
+
+            def fifth():
+                return _v245_fifth_receipt_locked(
+                    connection, registry_id=expected_registry_id,
+                    fifth_generation=fifth_generation, fifth_digest=fifth_digest,
+                    succession_schema_digest=succession_schema_digest,
+                    fifth_schema_digest=fifth_schema_digest, lineage=lineage,
+                    governance_pins=governance_pins)
+
+            if _v242_schema_locked(connection, fifth_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, fifth_generation,
+                                  fifth_digest, governance_pins) is not True:
+                return False
+            before = receipts()
+            fifth_before = fifth()
+            if fifth_before is None:
+                return False
+            # Bind the complete stored statement, both keys and both signatures,
+            # not merely the checkpoint digest. Canonical field lengths are explicit.
+            encoded = b"PALACO-PP:FIFTH-RECEIPT-ROW:v1\x00"
+            for field in fifth_before[1:]:
+                if type(field) is not bytes:
+                    return False
+                encoded += len(field).to_bytes(4, "big") + field
+            if hashlib.sha256(encoded).digest() != fifth_receipt_digest:
+                return False
+            for sql in _V242_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V248_FENCE_SQL + _V250_RECEIPT_SQL:
+                connection.execute(sql)
+            expected = (1, message, *sixth_keys, *sixth_signatures)
+            connection.execute("INSERT INTO pp_sixth_receipt_v250 VALUES (?,?,?,?,?,?)", expected)
+            if verify_external_integrity_evidence(
+                    _v250_storage_schema_manifest(connection), successor_schema_digest,
+                    max_bytes=65536) is not True:
+                return False
+            if connection.execute("SELECT * FROM pp_sixth_receipt_v250 LIMIT 2").fetchall() != [expected]:
+                return False
+            if history_valid() is not True or receipts() != before or fifth() != fifth_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+def advance_v248_quintuple_lineage_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes
+) -> bool:
+    """Require five durable receipts on the same locked connection; draft only."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v248_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= previous_generation:
+                return False
+            if fifth_schema_digest != expected_schema_digest:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=expected_governance_digests)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, fifth_generation,
+                                  fifth_digest, expected_governance_digests) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v248_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v248_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            if _v245_fifth_receipt_locked(connection, **fifth_args) != fifth_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v251: six-receipt writer. No operational authorization.
+def _v251_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V248_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v250_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+def _v251_sixth_receipt_locked(connection, args, fifth_row, fifth_receipt_digest):
+    from pp_v249_signed_fence import succession_message, verify_signed_quintuple_lineage_fence
+    if type(fifth_row) is not tuple or len(fifth_row) != 6 or fifth_row[0] != 1:
+        return None
+    encoded = b"PALACO-PP:FIFTH-RECEIPT-ROW:v1\x00"
+    for field in fifth_row[1:]:
+        if type(field) is not bytes:
+            return None
+        encoded += len(field).to_bytes(4, "big") + field
+    if hashlib.sha256(encoded).digest() != fifth_receipt_digest:
+        return None
+    rows = connection.execute("SELECT * FROM pp_sixth_receipt_v250 LIMIT 2").fetchall()
+    if len(rows) != 1 or len(rows[0]) != 6:
+        return None
+    row = rows[0]
+    if row[0] != 1 or row[1] != succession_message(*args):
+        return None
+    if verify_signed_quintuple_lineage_fence(*args, tuple(row[2:4]), tuple(row[4:6])) is not True:
+        return None
+    return row
+
+def advance_v251_sextuple_lineage_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes
+) -> bool:
+    """Require six durable receipts on the same locked connection; draft only."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v251_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= previous_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= previous_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=expected_governance_digests)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, fifth_generation,
+                                  fifth_digest, expected_governance_digests) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, expected_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          expected_governance_digests)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, sixth_generation,
+                                  sixth_digest, expected_governance_digests) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v248_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v251_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            if _v245_fifth_receipt_locked(connection, **fifth_args) != fifth_before:
+                return False
+            if _v251_sixth_receipt_locked(connection, sixth_args,
+                                          _v245_fifth_receipt_locked(connection, **fifth_args),
+                                          fifth_receipt_digest) != sixth_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+# v253: historical anchors checked against an authenticated full journal replay.
+def advance_v253_sextuple_lineage_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes
+) -> bool:
+    """Require six durable receipts on the same locked connection; draft only."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v251_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= previous_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= previous_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=expected_governance_digests)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, expected_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          expected_governance_digests)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v248_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v251_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            if _v245_fifth_receipt_locked(connection, **fifth_args) != fifth_before:
+                return False
+            if _v251_sixth_receipt_locked(connection, sixth_args,
+                                          _v245_fifth_receipt_locked(connection, **fifth_args),
+                                          fifth_receipt_digest) != sixth_before:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+# v254: isolated capability for new six-receipt migrations; no authorization.
+_V254_FENCE_SQL = tuple(sql.replace('pp_v248_', 'pp_v254_') for sql in _V248_FENCE_SQL)
+
+def _v254_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V254_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*' OR name GLOB 'pp_v254_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v250_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+def migrate_v254_with_signed_sixth_lineage_receipt(
+    database: str, succession_schema_digest: bytes, fifth_schema_digest: bytes,
+    successor_schema_digest: bytes, *,
+    previous_schema_digest: bytes, receipt_schema_digest: bytes, epoch_schema_digest: bytes,
+    fence_schema_digest: bytes,
+    initial_registry: bytes, initial_digest: bytes, initial_generation: int,
+    expected_final_generation: int, expected_final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_keys: tuple, sixth_signatures: tuple
+) -> bool:
+    """Rotate a legacy fifth-receipt store atomically; never grant authorization."""
+    try:
+        from pp_v249_signed_fence import succession_message, verify_signed_quintuple_lineage_fence
+        if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= expected_final_generation:
+            return False
+        lineage = ((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                   (fence_generation, fence_digest), (succession_generation, succession_digest))
+        args = (expected_registry_id, expected_final_generation, expected_final_digest,
+                fifth_schema_digest, successor_schema_digest,
+                lineage + ((fifth_generation, fifth_receipt_digest),), governance_pins)
+        if verify_signed_quintuple_lineage_fence(*args, sixth_keys, sixth_signatures) is not True:
+            return False
+        message = succession_message(*args)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def history_valid():
+                return (
+                    _v222_audit_locked(
+                        connection, expected_registry_id, initial_registry, initial_digest,
+                        initial_generation, expected_final_generation, expected_final_digest,
+                        governance_pins) is True
+                    and _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest) is True
+                    and _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest) is True
+                    and _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is True
+                    and _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=expected_final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is True)
+
+            def receipts():
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall())
+
+
+            def fifth():
+                return _v245_fifth_receipt_locked(
+                    connection, registry_id=expected_registry_id,
+                    fifth_generation=fifth_generation, fifth_digest=fifth_digest,
+                    succession_schema_digest=succession_schema_digest,
+                    fifth_schema_digest=fifth_schema_digest, lineage=lineage,
+                    governance_pins=governance_pins)
+
+            if _v242_schema_locked(connection, fifth_schema_digest, expected_registry_id) is not True:
+                return False
+            if history_valid() is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, fifth_generation,
+                                  fifth_digest, governance_pins) is not True:
+                return False
+            before = receipts()
+            fifth_before = fifth()
+            if fifth_before is None:
+                return False
+            # Bind the complete stored statement, both keys and both signatures,
+            # not merely the checkpoint digest. Canonical field lengths are explicit.
+            encoded = b"PALACO-PP:FIFTH-RECEIPT-ROW:v1\x00"
+            for field in fifth_before[1:]:
+                if type(field) is not bytes:
+                    return False
+                encoded += len(field).to_bytes(4, "big") + field
+            if hashlib.sha256(encoded).digest() != fifth_receipt_digest:
+                return False
+            for sql in _V242_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V254_FENCE_SQL + _V250_RECEIPT_SQL:
+                connection.execute(sql)
+            expected = (1, message, *sixth_keys, *sixth_signatures)
+            connection.execute("INSERT INTO pp_sixth_receipt_v250 VALUES (?,?,?,?,?,?)", expected)
+            if verify_external_integrity_evidence(
+                    _v250_storage_schema_manifest(connection), successor_schema_digest,
+                    max_bytes=65536) is not True:
+                return False
+            if connection.execute("SELECT * FROM pp_sixth_receipt_v250 LIMIT 2").fetchall() != [expected]:
+                return False
+            if history_valid() is not True or receipts() != before or fifth() != fifth_before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+def advance_v254_sextuple_lineage_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes
+) -> bool:
+    """Require six durable receipts on the same locked connection; draft only."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v254_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, previous_generation,
+                                  previous_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=previous_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=previous_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= previous_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= previous_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=expected_governance_digests)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, expected_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          expected_governance_digests)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+            succession_before = connection.execute(
+                "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall()
+            fence_before = connection.execute(
+                "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall()
+            epoch_before = connection.execute(
+                "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall()
+            receipt_before = connection.execute(
+                "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall()
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, successor_generation,
+                                  successor_digest, expected_governance_digests) is not True:
+                return False
+            if _v254_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=successor_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall() != receipt_before:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall() != epoch_before:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall() != fence_before:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=successor_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if connection.execute(
+                    "SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall() != succession_before:
+                return False
+            if _v245_fifth_receipt_locked(connection, **fifth_args) != fifth_before:
+                return False
+            if _v251_sixth_receipt_locked(connection, sixth_args,
+                                          _v245_fifth_receipt_locked(connection, **fifth_args),
+                                          fifth_receipt_digest) != sixth_before:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+def verify_v254_sextuple_lineage_snapshot(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes
+) -> bool:
+    """Read-only authenticated snapshot; never grants authorization."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            if _v254_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, final_generation,
+                                  final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=governance_pins)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, expected_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          governance_pins)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+# v258: read-only verification of the signed v256 successor catalog.
+def _v258_schema_locked(connection, expected_schema_digest, registry_id):
+    expected = {sql.split()[2]: sql for sql in _V254_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*' OR name GLOB 'pp_v254_*')").fetchall()
+    return (dict(rows) == expected
+            and verify_external_integrity_evidence(
+                _v256_storage_schema_manifest(connection), expected_schema_digest,
+                max_bytes=65536) is True
+            and connection.execute(
+                "SELECT registry_id FROM pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+def _v258_seventh_receipt_locked(connection, args):
+    from pp_v255_signed_fence import succession_message, verify_signed_sextuple_lineage_fence
+    # v259: validate storage types and lengths before materializing BLOBs.
+    shape = connection.execute(
+        "SELECT singleton,typeof(statement),length(statement),"
+        "typeof(key1),length(key1),typeof(key2),length(key2),"
+        "typeof(signature1),length(signature1),typeof(signature2),length(signature2) "
+        "FROM main.pp_seventh_receipt_v256 LIMIT 2").fetchall()
+    if len(shape) != 1 or len(shape[0]) != 11:
+        return None
+    expected_statement = succession_message(*args)
+    if type(expected_statement) is not bytes or not 1 <= len(expected_statement) <= 65536:
+        return None
+    if shape[0] != (1, "blob", len(expected_statement), "blob", 32,
+                    "blob", 32, "blob", 64, "blob", 64):
+        return None
+    rows = connection.execute(
+        "SELECT * FROM main.pp_seventh_receipt_v256 WHERE singleton=1 "
+        "AND typeof(statement)='blob' AND length(statement)=? "
+        "AND typeof(key1)='blob' AND length(key1)=32 "
+        "AND typeof(key2)='blob' AND length(key2)=32 "
+        "AND typeof(signature1)='blob' AND length(signature1)=64 "
+        "AND typeof(signature2)='blob' AND length(signature2)=64 LIMIT 2",
+        (len(expected_statement),)).fetchall()
+    if len(rows) != 1 or type(rows[0]) is not tuple or len(rows[0]) != 6:
+        return None
+    row = rows[0]
+    if (type(row[0]) is not int or row[0] != 1
+            or any(type(field) is not bytes for field in row[1:])
+            or tuple(map(len, row[1:])) != (len(expected_statement), 32, 32, 64, 64)
+            or row[1] != expected_statement):
+        return None
+    if verify_signed_sextuple_lineage_fence(*args, tuple(row[2:4]), tuple(row[4:6])) is not True:
+        return None
+    return row
+
+
+def verify_v258_septuple_lineage_snapshot(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes
+) -> bool:
+    """Read-only authenticated snapshot; never grants authorization."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v258_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, final_generation,
+                                  final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=governance_pins)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, sixth_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          governance_pins)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+
+            if type(seventh_generation) is not int or not sixth_generation <= seventh_generation <= final_generation:
+                return False
+            if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, seventh_generation, seventh_digest) is not True:
+                return False
+            seventh_args = (expected_registry_id, seventh_generation, seventh_digest,
+                            sixth_schema_digest, expected_schema_digest,
+                            fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),
+                                                   (sixth_generation, sixth_receipt_digest)),
+                            governance_pins)
+            if _v258_seventh_receipt_locked(connection, seventh_args) is None:
+                return False
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+
+def _v252_historical_anchor_locked(connection, registry_id, initial_generation,
+                                   initial_digest, generation, digest):
+    """Locate a historical anchor only after complete authenticated replay."""
+    if type(generation) is not int or generation < initial_generation:
+        return False
+    if type(digest) is not bytes or len(digest) != 32:
+        return False
+    if generation == initial_generation:
+        return digest == initial_digest
+    return connection.execute(
+        "SELECT successor_digest FROM pp_governance_journal_v219 "
+        "WHERE registry_id=? AND generation=? LIMIT 2", (registry_id, generation)
+    ).fetchall() == [(digest,)]
+
+
+def verify_v252_sextuple_lineage_snapshot(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes
+) -> bool:
+    """Read-only authenticated snapshot; never grants authorization."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            if _v251_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, final_generation,
+                                  final_digest, governance_pins) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=governance_pins,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=final_generation, registry_id=expected_registry_id,
+                    governance_pins=governance_pins, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=governance_pins)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, fifth_generation, fifth_digest) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, expected_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          governance_pins)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                 initial_digest, sixth_generation, sixth_digest) is not True:
+                return False
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+# v256: distinct catalog for seven durable receipt layers.
+def _v256_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 42").fetchall()
+    if not 1 <= len(rows) <= 41:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+_V256_RECEIPT_SQL = (
+    "CREATE TABLE pp_seventh_receipt_v256 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_seventh_v256_no_update BEFORE UPDATE ON pp_seventh_receipt_v256 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_seventh_v256_no_delete BEFORE DELETE ON pp_seventh_receipt_v256 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+)
+
+
+# Candidate only: installation requires an authenticated schema transition.
+_V257_SEVENTH_INSERT_GUARD_SQL = (
+    "CREATE TRIGGER pp_seventh_v257_no_replace BEFORE INSERT ON pp_seventh_receipt_v256 "
+    "WHEN EXISTS (SELECT 1 FROM pp_seventh_receipt_v256) "
+    "BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END"
+)
+
+
+def _v256_sixth_row_digest(row):
+    if type(row) is not tuple or len(row) != 6 or row[0] != 1:
+        raise ValueError("sixth receipt row")
+    encoded = b"PALACO-PP:SIXTH-RECEIPT-ROW:v1\x00"
+    for field in row[1:]:
+        if type(field) is not bytes:
+            raise ValueError("sixth receipt field")
+        encoded += len(field).to_bytes(4, "big") + field
+    return hashlib.sha256(encoded).digest()
+
+
+def migrate_v256_with_signed_seventh_lineage_receipt(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    sixth_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_receipt_digest: bytes, successor_schema_digest: bytes,
+    seventh_keys: tuple, seventh_signatures: tuple
+) -> bool:
+    """Atomically rotate an existing six-receipt store; no authorization."""
+    try:
+        from pp_v255_signed_fence import succession_message, verify_signed_sextuple_lineage_fence
+        lineage = ((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                   (fence_generation, fence_digest), (succession_generation, succession_digest),
+                   (fifth_generation, fifth_receipt_digest), (sixth_generation, sixth_receipt_digest))
+        args = (expected_registry_id, final_generation, final_digest,
+                sixth_schema_digest, successor_schema_digest, lineage, governance_pins)
+        if verify_signed_sextuple_lineage_fence(*args, seventh_keys, seventh_signatures) is not True:
+            return False
+        message = succession_message(*args)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def verified_history():
+                if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                      initial_digest, initial_generation, final_generation,
+                                      final_digest, governance_pins) is not True:
+                    return False
+                if _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                    return False
+                if _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest,
+                        epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                    return False
+                if _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is not True:
+                    return False
+                if _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is not True:
+                    return False
+                if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                    return False
+                if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                    return False
+                fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                    fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                    fifth_schema_digest=fifth_schema_digest,
+                    lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                             (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                    governance_pins=governance_pins)
+                fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+                if fifth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, fifth_generation, fifth_digest) is not True:
+                    return False
+                sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                              fifth_schema_digest, sixth_schema_digest,
+                              fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                              governance_pins)
+                sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                        fifth_receipt_digest)
+                if sixth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, sixth_generation, sixth_digest) is not True:
+                    return False
+                if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+                    return False
+                return (connection.execute("SELECT * FROM pp_protocol_migration_v227 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_epoch_receipt_v232 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_fence_receipt_v236 LIMIT 2").fetchall(),
+                        connection.execute("SELECT * FROM pp_succession_receipt_v240 LIMIT 2").fetchall(),
+                        fifth_before, sixth_before)
+
+            if _v251_schema_locked(connection, sixth_schema_digest, expected_registry_id) is not True:
+                return False
+            before = verified_history()
+            if before is False:
+                return False
+            for sql in _V248_FENCE_SQL:
+                connection.execute("DROP TRIGGER " + sql.split()[2])
+            for sql in _V254_FENCE_SQL + _V256_RECEIPT_SQL:
+                connection.execute(sql)
+            expected = (1, message, *seventh_keys, *seventh_signatures)
+            connection.execute("INSERT INTO pp_seventh_receipt_v256 VALUES (?,?,?,?,?,?)", expected)
+            if verify_external_integrity_evidence(
+                    _v256_storage_schema_manifest(connection), successor_schema_digest,
+                    max_bytes=65536) is not True:
+                return False
+            if connection.execute("SELECT * FROM pp_seventh_receipt_v256 LIMIT 2").fetchall() != [expected]:
+                return False
+            if verified_history() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+
+# v252: read-only audit of all six receipts in one SQLite snapshot.
+def audit_v252_sextuple_lineage(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, expected_final_generation: int,
+    expected_final_digest: bytes, expected_registry_id: str,
+    expected_governance_digests: tuple, expected_schema_digest: bytes,
+    succession_schema_digest: bytes, fence_schema_digest: bytes,
+    epoch_schema_digest: bytes, receipt_schema_digest: bytes,
+    previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes
+) -> bool:
+    """Verify externally pinned historical evidence; never authorize or mutate."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if any(type(g) is not int for g in (initial_generation, expected_final_generation,
+                migration_generation, epoch_generation, fence_generation,
+                succession_generation, fifth_generation, sixth_generation)):
+            return False
+        if not (1 <= initial_generation <= migration_generation <= epoch_generation
+                <= fence_generation <= succession_generation <= fifth_generation
+                <= sixth_generation <= expected_final_generation <= 2**63 - 1):
+            return False
+        if expected_final_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v251_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, expected_final_generation,
+                                  expected_final_digest, expected_governance_digests) is not True:
+                return False
+            if _v228_receipt_locked(
+                    connection, previous_schema_digest, receipt_schema_digest,
+                    initial_digest=initial_digest, initial_generation=initial_generation,
+                    expected_generation=expected_final_generation, expected_registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                return False
+            if _v232_epoch_receipt_locked(
+                    connection, receipt_schema_digest, epoch_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests,
+                    migration_generation=migration_generation, migration_digest=migration_digest,
+                    epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                return False
+            if _v236_fence_receipt_locked(
+                    connection, epoch_schema_digest, fence_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest) is not True:
+                return False
+            if _v240_succession_receipt_locked(
+                    connection, fence_schema_digest, succession_schema_digest,
+                    initial_generation=initial_generation, initial_digest=initial_digest,
+                    final_generation=expected_final_generation, registry_id=expected_registry_id,
+                    governance_pins=expected_governance_digests, migration_generation=migration_generation,
+                    migration_digest=migration_digest, epoch_generation=epoch_generation,
+                    epoch_digest=epoch_digest, fence_generation=fence_generation,
+                    fence_digest=fence_digest, succession_generation=succession_generation,
+                    succession_digest=succession_digest) is not True:
+                return False
+            if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= expected_final_generation:
+                return False
+            if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= expected_final_generation:
+                return False
+            fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                         (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                governance_pins=expected_governance_digests)
+            fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+            if fifth_before is None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, fifth_generation,
+                                  fifth_digest, expected_governance_digests) is not True:
+                return False
+            sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                          fifth_schema_digest, expected_schema_digest,
+                          fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                          expected_governance_digests)
+            sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                    fifth_receipt_digest)
+            if sixth_before is None:
+                return False
+            if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                  initial_digest, initial_generation, sixth_generation,
+                                  sixth_digest, expected_governance_digests) is not True:
+                return False
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+
+
+
+class TrackingTextTestResult(unittest.TextTestResult):
+    """Record each test actually started by unittest, including repeats."""
+
+    def __init__(self, stream, descriptions, verbosity):
+        super().__init__(stream, descriptions, verbosity)
+        self.started_test_ids: list[str] = []
+        self.started_test_object_ids: list[int] = []
+        self.stopped_test_object_ids: list[int] = []
+        self.stopped_test_ids: list[str] = []
+        self.test_lifecycle_events: list[tuple[str, str]] = []
+        self.test_outcome_events: list[tuple[str, str]] = []
+        self.test_event_trace: list[tuple[str, str]] = []
+
+    def addSuccess(self, test):
+        self.test_outcome_events.append(("success", test.id()))
+        self.test_event_trace.append(("success", test.id()))
+        super().addSuccess(test)
+
+    def addFailure(self, test, err):
+        self.test_outcome_events.append(("failure", test.id()))
+        self.test_event_trace.append(("failure", test.id()))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.test_outcome_events.append(("error", test.id()))
+        self.test_event_trace.append(("error", test.id()))
+        super().addError(test, err)
+
+    def addSkip(self, test, reason):
+        self.test_outcome_events.append(("skip", test.id()))
+        self.test_event_trace.append(("skip", test.id()))
+        super().addSkip(test, reason)
+
+    def addExpectedFailure(self, test, err):
+        self.test_outcome_events.append(("expected_failure", test.id()))
+        self.test_event_trace.append(("expected_failure", test.id()))
+        super().addExpectedFailure(test, err)
+
+    def addUnexpectedSuccess(self, test):
+        self.test_outcome_events.append(("unexpected_success", test.id()))
+        self.test_event_trace.append(("unexpected_success", test.id()))
+        super().addUnexpectedSuccess(test)
+
+    def startTest(self, test):
+        test_id = test.id()
+        self.started_test_ids.append(test_id)
+        self.started_test_object_ids.append(id(test))
+        self.test_lifecycle_events.append(("start", test_id))
+        self.test_event_trace.append(("start", test_id))
+        super().startTest(test)
+
+    def stopTest(self, test):
+        test_id = test.id()
+        self.stopped_test_ids.append(test_id)
+        self.stopped_test_object_ids.append(id(test))
+        self.test_lifecycle_events.append(("stop", test_id))
+        self.test_event_trace.append(("stop", test_id))
+        super().stopTest(test)
+
+
+RESULT_CALLBACK_METHODS = (
+    "__init__", "addSuccess", "addFailure", "addError", "addSkip",
+    "addExpectedFailure", "addUnexpectedSuccess", "startTest", "stopTest",
+)
+
+
+def snapshot_tracking_result_callbacks() -> dict | None:
+    """Pin the methods producing the runner's lifecycle/outcome evidence."""
+    snapshot = {}
+    for name in RESULT_CALLBACK_METHODS:
+        fn = vars(TrackingTextTestResult).get(name)
+        if type(fn) is not type(snapshot_tracking_result_callbacks):
+            return None
+        snapshot[name] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_tracking_result_callback_snapshot(snapshot: object) -> bool:
+    """Reject modified callback functions or replaced executable code."""
+    if type(snapshot) is not dict or set(snapshot) != set(RESULT_CALLBACK_METHODS):
+        return False
+    for name, entry in snapshot.items():
+        if (type(entry) is not tuple or len(entry) != 2
+                or type(entry[0]) is not type(snapshot_tracking_result_callbacks)
+                or type(entry[1]) is not type(snapshot_tracking_result_callbacks.__code__)
+                or vars(TrackingTextTestResult).get(name) is not entry[0]
+                or entry[0].__code__ is not entry[1]):
+            return False
+    return True
+
+
+def verify_tracking_result_instance_bindings(result: object, snapshot: object) -> bool:
+    """Reject per-object overrides of audited result callbacks.
+
+    Require the concrete evidence collector and original bound methods.
+    Class-method code integrity remains covered by the v71 snapshot.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_tracking_result_callback_snapshot(snapshot)):
+        return False
+    try:
+        attributes = vars(result)
+        for name, entry in snapshot.items():
+            if name in attributes:
+                return False
+            resolved = getattr(result, name)
+            if (getattr(resolved, "__self__", None) is not result
+                    or getattr(resolved, "__func__", None) is not entry[0]):
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def snapshot_result_verdict_method() -> tuple | None:
+    """Pin the base unittest result verdict method and its code object."""
+    fn = vars(unittest.TestResult).get("wasSuccessful")
+    if type(fn) is not type(snapshot_result_verdict_method):
+        return None
+    return (fn, fn.__code__)
+
+
+def verify_result_verdict_method(result: object, snapshot: object) -> bool:
+    """Reject swapped code, subclass overrides and instance verdict shadowing."""
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or type(snapshot[0]) is not type(snapshot_result_verdict_method)
+            or type(snapshot[1]) is not type(snapshot_result_verdict_method.__code__)
+            or type(result) is not TrackingTextTestResult):
+        return False
+    try:
+        if ("wasSuccessful" in vars(result)
+                or vars(unittest.TestResult).get("wasSuccessful") is not snapshot[0]
+                or snapshot[0].__code__ is not snapshot[1]
+                or inspect.getattr_static(type(result), "wasSuccessful") is not snapshot[0]):
+            return False
+        bound = getattr(result, "wasSuccessful")
+        return (getattr(bound, "__self__", None) is result
+                and getattr(bound, "__func__", None) is snapshot[0])
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_result_verdict_execution_parameters(snapshot: object) -> bool:
+    """Deny unreviewed changes to unittest's success-verdict call contract.
+
+    This complements the function/code snapshots and instance binding checks
+    without invoking wasSuccessful on an unverified method.
+    """
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or type(snapshot[0]) is not type(verify_result_verdict_execution_parameters)
+            or type(snapshot[1]) is not type(verify_result_verdict_execution_parameters.__code__)):
+        return False
+    try:
+        function = snapshot[0]
+        return (
+            vars(unittest.TestResult).get("wasSuccessful") is function
+            and function.__code__ is snapshot[1]
+            and function.__defaults__ is None
+            and function.__kwdefaults__ is None
+            and function.__closure__ is None
+            and type(vars(function)) is dict
+            and not vars(function)
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_executed_result_verdict_consistency(result: object, snapshot: object) -> bool:
+    """Require the executed result's verdict to match its standard journals.
+
+    This is a separate consistency check, not an authority grant: a boolean
+    success must be exactly consistent with errors, failures and unexpected
+    successes, under the pinned and verified unittest verdict method.
+    """
+    if (not verify_result_verdict_method(result, snapshot)
+            or not verify_result_verdict_execution_parameters(snapshot)):
+        return False
+    try:
+        state = vars(result)
+        names = ("errors", "failures", "unexpectedSuccesses")
+        if any(type(state.get(name)) is not list for name in names):
+            return False
+        expected_success = not any(state[name] for name in names)
+        verdict = result.wasSuccessful()
+        return type(verdict) is bool and verdict is expected_success
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def verify_text_test_runner_configuration(runner: object) -> bool:
+    """Reject unreviewed result collectors and changed runner execution flags.
+
+    Accept only the standard TextTestRunner with the pinned evidence-result
+    class and exact fail-closed execution settings used by this CI runner.
+    """
+    if type(runner) is not unittest.TextTestRunner:
+        return False
+    try:
+        state = vars(runner)
+        return (
+            state.get("resultclass") is TrackingTextTestResult
+            and type(state.get("verbosity")) is int
+            and state["verbosity"] == 2
+            and state.get("failfast") is False
+            and state.get("buffer") is False
+            and state.get("tb_locals") is False
+        )
+    except (TypeError, AttributeError):
+        return False
+
+
+RUNNER_INSTANCE_METHODS = ("run", "_makeResult")
+
+
+def verify_runner_instance_method_bindings(runner: object) -> bool:
+    """Deny per-instance method shadows on the concrete TextTestRunner.
+
+    Unittest's runner uses both methods during execution. This check is
+    intentionally instance-scoped so existing synthetic unit mocks of the
+    class method can exercise unrelated negative paths in isolation.
+    """
+    if type(runner) is not unittest.TextTestRunner:
+        return False
+    try:
+        state = vars(runner)
+        for name in RUNNER_INSTANCE_METHODS:
+            if name in state:
+                return False
+        return True
+    except (TypeError, AttributeError):
+        return False
+
+
+def snapshot_runner_result_factory() -> tuple | None:
+    """Pin the TextTestRunner class-level result factory and Python code."""
+    fn = vars(unittest.TextTestRunner).get("_makeResult")
+    if type(fn) is not type(snapshot_runner_result_factory):
+        return None
+    return (fn, fn.__code__)
+
+
+def verify_runner_result_factory_snapshot(snapshot: object) -> bool:
+    """Fail closed on class factory replacement or in-place code mutation."""
+    return (
+        type(snapshot) is tuple and len(snapshot) == 2
+        and type(snapshot[0]) is type(snapshot_runner_result_factory)
+        and type(snapshot[1]) is type(snapshot_runner_result_factory.__code__)
+        and vars(unittest.TextTestRunner).get("_makeResult") is snapshot[0]
+        and snapshot[0].__code__ is snapshot[1]
+    )
+
+
+def verify_runner_result_factory_execution_parameters(snapshot: object) -> bool:
+    """Require the result factory to retain its parameter-free Python contract.
+
+    Function identity and code-object identity alone do not rule out changes
+    to function defaults, keyword defaults, closure or attached metadata.
+    The standard _makeResult factory takes only self and has none of these.
+    """
+    if not verify_runner_result_factory_snapshot(snapshot):
+        return False
+    fn = snapshot[0]
+    try:
+        return (
+            fn.__defaults__ is None
+            and fn.__kwdefaults__ is None
+            and fn.__closure__ is None
+            and type(fn.__dict__) is dict
+            and not fn.__dict__
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
+RESULT_INITIAL_LIST_FIELDS = (
+    "started_test_ids", "started_test_object_ids", "stopped_test_object_ids",
+    "stopped_test_ids", "test_lifecycle_events", "test_outcome_events",
+    "test_event_trace",
+)
+
+
+RESULT_STANDARD_LIST_FIELDS = (
+    "errors", "failures", "skipped", "expectedFailures",
+    "unexpectedSuccesses",
+)
+RESULT_STANDARD_FLAG_FIELDS = ("shouldStop", "failfast", "buffer", "tb_locals")
+
+
+def verify_result_initial_standard_state(result: object) -> bool:
+    """Require the base unittest result journals and flags to start clean.
+
+    This complements the custom tracker journals: a factory must not create
+    a pre-stopped result or seed hidden failure/skip/success state.
+    """
+    if type(result) is not TrackingTextTestResult:
+        return False
+    try:
+        state = vars(result)
+        return (
+            all(type(state.get(name)) is list and not state[name]
+                for name in RESULT_STANDARD_LIST_FIELDS)
+            and all(state.get(name) is False for name in RESULT_STANDARD_FLAG_FIELDS)
+        )
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_executed_result_journal_separation(result: object) -> bool:
+    """Require independent concrete evidence lists on the executed collector.
+
+    Unlike the preflight probe, these journals can legitimately contain test
+    events. Rejecting aliased journals prevents one event append from silently
+    modifying multiple audit channels after a real run.
+    """
+    if type(result) is not TrackingTextTestResult:
+        return False
+    try:
+        state = vars(result)
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        journals = [state.get(name) for name in fields]
+        return (all(type(journal) is list for journal in journals)
+                and len({id(journal) for journal in journals}) == len(fields))
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_result_probe_journal_independence(first: object, second: object) -> bool:
+    """Prevent two clean-looking results from sharing mutable evidence lists.
+
+    Also reject aliases between distinct journal names within a single result.
+    Reusing a journal allows a subsequent result to mutate the earlier
+    probe's evidence despite distinct result-object identities.
+    """
+    if (type(first) is not TrackingTextTestResult
+            or type(second) is not TrackingTextTestResult or first is second):
+        return False
+    try:
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        journals = []
+        for result in (first, second):
+            state = vars(result)
+            for name in fields:
+                value = state.get(name)
+                if type(value) is not list or value:
+                    return False
+                journals.append(value)
+        return len({id(journal) for journal in journals}) == len(journals)
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_factory_runner_stream_delegate(runner: object) -> tuple | None:
+    """Retain the wrapper and its underlying stream before inert probes."""
+    if not verify_text_test_runner_configuration(runner):
+        return None
+    try:
+        wrapper = vars(runner).get("stream")
+        state = vars(wrapper)
+        if (type(state) is not dict or "stream" not in state
+                or state["stream"] is None
+                or any(name in state for name in ("write", "writeln", "flush"))):
+            return None
+        return (wrapper, state["stream"])
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_runner_stream_delegate(runner: object, snapshot: object) -> bool:
+    """Fail closed if the stream wrapper redirects its mutable delegate."""
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or not verify_text_test_runner_configuration(runner)):
+        return False
+    try:
+        wrapper = vars(runner).get("stream")
+        if wrapper is not snapshot[0]:
+            return False
+        state = vars(wrapper)
+        return (type(state) is dict and "stream" in state
+                and state["stream"] is snapshot[1]
+                and not any(name in state
+                            for name in ("write", "writeln", "flush")))
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_factory_stream_dispatch(runner: object) -> tuple | None:
+    """Pin genuine wrapper delegation and delegate writer dispatch.
+
+    unittest's _WritelnDecorator exposes no class-level write method: its
+    __getattr__ forwards write/flush to its underlying stream.
+    """
+    delegate_snapshot = snapshot_factory_runner_stream_delegate(runner)
+    if delegate_snapshot is None:
+        return None
+    wrapper, delegate = delegate_snapshot
+    try:
+        if type(wrapper) is not unittest.runner._WritelnDecorator:
+            return None
+        wrapper_state = vars(wrapper)
+        if any(name in wrapper_state for name in
+               ("write", "writeln", "flush", "__getattr__")):
+            return None
+        try:
+            delegate_state = vars(delegate)
+        except TypeError:
+            delegate_state = {}
+        if any(name in delegate_state for name in ("write", "flush")):
+            return None
+        wrapper_getattr = inspect.getattr_static(type(wrapper), "__getattr__", None)
+        wrapper_writeln = inspect.getattr_static(type(wrapper), "writeln", None)
+        delegate_write = inspect.getattr_static(type(delegate), "write", None)
+        delegate_flush = inspect.getattr_static(type(delegate), "flush", None)
+        descriptors = (wrapper_getattr, wrapper_writeln,
+                       delegate_write, delegate_flush)
+        if any(item is None for item in descriptors):
+            return None
+        return (type(wrapper), wrapper_getattr, wrapper_writeln,
+                type(delegate), delegate_write, delegate_flush)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_dispatch(runner: object, delegate_snapshot: object,
+                                   dispatch_snapshot: object) -> bool:
+    """Deny writer monkeypatching with unchanged wrapper/delegate identities."""
+    if (type(dispatch_snapshot) is not tuple or len(dispatch_snapshot) != 6
+            or not verify_factory_runner_stream_delegate(runner, delegate_snapshot)):
+        return False
+    current = snapshot_factory_stream_dispatch(runner)
+    return (current is not None
+            and all(a is b for a, b in zip(current, dispatch_snapshot)))
+
+
+def snapshot_factory_stream_method_code(dispatch_snapshot: object) -> tuple | None:
+    """Retain Python wrapper method code/parameters, not just descriptors."""
+    if type(dispatch_snapshot) is not tuple or len(dispatch_snapshot) != 6:
+        return None
+    getattribute, writeln = dispatch_snapshot[1:3]
+    fn_type = type(snapshot_factory_stream_method_code)
+    if type(getattribute) is not fn_type or type(writeln) is not fn_type:
+        return None
+    try:
+        return tuple((fn, fn.__code__, fn.__defaults__, fn.__kwdefaults__,
+                      fn.__closure__) for fn in (getattribute, writeln))
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_method_code(runner: object, delegate_snapshot: object,
+                                      dispatch_snapshot: object,
+                                      code_snapshot: object) -> bool:
+    """Reject in-place Python wrapper writer code and parameter changes."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or not verify_factory_stream_dispatch(
+                runner, delegate_snapshot, dispatch_snapshot)):
+        return False
+    try:
+        for index, entry in enumerate(code_snapshot):
+            if type(entry) is not tuple or len(entry) != 5:
+                return False
+            fn, code, defaults, kwdefaults, closure = entry
+            if (fn is not dispatch_snapshot[index + 1]
+                    or type(fn) is not type(snapshot_factory_stream_method_code)
+                    or fn.__code__ is not code
+                    or fn.__defaults__ is not defaults
+                    or fn.__kwdefaults__ is not kwdefaults
+                    or fn.__closure__ is not closure):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_factory_stream_method_metadata(code_snapshot: object) -> tuple | None:
+    """Freeze wrapper function metadata values without invoking descriptors."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    snapshots = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            if type(fn) is not type(snapshot_factory_stream_method_metadata):
+                return None
+            attributes = vars(fn)
+            annotations = fn.__annotations__
+            if type(attributes) is not dict or type(annotations) is not dict:
+                return None
+            # Retain exact object references for any non-scalar metadata.
+            # Scalars are immutable and may be compared without equality hooks.
+            attributes_copy = {key: value for key, value in attributes.items()}
+            annotations_copy = {key: value for key, value in annotations.items()}
+            scalar_fields = (fn.__name__, fn.__qualname__, fn.__module__, fn.__doc__)
+            if any(type(value) not in (str, type(None)) for value in scalar_fields):
+                return None
+            snapshots.append((fn, attributes_copy, annotations_copy, scalar_fields))
+        return tuple(snapshots)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_method_metadata(code_snapshot: object,
+                                          metadata_snapshot: object) -> bool:
+    """Reject attribute injection and mutated annotations on pinned methods."""
+    if type(metadata_snapshot) is not tuple or len(metadata_snapshot) != 2:
+        return False
+    try:
+        for original_code, entry in zip(code_snapshot, metadata_snapshot):
+            if type(entry) is not tuple or len(entry) != 4:
+                return False
+            fn, original_dict, original_annotations, original_scalars = entry
+            if (fn is not original_code[0]
+                    or type(original_dict) is not dict
+                    or type(original_annotations) is not dict
+                    or type(original_scalars) is not tuple):
+                return False
+            current_dict = vars(fn)
+            current_annotations = fn.__annotations__
+            if (type(current_dict) is not dict
+                    or type(current_annotations) is not dict
+                    or set(current_dict) != set(original_dict)
+                    or set(current_annotations) != set(original_annotations)):
+                return False
+            if any(current_dict[key] is not value
+                   for key, value in original_dict.items()):
+                return False
+            if any(current_annotations[key] is not value
+                   for key, value in original_annotations.items()):
+                return False
+            if (fn.__name__, fn.__qualname__, fn.__module__, fn.__doc__) != original_scalars:
+                return False
+        return True
+    except (AttributeError, TypeError, KeyError):
+        return False
+
+
+# Exact built-in iterator classes: capture *types* only, not iterator
+# instances, so verification never consumes an untrusted iterator.
+_STATEFUL_METADATA_ITERATOR_TYPES = (
+    type(iter([])), type(iter(())), type(iter({})),
+    type(iter({}.keys())), type(iter({}.values())),
+    type(iter(set())), type(iter(frozenset())),
+    type(iter("")), type(iter(b"")), type(iter(bytearray())),
+    type(iter(range(0))), type(enumerate(())),
+    type(zip()), type(map(str, ())), type(filter(None, ())),
+    type(reversed(())), type(iter(collections.deque())),
+    type(iter(memoryview(b""))),
+    type(iter(lambda: None, None)),
+    # itertools iterator factories are themselves stable built-in classes.
+    # This names their types without constructing or advancing any iterator
+    # supplied through security metadata.
+    itertools.count, itertools.cycle, itertools.repeat,
+    itertools.chain, itertools.islice, itertools.accumulate,
+    itertools.compress, itertools.dropwhile, itertools.takewhile,
+    itertools.groupby, itertools.starmap, itertools.product,
+    itertools.permutations, itertools.combinations,
+    itertools.combinations_with_replacement,
+    itertools.zip_longest, itertools.filterfalse, itertools.pairwise,
+    type(itertools.tee(())[0]),
+)
+
+
+# Exact hash implementation types vary by algorithm (SHA-2, SHA-3,
+# SHAKE, BLAKE2). Obtain them exclusively from local empty constructors;
+# no untrusted supplied instance is invoked during type classification.
+_STATEFUL_DIGEST_METADATA_TYPES = frozenset((
+    type(hashlib.sha256()), type(hashlib.sha512()),
+    type(hashlib.sha3_256()), type(hashlib.shake_128()),
+    type(hashlib.blake2b()), type(hashlib.blake2s()),
+    type(hashlib.md5()), type(hashlib.sha1()),
+))
+
+
+# Streaming compressors and decompressors retain mutable native state.
+# Resolve implementation types only from empty local constructors, never
+# by interrogating a metadata-supplied instance.
+_STATEFUL_COMPRESSION_METADATA_TYPES = (
+    type(zlib.compressobj()), type(zlib.decompressobj()),
+    bz2.BZ2Compressor, bz2.BZ2Decompressor,
+    lzma.LZMACompressor, lzma.LZMADecompressor,
+)
+
+
+# CSV stream implementations have native cursor/writer state. Derive
+# their native class objects from empty, local and side-effect-free streams.
+_CSV_STREAM_METADATA_TYPES = (
+    type(csv.reader(())), type(csv.writer(io.StringIO())),
+    csv.DictReader, csv.DictWriter,
+)
+
+
+def freeze_factory_metadata_tree(value: object, *, max_depth: int = 8,
+                                 max_nodes: int = 256) -> tuple | None:
+    """Snapshot exact built-in containers without calling custom value hooks.
+
+    Unknown objects remain opaque and are later checked by identity.
+    Cyclic, excessively nested or oversized structures fail closed.
+    """
+    budget = [max_nodes]
+    active = set()
+
+    def freeze(item, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > max_depth:
+            raise ValueError("metadata budget exceeded")
+        kind = type(item)
+        if kind is float:
+            # CPython float.hex preserves signed zero and exact binary value.
+            # NaN and infinities are invalid proof metadata.
+            encoded = item.hex()
+            if encoded in ("nan", "inf", "-inf"):
+                raise ValueError("nonfinite float metadata")
+            return ("float_hex", float, encoded)
+        if kind in (str, bytes, int, bool, type(None)):
+            return ("scalar", kind, item)
+        if kind is bytearray:
+            # Mutable built-in buffers must not remain opaque identity-only
+            # values: a write can change bytes without changing the object.
+            if len(item) > 65536:
+                raise ValueError("metadata byte buffer too large")
+            return ("bytearray", bytearray, bytes(item))
+        if kind is memoryview:
+            # A view may expose writable foreign/native memory; fail closed.
+            raise ValueError("metadata memoryview not supported")
+        if kind in (set, frozenset):
+            # Unordered collections were previously treated as opaque values:
+            # in-place set writes preserved identity while changing metadata.
+            # Do not iterate or hash foreign elements during verification.
+            raise ValueError("unordered metadata collection not supported")
+        if kind in (collections.deque, collections.defaultdict,
+                    collections.OrderedDict, collections.Counter,
+                    collections.UserDict, collections.UserList,
+                    collections.ChainMap, collections.UserString,
+                    types.MappingProxyType, types.SimpleNamespace,
+                    types.ModuleType, types.CellType,
+                    types.FrameType, types.TracebackType,
+                    types.GeneratorType, types.CoroutineType,
+                    types.AsyncGeneratorType,
+                    weakref.ReferenceType, weakref.ProxyType,
+                    weakref.CallableProxyType,
+                    io.BytesIO, io.StringIO, array.array):
+            # Mutable stdlib containers, proxies onto mutable mappings and
+            # binary buffers cannot safely use opaque identity-only checks.
+            # Refuse by exact type without invoking their iteration hooks.
+            raise ValueError("mutable standard-library metadata not supported")
+        # Iteration cursor state advances in place while the iterator keeps
+        # its identity. Never call next(), iter(), repr() or comparison on
+        # metadata-supplied iterators. Exact built-in iterator types only.
+        if kind in _STATEFUL_METADATA_ITERATOR_TYPES:
+            raise ValueError("stateful metadata iterator not supported")
+        # Exception instances can change args, traceback and user fields
+        # while their identity remains unchanged. Bound methods retain a
+        # mutable receiver, so their identity is not proof of receiver state.
+        # Inspect only the concrete type; never call the exception or method.
+        if issubclass(kind, BaseException):
+            raise ValueError("exception instance metadata not supported")
+        if kind in (types.MethodType, types.BuiltinMethodType):
+            raise ValueError("bound method metadata not supported")
+        # A partial callable retains mutable keyword bindings and can
+        # change its target while preserving its own identity. Context
+        # objects expose task-local state that an identity-only snapshot
+        # cannot authenticate. Never execute these objects while checking.
+        if issubclass(kind, (functools.partial, functools.partialmethod,
+                             contextvars.Context, contextvars.ContextVar,
+                             contextvars.Token)):
+            raise ValueError("callable/context metadata not supported")
+        # Descriptors can retain functions, registration maps and mutable
+        # cached state despite an unchanged descriptor object identity.
+        # Classify using its concrete type only: never invoke __get__,
+        # __set__, __set_name__ or a wrapped function in proof metadata.
+        if issubclass(kind, (property, staticmethod, classmethod,
+                             functools.cached_property,
+                             functools.singledispatchmethod)):
+            raise ValueError("stateful metadata descriptor not supported")
+        if kind in (types.GetSetDescriptorType, types.MemberDescriptorType,
+                    types.MethodDescriptorType, types.WrapperDescriptorType):
+            raise ValueError("builtin metadata descriptor not supported")
+        # Weak containers can lose entries when referents disappear. Weak
+        # methods and finalizers also retain lifecycle-dependent state.
+        # Object identity is not evidence that these values are unchanged.
+        # Classify by type only, without looking up referents, invoking
+        # callbacks or traversing metadata-supplied weak collections.
+        if issubclass(kind, (weakref.WeakKeyDictionary,
+                             weakref.WeakValueDictionary,
+                             weakref.WeakSet, weakref.WeakMethod,
+                             weakref.finalize)):
+            raise ValueError("weak lifecycle metadata not supported")
+        # An I/O object can advance, close, flush, seek or mutate its
+        # backing resource without changing its identity. Do not query
+        # metadata-supplied streams or invoke their user-overridden methods.
+        # Only class inheritance is inspected, so this also rejects
+        # custom IOBase implementations and their subclasses.
+        if issubclass(kind, io.IOBase):
+            raise ValueError("stateful I/O resource metadata not supported")
+        # Synchronization primitives change their acquisition, signalled
+        # and waiter state without changing the enclosing Python identity.
+        # Do not call acquire(), release(), wait(), is_set() or locked() on
+        # any metadata-supplied synchronization primitive.
+        if kind in (_thread.LockType, type(threading.RLock())):
+            raise ValueError("synchronization lock metadata not supported")
+        if issubclass(kind, (threading.Event, threading.Condition,
+                             threading.Semaphore, threading.Barrier)):
+            raise ValueError("synchronization state metadata not supported")
+        # Async synchronization objects and queues can change locked,
+        # signalled, waiter, item and task-accounting state without changing
+        # identity. Reject class families without awaiting, acquiring,
+        # fetching or invoking methods on metadata-supplied instances.
+        if issubclass(kind, (asyncio.Lock, asyncio.Event,
+                             asyncio.Condition, asyncio.Semaphore,
+                             asyncio.Barrier, asyncio.Queue)):
+            raise ValueError("async synchronization metadata not supported")
+        # Futures and tasks can resolve, fail, cancel or complete while
+        # retaining object identity; their callbacks and waiter state also
+        # change. Reject the families without polling, awaiting, scheduling
+        # or invoking any metadata-supplied future/task.
+        if issubclass(kind, (asyncio.Future, concurrent.futures.Future)):
+            raise ValueError("future/task metadata not supported")
+        # Threads, executors and thread-local stores keep mutable lifecycle,
+        # work-queue or per-thread state while their Python identity stays
+        # unchanged. Reject their type families without starting, joining,
+        # submitting work or reading thread-local attributes.
+        if issubclass(kind, (threading.Thread, threading.local,
+                             concurrent.futures.Executor)):
+            raise ValueError("thread/executor runtime metadata not supported")
+        # Queue instances retain mutable contents, blocking waiters and
+        # unfinished-task counters without changing identity. Reject queue
+        # types without calling qsize(), put(), get(), join() or locks on
+        # metadata-supplied instances.
+        if issubclass(kind, (queue.Queue, queue.SimpleQueue)):
+            raise ValueError("thread-safe queue metadata not supported")
+        # Logger, handler, filter and log-record objects carry mutable
+        # levels, callbacks, formatters, handlers, messages and metadata.
+        # Their identity cannot attest that runtime state is unchanged.
+        # Never emit logs, format a record or access instance attributes
+        # while classifying metadata-supplied logging objects.
+        if issubclass(kind, (logging.Logger, logging.Handler,
+                             logging.Filter, logging.LogRecord,
+                             logging.Formatter)):
+            raise ValueError("logging runtime metadata not supported")
+        # Socket descriptors, selector registrations and TLS context policy
+        # can mutate independently of their Python object identity.
+        # Reject them on type alone: never connect, select, perform a TLS
+        # handshake or inspect a metadata-supplied resource's attributes.
+        if issubclass(kind, (socket.socket, selectors.BaseSelector,
+                             ssl.SSLContext)):
+            raise ValueError("network runtime metadata not supported")
+        # Process handles retain mutable lifecycle, exit-code, PID and
+        # communication state while keeping object identity. Classify
+        # without calling start(), poll(), communicate(), join() or wait()
+        # on any supplied process object.
+        if issubclass(kind, (subprocess.Popen,
+                             multiprocessing.process.BaseProcess)):
+            raise ValueError("process lifecycle metadata not supported")
+        # Mocks retain mutable call history, child mocks, side effects and
+        # return values while object identity stays constant. Reject the
+        # entire unittest.mock object family without touching instance
+        # attributes or triggering any configured mock behavior.
+        if issubclass(kind, unittest.mock.NonCallableMock):
+            raise ValueError("stateful mock metadata not supported")
+        # Pseudorandom generators advance their internal state while keeping
+        # identity. A subclass can additionally attach arbitrary mutable
+        # fields. Refuse the Random family without getstate(), random(),
+        # seed() or any subclass-defined methods.
+        if issubclass(kind, random.Random):
+            raise ValueError("random generator metadata not supported")
+        # SQLite connections, cursors and incremental BLOB handles retain
+        # transaction, cursor position or writable resource state despite
+        # stable object identity. Refuse by class alone; never execute SQL,
+        # fetch rows, read BLOBs or query metadata-supplied DB attributes.
+        if issubclass(kind, (sqlite3.Connection, sqlite3.Cursor,
+                             sqlite3.Blob)):
+            raise ValueError("database resource metadata not supported")
+        # ZIP and TAR handles retain mutable entry offsets, member indexes,
+        # open streams and write/close state without changing identity.
+        # Reject the archive families and subclasses without reading,
+        # listing or extracting metadata-supplied archive members.
+        if issubclass(kind, (zipfile.ZipFile, tarfile.TarFile)):
+            raise ValueError("archive handle metadata not supported")
+        # MIME message objects retain mutable headers, payloads, boundary
+        # and policy metadata while their identity remains unchanged.
+        # Reject message families and subclasses without parsing,
+        # serializing, accessing headers or invoking custom message hooks.
+        if issubclass(kind, email.message.Message):
+            raise ValueError("stateful email message metadata not supported")
+        # Configuration parsers, section proxies and argument namespaces
+        # can mutate option maps, defaults, actions and fields while
+        # retaining their object identity. Refuse by class alone, without
+        # resolving interpolation, reading options or parsing arguments.
+        if issubclass(kind, (configparser.RawConfigParser,
+                             configparser.SectionProxy,
+                             argparse.Namespace,
+                             argparse.ArgumentParser)):
+            raise ValueError("configuration runtime metadata not supported")
+        # HTTP client connections, request objects and cookie jars retain
+        # mutable transport, headers and session state across calls.
+        # Classify without opening sockets, reading cookies, dispatching
+        # requests or invoking instance-defined hooks.
+        if issubclass(kind, (http.client.HTTPConnection,
+                             http.cookiejar.CookieJar,
+                             urllib.request.Request)):
+            raise ValueError("HTTP client/session metadata not supported")
+        # Exit stacks keep mutable callback stacks and lifecycle state.
+        # Redirectors replace process-wide stream bindings while active.
+        # Never enter, exit, close or invoke metadata-supplied managers.
+        if issubclass(kind, (contextlib.ExitStack, contextlib.AsyncExitStack,
+                             contextlib.redirect_stdout,
+                             contextlib.redirect_stderr)):
+            raise ValueError("stateful context manager metadata not supported")
+        # XML elements and trees retain mutable tags, text, attributes,
+        # child order and root bindings without changing identity.
+        # Classify by type only, without serialization, iteration,
+        # attribute access or calling custom element/tree hooks.
+        if issubclass(kind, (xml.etree.ElementTree.Element,
+                             xml.etree.ElementTree.ElementTree)):
+            raise ValueError("stateful XML tree metadata not supported")
+        # Decimal arithmetic contexts retain mutable precision, rounding,
+        # traps and signal flags while object identity stays unchanged.
+        # Reject the Context family without performing calculations,
+        # reading signal maps or accessing metadata-supplied attributes.
+        if issubclass(kind, decimal.Context):
+            raise ValueError("decimal context metadata not supported")
+        # Pickle readers/writers keep mutable memo and stream state;
+        # JSON codec instances retain configurable behavior and can
+        # accumulate subclass-defined state without changing identity.
+        # Classify only the concrete type, never dump/load, encode/decode,
+        # consult memos or access any metadata-supplied instance hooks.
+        if issubclass(kind, (pickle.Pickler, pickle.Unpickler,
+                             json.JSONEncoder, json.JSONDecoder)):
+            raise ValueError("serialization runtime metadata not supported")
+        # Streaming digests and HMACs change internal compression state on
+        # update() while retaining identity. Reject known native hash
+        # implementation types and HMAC subclasses without calling
+        # update(), digest(), copy() or any supplied instance hooks.
+        if (kind in _STATEFUL_DIGEST_METADATA_TYPES
+                or issubclass(kind, hmac.HMAC)):
+            raise ValueError("stateful digest metadata not supported")
+        # Streaming compression and decompression advance native buffers
+        # and checksums without replacing the object. Reject the class
+        # families before identity fallback. Never call compress(),
+        # decompress(), flush(), copy() or supplied subclass hooks.
+        if issubclass(kind, _STATEFUL_COMPRESSION_METADATA_TYPES):
+            raise ValueError("stateful compression metadata not supported")
+        # CSV readers and writers retain mutable cursor, fieldnames and
+        # output state while object identity stays unchanged. Never call
+        # next(), writerow(), fieldnames or any user-supplied stream hook.
+        if issubclass(kind, _CSV_STREAM_METADATA_TYPES):
+            raise ValueError("stateful CSV stream metadata not supported")
+        # Minidom nodes and documents preserve identity when their child
+        # lists, attribute mappings, data and owner-document relationships
+        # change. Reject the DOM class family without traversing nodes,
+        # serializing XML or accessing metadata-supplied instance hooks.
+        if issubclass(kind, xml.dom.minidom.Node):
+            raise ValueError("stateful DOM node metadata not supported")
+        # Incremental HTML/XML parsers retain mutable input buffers, tag
+        # stacks and pending events without changing object identity.
+        # Reject the parser families before opaque identity fallback,
+        # without calling feed(), close(), read_events() or supplied hooks.
+        if issubclass(kind, (html.parser.HTMLParser,
+                             xml.etree.ElementTree.XMLPullParser)):
+            raise ValueError("incremental parser metadata not supported")
+        # Incremental mail-feed parsers accumulate partial headers, MIME
+        # boundaries and message structure in mutable internal buffers.
+        # Reject the entire family before identity fallback without
+        # calling feed(), close(), iterating or accessing instance hooks.
+        if issubclass(kind, email.feedparser.FeedParser):
+            raise ValueError("stateful email feed parser metadata not supported")
+        # Mapping views are live references, not immutable snapshots: their
+        # visible entries change when the backing mapping changes while the
+        # view retains identity. Fail closed without iterating, indexing,
+        # hashing, comparing or invoking methods on supplied mapping views.
+        if issubclass(kind, collections.abc.MappingView):
+            raise ValueError("live mapping view metadata not supported")
+        # A scalar subclass may carry a mutable instance dictionary despite
+        # its immutable-looking numeric or textual base value. Refuse it
+        # before the opaque identity-only fallback, without invoking any
+        # subclass-defined comparison, formatting or conversion methods.
+        if kind not in (str, bytes, int, float, bool) and issubclass(
+                kind, (str, bytes, int, float)):
+            raise ValueError("metadata scalar subclass not supported")
+        # Exact stdlib mutable classes were already rejected, but their
+        # subclasses could fall through to an opaque identity-only proof.
+        # Reject the entire known mutable class families without accessing
+        # instance attributes, custom iterators or equality methods.
+        if issubclass(kind, (collections.defaultdict,
+                             collections.OrderedDict, collections.Counter,
+                             collections.UserDict, collections.UserList,
+                             collections.ChainMap, collections.UserString,
+                             types.ModuleType, types.SimpleNamespace,
+                             weakref.ReferenceType)):
+            raise ValueError("mutable stdlib metadata subclass not supported")
+        # Subclasses of recognized containers must not escape to the opaque
+        # identity-only branch. Check the type, never inspect user data or
+        # dispatch subclass iteration/equality hooks.
+        if kind not in (dict, list, tuple, bytearray, set, frozenset,
+                        collections.deque, array.array,
+                        io.StringIO, io.BytesIO) and issubclass(
+                kind, (dict, list, tuple, bytearray, set, frozenset,
+                       collections.deque, array.array,
+                       io.StringIO, io.BytesIO)):
+            raise ValueError("metadata container subclass not supported")
+        # v165: arbitrary class instances may retain mutable __dict__ or
+        # slot state while their identity remains unchanged. Inspect only
+        # concrete class dictionaries; never access instance attributes,
+        # invoke descriptors, serializers, equality or user-defined hooks.
+        # Nonstandard metaclasses are not trusted as opaque metadata.
+        if type(kind) is not type:
+            raise ValueError("nonstandard metadata metaclass not supported")
+        # Executable metadata is separately pinned by its existing code and
+        # parameter snapshot checks; do not reinterpret function dictionaries
+        # as ordinary untrusted instances here.
+        # v168: preserve callable identity, executable code and concrete
+        # positional/keyword default argument snapshots. Defaults may be
+        # reassigned or mutated without changing the function or code object.
+        # Structural freezing is bounded and does not invoke the function.
+        # v169: annotations are mutable independently of code and defaults.
+        # Structural snapshots deny reassignment and in-place mutation.
+        # Never evaluate forward references or call the annotated function.
+        # v170: function attribute dictionaries can be mutated independently
+        # of executable code, defaults and annotations. vars(function) returns
+        # the concrete built-in dict without invoking arbitrary instance hooks.
+        # The existing depth/node budget applies recursively and fails closed.
+        # v171: closure cells can change without altering function or code
+        # identity. Keep exact cell identity AND a bounded structural snapshot
+        # of its present contents. Empty or unsupported cells fail closed.
+        if kind is types.FunctionType:
+            cells = item.__closure__
+            freevars = item.__code__.co_freevars
+            if (type(freevars) is not tuple
+                    or any(type(name) is not str for name in freevars)
+                    or len(set(freevars)) != len(freevars)
+                    or (cells is None and freevars)
+                    or (cells is not None and
+                        (type(cells) is not tuple
+                         or len(cells) != len(freevars)
+                         or len({id(cell) for cell in cells}) != len(cells)))):
+                raise ValueError("invalid closure binding cardinality or alias")
+            # v175: a captured object can be rebound to a distinct object
+            # with equal contents, which a structural proof alone cannot see.
+            # Retain exact content identity alongside the frozen structure.
+            cell_proofs = None if cells is None else tuple(
+                (
+                    name, cell,
+                    freeze(captured, depth + 1),
+                    captured,
+                    snapshot_container_identity_tree(captured),
+                )
+                for name, cell in zip(freevars, cells)
+                for captured in (cell.cell_contents,)
+            )
+            # v173: public function identity labels are independently mutable.
+            # Freeze their exact, bounded values without executing the function.
+            return ("function_identity_metadata", kind, (
+                item, item.__code__,
+                freeze(item.__defaults__, depth + 1),
+                freeze(item.__kwdefaults__, depth + 1),
+                freeze(item.__annotations__, depth + 1),
+                freeze(vars(item), depth + 1),
+                freeze(item.__name__, depth + 1),
+                freeze(item.__qualname__, depth + 1),
+                freeze(item.__module__, depth + 1),
+                freeze(item.__doc__, depth + 1),
+                # v174: reject replacement by equal-content metadata objects.
+                # Preserve the final closure proof slot for v171-v173 tests.
+                item.__defaults__,
+                item.__kwdefaults__,
+                item.__annotations__,
+                vars(item),
+                # v177: pin every nested exact built-in container in the
+                # function's metadata graph, not only top-level identities.
+                snapshot_container_identity_tree(item.__defaults__),
+                snapshot_container_identity_tree(item.__kwdefaults__),
+                snapshot_container_identity_tree(item.__annotations__),
+                snapshot_container_identity_tree(vars(item)),
+                # v178: pin currently resolved global names by exact binding
+                # identity. Missing names must remain absent. Never inspect
+                # arbitrary attributes or invoke referenced global objects.
+                snapshot_function_global_bindings(item),
+                cell_proofs,
+            ))
+        if kind in (types.CodeType, type,
+                    types.BuiltinFunctionType, types.MethodType,
+                    types.MethodDescriptorType, types.WrapperDescriptorType,
+                    types.GetSetDescriptorType, types.MemberDescriptorType):
+            return ("opaque", kind, item)
+        for base in type.__getattribute__(kind, "__mro__"):
+            namespace = type.__getattribute__(base, "__dict__")
+            if "__dict__" in namespace or "__slots__" in namespace:
+                raise ValueError("stateful instance metadata not supported")
+        # v166: a class with no Python-visible instance dictionary or slots
+        # can still hide mutable native/C-extension state. Identity alone is
+        # not proof of immutability. Only the exact featureless object type
+        # may use the remaining generic identity fallback; audited executable
+        # metadata types were handled explicitly above.
+        if kind is object:
+            return ("opaque", kind, item)
+        if kind not in (dict, list, tuple):
+            raise ValueError("unapproved opaque metadata type")
+        marker = id(item)
+        if marker in active:
+            raise ValueError("cyclic metadata")
+        active.add(marker)
+        try:
+            if kind is dict:
+                if any(type(key) is not str for key in item):
+                    raise ValueError("unexpected metadata dictionary key")
+                payload = tuple((key, freeze(child, depth + 1))
+                                for key, child in item.items())
+            else:
+                payload = tuple(freeze(child, depth + 1) for child in item)
+            return ("container", kind, payload)
+        finally:
+            active.remove(marker)
+
+    try:
+        return freeze(value, 0)
+    except (ValueError, RecursionError, RuntimeError, TypeError):
+        return None
+
+
+def snapshot_container_identity_tree(
+        value: object, *, max_depth: int = 8, max_nodes: int = 256) -> object:
+    """Bind exact built-in container identities within closure contents.
+
+    The structural metadata freezer separately validates contents and cycles.
+    Only exact dict/list/tuple objects are traversed; no custom hooks run.
+    """
+    budget = [max_nodes]
+    active = set()
+
+    def visit(item: object, depth: int) -> object:
+        kind = type(item)
+        if kind not in (dict, list, tuple):
+            return None
+        budget[0] -= 1
+        if budget[0] < 0 or depth > max_depth or id(item) in active:
+            raise ValueError("invalid or over-budget container identity graph")
+        active.add(id(item))
+        try:
+            if kind is dict:
+                children = tuple(
+                    (key, visit(child, depth + 1))
+                    for key, child in item.items()
+                )
+            else:
+                children = tuple(visit(child, depth + 1) for child in item)
+            return (kind, item, children)
+        finally:
+            active.remove(id(item))
+
+    return visit(value, 0)
+
+
+def verify_container_identity_tree(
+        value: object, proof: object, *, max_depth: int = 8,
+        max_nodes: int = 256) -> bool:
+    """Require the same container objects at every nested path."""
+    budget = [max_nodes]
+
+    def visit(item: object, entry: object, depth: int) -> bool:
+        kind = type(item)
+        if kind not in (dict, list, tuple):
+            return entry is None
+        budget[0] -= 1
+        if (budget[0] < 0 or depth > max_depth
+                or type(entry) is not tuple or len(entry) != 3
+                or entry[0] is not kind or entry[1] is not item
+                or type(entry[2]) is not tuple
+                or len(item) != len(entry[2])):
+            return False
+        if kind is dict:
+            return (tuple(item) == tuple(key for key, _ in entry[2])
+                    and all(visit(item[key], child, depth + 1)
+                            for key, child in entry[2]))
+        return all(visit(child, expected, depth + 1)
+                   for child, expected in zip(item, entry[2]))
+
+    try:
+        return visit(value, proof, 0)
+    except (ValueError, TypeError, RecursionError, RuntimeError, KeyError):
+        return False
+
+
+def snapshot_leaf_nested_containers(value, budget, active, depth=0):
+    """Bounded identity-only tree; never call custom equality or hash."""
+    kind = type(value)
+    if kind is not list and kind is not dict and kind is not tuple:
+        return None
+    count = len(value)
+    if depth > 8 or id(value) in active or count > budget[0]:
+        raise ValueError("invalid or over-budget nested leaf container")
+    active.add(id(value))
+    try:
+        # Charge before copying, and cap iteration even if the object grows.
+        budget[0] -= count
+        source = value.items() if kind is dict else value
+        children = []
+        for item in source:
+            if len(children) >= count:
+                raise ValueError("leaf container changed during snapshot")
+            if kind is dict:
+                key, child = item
+                children.append((key, child,
+                    snapshot_leaf_nested_containers(child, budget, active, depth + 1)))
+            else:
+                children.append((item,
+                    snapshot_leaf_nested_containers(item, budget, active, depth + 1)))
+        if len(children) != count or len(value) != count:
+            raise ValueError("leaf container changed during snapshot")
+        return (value, tuple(children))
+    except RuntimeError as exc:
+        raise ValueError("leaf container changed during snapshot") from exc
+    finally:
+        active.remove(id(value))
+
+
+def verify_leaf_nested_containers(value, proof, budget, active, depth=0):
+    kind = type(value)
+    if kind is not list and kind is not dict and kind is not tuple:
+        return proof is None
+    if (depth > 8 or id(value) in active or type(proof) is not tuple
+            or len(proof) != 2 or proof[0] is not value
+            or type(proof[1]) is not tuple or len(proof[1]) != len(value)
+            or len(proof[1]) > budget[0]):
+        return False
+    budget[0] -= len(proof[1])
+    active.add(id(value))
+    try:
+        source = value.items() if kind is dict else value
+        seen = 0
+        for item, saved in zip(source, proof[1]):
+            seen += 1
+            if type(saved) is not tuple:
+                return False
+            if kind is dict:
+                key, child = item
+                if (len(saved) != 3 or key is not saved[0]
+                        or child is not saved[1]
+                        or not verify_leaf_nested_containers(
+                            child, saved[2], budget, active, depth + 1)):
+                    return False
+            elif (len(saved) != 2 or item is not saved[0]
+                    or not verify_leaf_nested_containers(
+                        item, saved[1], budget, active, depth + 1)):
+                return False
+        return seen == len(proof[1]) == len(value)
+    except RuntimeError:
+        return False
+    finally:
+        active.remove(id(value))
+
+
+def independently_verify_leaf_evidence(dependency: object, proof: object) -> bool:
+    """Second, iterative verifier for the bounded in-process leaf evidence."""
+    if type(dependency) is not types.FunctionType:
+        return False
+    if type(proof) is not tuple or len(proof) != 5:
+        return False
+    namespace, entries, builtin_namespace, code, owner = proof
+    if (owner is not dependency or code is not dependency.__code__
+            or namespace is not dependency.__globals__
+            or builtin_namespace is not dependency.__builtins__
+            or type(namespace) is not dict or type(builtin_namespace) is not dict
+            or type(entries) is not tuple):
+        return False
+    names = code.co_names
+    if (len(names) != len(entries) or len(names) > 256
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    remaining = 256
+    try:
+        for index, name in enumerate(names):
+            entry = entries[index]
+            if (type(entry) is not tuple or len(entry) != 8
+                    or type(entry[0]) is not str or entry[0] != name):
+                return False
+            present = name in namespace
+            fallback = not present and name in builtin_namespace
+            if (entry[1] is not present or entry[3] is not fallback
+                    or entry[2] is not (namespace[name] if present else None)
+                    or entry[4] is not (builtin_namespace[name] if fallback else None)):
+                return False
+            root = entry[2] if present else entry[4]
+            root_kind = type(root)
+            if root_kind is not list and entry[5] is not None:
+                return False
+            if root_kind is not dict and entry[6] is not None:
+                return False
+            stack = [(root, entry[7], 0, ())]
+            while stack:
+                value, node, depth, ancestors = stack.pop()
+                kind = type(value)
+                if kind is not list and kind is not dict and kind is not tuple:
+                    if node is not None:
+                        return False
+                    continue
+                if (depth > 8 or id(value) in ancestors
+                        or type(node) is not tuple or len(node) != 2
+                        or node[0] is not value or type(node[1]) is not tuple):
+                    return False
+                count = len(node[1])
+                if count > remaining or count != len(value):
+                    return False
+                remaining -= count
+                shallow = entry[5] if depth == 0 and kind is list else (
+                    entry[6] if depth == 0 and kind is dict else None)
+                if depth == 0 and (kind is list or kind is dict):
+                    if type(shallow) is not tuple or len(shallow) != count:
+                        return False
+                source = iter(value.items() if kind is dict else value)
+                path = ancestors + (id(value),)
+                for pos, saved in enumerate(node[1]):
+                    current = next(source)
+                    if type(saved) is not tuple:
+                        return False
+                    if kind is dict:
+                        key, child = current
+                        if len(saved) != 3 or saved[0] is not key or saved[1] is not child:
+                            return False
+                        if depth == 0:
+                            pair = shallow[pos]
+                            if (type(pair) is not tuple or len(pair) != 2
+                                    or pair[0] is not key or pair[1] is not child):
+                                return False
+                        stack.append((child, saved[2], depth + 1, path))
+                    else:
+                        if len(saved) != 2 or saved[0] is not current:
+                            return False
+                        if depth == 0 and kind is list and shallow[pos] is not current:
+                            return False
+                        stack.append((current, saved[1], depth + 1, path))
+                sentinel = object()
+                if next(source, sentinel) is not sentinel or len(value) != count:
+                    return False
+        return (dependency.__code__ is code and dependency.__globals__ is namespace
+                and dependency.__builtins__ is builtin_namespace)
+    except (RuntimeError, StopIteration, KeyError, IndexError):
+        return False
+
+
+def verify_leaf_evidence_gateway(dependency: object, proof: object) -> bool:
+    """Require explicit success from both bounded evidence verifiers."""
+    try:
+        if (_leaf_anchor_continuity_intact() is not True
+                or _leaf_baseline_intact() is not True):
+            return False
+        primary = verify_leaf_global_bindings
+        secondary = independently_verify_leaf_evidence
+        # Pin code for exact Python functions; other callable references
+        # receive identity-only checks without reading their attributes.
+        if primary is secondary or verify_leaf_verifier_baseline(primary, secondary) is not True:
+            return False
+        primary_is_function = type(primary) is types.FunctionType
+        secondary_is_function = type(secondary) is types.FunctionType
+        primary_code = primary.__code__ if primary_is_function else None
+        secondary_code = secondary.__code__ if secondary_is_function else None
+
+        def unchanged():
+            return (_leaf_anchor_continuity_intact() is True
+                    and _leaf_baseline_intact() is True
+                    and verify_leaf_verifier_baseline(primary, secondary) is True
+                    and verify_leaf_global_bindings is primary
+                    and independently_verify_leaf_evidence is secondary
+                    and (not primary_is_function or primary.__code__ is primary_code)
+                    and (not secondary_is_function or secondary.__code__ is secondary_code))
+
+        if not unchanged() or primary(dependency, proof) is not True:
+            return False
+        if not unchanged() or secondary(dependency, proof) is not True:
+            return False
+        return unchanged()
+    except Exception:
+        # Verification errors never confer acceptance. Process-control
+        # exceptions (BaseException) deliberately remain outside this gate.
+        return False
+
+
+def snapshot_leaf_global_bindings(dependency: object) -> tuple:
+    """Bind bounded leaf globals and effective builtins without traversal."""
+    if type(dependency) is not types.FunctionType:
+        raise ValueError("invalid leaf function")
+    namespace = dependency.__globals__
+    builtin_namespace = dependency.__builtins__
+    code = dependency.__code__
+    names = code.co_names
+    if (type(namespace) is not dict or type(builtin_namespace) is not dict
+            or type(names) is not tuple
+            or len(names) > 256 or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid leaf global names or namespace")
+    entries = []
+    nested_budget = [256]
+    for name in names:
+        present = name in namespace
+        fallback = not present and name in builtin_namespace
+        global_value = namespace.get(name) if present else None
+        builtin_value = builtin_namespace.get(name) if fallback else None
+        value = global_value if present else builtin_value
+        # Derive shallow evidence from the bounded nested snapshot; do not
+        # independently copy the same mutable container a second time.
+        nested = snapshot_leaf_nested_containers(value, nested_budget, set())
+        list_proof = None
+        dict_proof = None
+        if type(value) is list:
+            list_proof = tuple(child[0] for child in nested[1])
+        elif type(value) is dict:
+            dict_proof = tuple((child[0], child[1]) for child in nested[1])
+        entries.append((name, present, global_value, fallback,
+                        builtin_value,
+                        list_proof, dict_proof, nested))
+    proof = (namespace, tuple(entries), builtin_namespace, code, dependency)
+    if not verify_leaf_evidence_gateway(dependency, proof):
+        raise ValueError("leaf bindings changed during snapshot")
+    return proof
+
+
+def verify_leaf_global_bindings(dependency: object, proof: object) -> bool:
+    if (type(dependency) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 5
+            or proof[4] is not dependency
+            or type(proof[0]) is not dict
+            or dependency.__globals__ is not proof[0]
+            or type(proof[2]) is not dict
+            or dependency.__builtins__ is not proof[2]
+            or type(proof[3]) is not types.CodeType
+            or dependency.__code__ is not proof[3]
+            or type(proof[1]) is not tuple or len(proof[1]) > 256):
+        return False
+    names = dependency.__code__.co_names
+    namespace = dependency.__globals__
+    builtin_namespace = dependency.__builtins__
+    if (type(names) is not tuple or len(names) != len(proof[1])
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    remaining_container_items = 256
+    nested_budget = [256]
+    for name, entry in zip(names, proof[1]):
+        present = name in namespace
+        fallback = not present and name in builtin_namespace
+        if (type(entry) is not tuple or len(entry) != 8
+                or type(entry[0]) is not str or entry[0] != name
+                or type(entry[1]) is not bool or present is not entry[1]
+                or namespace.get(name) is not entry[2]
+                or type(entry[3]) is not bool or fallback is not entry[3]
+                or (builtin_namespace.get(name) if fallback else None)
+                is not entry[4]):
+            return False
+        value = entry[2] if present else entry[4]
+        saved_list = entry[5]
+        if type(value) is list:
+            if (type(saved_list) is not tuple
+                    or len(saved_list) > remaining_container_items
+                    or len(value) != len(saved_list)
+                    or any(current is not saved
+                           for current, saved in zip(value, saved_list))
+                    or len(value) != len(saved_list)):
+                return False
+            remaining_container_items -= len(saved_list)
+        elif saved_list is not None:
+            return False
+        saved_dict = entry[6]
+        if type(value) is dict:
+            if (type(saved_dict) is not tuple
+                    or len(saved_dict) > remaining_container_items
+                    or len(value) != len(saved_dict)):
+                return False
+            try:
+                for (key, item), pair in zip(value.items(), saved_dict):
+                    if (type(pair) is not tuple or len(pair) != 2
+                            or key is not pair[0] or item is not pair[1]):
+                        return False
+            except RuntimeError:
+                return False
+            if len(value) != len(saved_dict):
+                return False
+            remaining_container_items -= len(saved_dict)
+        elif saved_dict is not None:
+            return False
+        if not verify_leaf_nested_containers(value, entry[7], nested_budget, set()):
+            return False
+    return True
+
+
+# v208: capture the module-initialization identities before any gateway use.
+_LEAF_VERIFIER_BASELINE = (
+    verify_leaf_global_bindings, verify_leaf_global_bindings.__code__,
+    independently_verify_leaf_evidence, independently_verify_leaf_evidence.__code__,
+)
+
+
+def verify_leaf_verifier_baseline(primary: object, secondary: object) -> bool:
+    """Reject substitutions predating gateway entry against the local baseline."""
+    baseline = _LEAF_VERIFIER_BASELINE
+    return (type(baseline) is tuple and len(baseline) == 4
+            and type(primary) is types.FunctionType
+            and type(secondary) is types.FunctionType
+            and primary is not secondary
+            and primary is baseline[0] and primary.__code__ is baseline[1]
+            and secondary is baseline[2] and secondary.__code__ is baseline[3])
+
+
+# v209: separate reference anchor for the module-initialization baseline.
+def _make_leaf_baseline_integrity_check(baseline, checker):
+    checker_code = checker.__code__
+
+    def intact():
+        return (_LEAF_VERIFIER_BASELINE is baseline
+                and verify_leaf_verifier_baseline is checker
+                and checker.__code__ is checker_code)
+
+    return intact
+
+
+_leaf_baseline_intact = _make_leaf_baseline_integrity_check(
+    _LEAF_VERIFIER_BASELINE, verify_leaf_verifier_baseline)
+
+# v210: capture the exact integrity anchor and its closure before gateway use.
+def _make_leaf_anchor_continuity_check(anchor):
+    code = anchor.__code__
+    cells = anchor.__closure__
+    contents = tuple(cell.cell_contents for cell in cells)
+
+    def intact():
+        current = _leaf_baseline_intact
+        return (current is anchor
+                and current.__code__ is code
+                and current.__closure__ is cells
+                and all(cell.cell_contents is saved
+                        for cell, saved in zip(cells, contents)))
+
+    return intact
+
+
+_leaf_anchor_continuity_intact = _make_leaf_anchor_continuity_check(
+    _leaf_baseline_intact)
+
+
+def snapshot_one_hop_dependency_metadata(dependency: object) -> tuple:
+    """Bounded structural and nested identity evidence for one-hop defaults."""
+    if type(dependency) is not types.FunctionType:
+        raise ValueError("one-hop dependency must be an exact function")
+    channels = (
+        dependency.__defaults__,
+        dependency.__kwdefaults__,
+        dependency.__annotations__,
+    )
+    frozen = tuple(freeze_factory_metadata_tree(channel) for channel in channels)
+    if any(entry is None for entry in frozen):
+        raise ValueError("unsupported one-hop dependency metadata")
+    identities = tuple(snapshot_container_identity_tree(channel)
+                       for channel in channels)
+    # v190: pin one-hop dependency custom attributes as well as defaults.
+    attributes = vars(dependency)
+    attributes_frozen = freeze_factory_metadata_tree(attributes)
+    if attributes_frozen is None:
+        raise ValueError("unsupported one-hop dependency attributes")
+    attributes_graph = snapshot_container_identity_tree(attributes)
+    # v191: one-hop function identity labels are independently mutable.
+    labels = (
+        dependency.__name__, dependency.__qualname__,
+        dependency.__module__, dependency.__doc__,
+    )
+    label_proofs = tuple(freeze_factory_metadata_tree(label) for label in labels)
+    if any(proof is None for proof in label_proofs):
+        raise ValueError("unsupported one-hop dependency identity label")
+    # v192: bind exact closure cells, captured contents and nested identities.
+    # This is a one-hop snapshot; it never recursively follows global names.
+    closure_proof = snapshot_global_callback_closure(dependency)
+    return (frozen, identities, attributes, attributes_frozen,
+            attributes_graph, label_proofs, closure_proof,
+            snapshot_leaf_global_bindings(dependency))
+
+
+def verify_one_hop_dependency_metadata(
+        dependency: object, proof: object) -> bool:
+    """Require both current contents and nested object identities."""
+    if (type(dependency) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 8
+            or type(proof[0]) is not tuple or len(proof[0]) != 3
+            or type(proof[1]) is not tuple or len(proof[1]) != 3
+            or type(proof[5]) is not tuple or len(proof[5]) != 4):
+        return False
+    channels = (
+        dependency.__defaults__, dependency.__kwdefaults__,
+        dependency.__annotations__,
+    )
+    attributes = vars(dependency)
+    return (
+        all(
+            verify_factory_metadata_tree(channel, frozen)
+            and verify_container_identity_tree(channel, graph)
+            for channel, frozen, graph in zip(channels, proof[0], proof[1])
+        )
+        and attributes is proof[2]
+        and verify_factory_metadata_tree(attributes, proof[3])
+        and verify_container_identity_tree(attributes, proof[4])
+        and all(
+            verify_factory_metadata_tree(value, saved)
+            for value, saved in zip(
+                (dependency.__name__, dependency.__qualname__,
+                 dependency.__module__, dependency.__doc__), proof[5])
+        )
+        and verify_function_closure_cells(
+            dependency.__closure__, dependency.__code__.co_freevars, proof[6])
+        and verify_leaf_evidence_gateway(dependency, proof[7])
+    )
+
+
+def snapshot_callback_own_global_bindings(
+        callback: object, *, max_names: int = 256) -> tuple:
+    """Bind callback's own global names without recursive callback inspection."""
+    if type(callback) is not types.FunctionType:
+        raise ValueError("callback must be an exact Python function")
+    namespace = callback.__globals__
+    names = callback.__code__.co_names
+    if (type(namespace) is not dict or type(names) is not tuple
+            or len(names) > max_names
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid callback global names")
+    # v187: a global function object may retain identity while its code
+    # changes. Pin one-hop code identity without recursive traversal.
+    return (namespace, tuple(
+        (
+            name, name in namespace,
+            namespace[name] if name in namespace else None,
+            (namespace[name].__code__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            # v188: one-hop execution metadata identity, no recursive walk.
+            (namespace[name].__defaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__kwdefaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__annotations__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            # v189: one-hop value+container continuity; no dependency recursion.
+            (snapshot_one_hop_dependency_metadata(namespace[name])
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+        )
+        for name in names
+    ))
+
+
+def verify_callback_own_global_bindings(
+        callback: object, proof: object) -> bool:
+    """Reject presence or reference changes without following transitive functions."""
+    if (type(callback) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 2
+            or type(proof[0]) is not dict
+            or callback.__globals__ is not proof[0]
+            or type(proof[1]) is not tuple
+            or len(proof[1]) > 256):
+        return False
+    names = callback.__code__.co_names
+    if (type(names) is not tuple or len(names) != len(proof[1])
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    namespace = callback.__globals__
+    for name, saved in zip(names, proof[1]):
+        if (type(saved) is not tuple or len(saved) != 8
+                or type(saved[0]) is not str or saved[0] != name
+                or type(saved[1]) is not bool
+                or (name in namespace) is not saved[1]):
+            return False
+        if saved[1]:
+            current = namespace[name]
+            if current is not saved[2]:
+                return False
+            if type(current) is types.FunctionType:
+                if (type(saved[3]) is not types.CodeType
+                        or current.__code__ is not saved[3]
+                        or current.__defaults__ is not saved[4]
+                        or current.__kwdefaults__ is not saved[5]
+                        or current.__annotations__ is not saved[6]
+                        or not verify_one_hop_dependency_metadata(
+                            current, saved[7])):
+                    return False
+            elif any(part is not None for part in saved[3:]):
+                return False
+        elif saved[2] is not None or any(
+                part is not None for part in saved[3:]):
+            return False
+    return True
+
+
+def snapshot_global_callback_closure(callback: object) -> tuple | None:
+    """Bind the exact closure cells, captured objects and bounded content."""
+    if type(callback) is not types.FunctionType:
+        raise ValueError("callback must be an exact Python function")
+    names = callback.__code__.co_freevars
+    cells = callback.__closure__
+    if (type(names) is not tuple
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)
+            or (cells is None and bool(names))):
+        raise ValueError("invalid callback closure names")
+    if cells is None:
+        return None
+    if (type(cells) is not tuple or len(cells) != len(names)
+            or len({id(cell) for cell in cells}) != len(cells)):
+        raise ValueError("invalid callback closure cells")
+    result = []
+    for name, cell in zip(names, cells):
+        if type(cell) is not types.CellType:
+            raise ValueError("invalid closure cell type")
+        captured = cell.cell_contents
+        structure = freeze_factory_metadata_tree(captured)
+        if structure is None:
+            raise ValueError("unsupported captured callback metadata")
+        result.append((
+            name, cell, structure, captured,
+            snapshot_container_identity_tree(captured),
+        ))
+    return tuple(result)
+
+
+def snapshot_global_callback_metadata_tree(callback: object) -> tuple:
+    """Freeze three execution-metadata channels of an exact Python function."""
+    if type(callback) is not types.FunctionType:
+        raise ValueError("global callback must be an exact Python function")
+    channels = (
+        callback.__defaults__,
+        callback.__kwdefaults__,
+        callback.__annotations__,
+    )
+    snapshots = tuple(freeze_factory_metadata_tree(item) for item in channels)
+    if any(snapshot is None for snapshot in snapshots):
+        raise ValueError("unsafe global callback metadata state")
+    # v182: structural equality alone misses replacement of a nested
+    # container by an equal-content object. Require original identities.
+    graphs = tuple(snapshot_container_identity_tree(item) for item in channels)
+    # v183: global callbacks can retain their code and defaults while custom
+    # function attributes change. Pin identity, content and nested containers.
+    attributes = vars(callback)
+    attributes_snapshot = freeze_factory_metadata_tree(attributes)
+    if attributes_snapshot is None:
+        raise ValueError("unsafe global callback attributes")
+    attributes_graph = snapshot_container_identity_tree(attributes)
+    # v184: mutable public identity labels can be edited without changing
+    # a referenced callback's code, defaults or attribute dictionary.
+    labels = (
+        callback.__name__, callback.__qualname__,
+        callback.__module__, callback.__doc__,
+    )
+    label_proofs = tuple(freeze_factory_metadata_tree(label) for label in labels)
+    if any(proof is None for proof in label_proofs):
+        raise ValueError("unsafe global callback identity labels")
+    return (snapshots, graphs, attributes, attributes_snapshot,
+            attributes_graph, label_proofs,
+            snapshot_global_callback_closure(callback),
+            snapshot_callback_own_global_bindings(callback))
+
+
+def verify_global_callback_metadata_tree(callback: object, proof: object) -> bool:
+    """Validate metadata contents without executing the referenced callback."""
+    if (type(callback) is not types.FunctionType or type(proof) is not tuple
+            or len(proof) != 8 or type(proof[0]) is not tuple
+            or type(proof[1]) is not tuple
+            or len(proof[0]) != 3 or len(proof[1]) != 3
+            or type(proof[5]) is not tuple or len(proof[5]) != 4):
+        return False
+    channels = (
+        callback.__defaults__, callback.__kwdefaults__,
+        callback.__annotations__,
+    )
+    attributes = vars(callback)
+    return (
+        all(
+            verify_factory_metadata_tree(value, snapshot)
+            and verify_container_identity_tree(value, graph)
+            for value, snapshot, graph in zip(channels, proof[0], proof[1])
+        )
+        and attributes is proof[2]
+        and verify_factory_metadata_tree(attributes, proof[3])
+        and verify_container_identity_tree(attributes, proof[4])
+        and all(
+            verify_factory_metadata_tree(value, saved)
+            for value, saved in zip(
+                (callback.__name__, callback.__qualname__,
+                 callback.__module__, callback.__doc__), proof[5])
+        )
+        and verify_function_closure_cells(
+            callback.__closure__, callback.__code__.co_freevars, proof[6])
+        and verify_callback_own_global_bindings(callback, proof[7])
+    )
+
+
+def snapshot_function_global_bindings(fn: object, *, max_names: int = 256) -> tuple:
+    """Pin global-dict identity and present/absent co_names bindings."""
+    if type(fn) is not types.FunctionType:
+        raise ValueError("function required")
+    namespace = fn.__globals__
+    names = fn.__code__.co_names
+    if (type(namespace) is not dict or type(names) is not tuple
+            or len(names) > max_names
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid function global names")
+    # v179: a global function object can retain identity while its code
+    # changes in place. Bind its exact code object without invoking it.
+    entries = tuple(
+        (
+            name, name in namespace, namespace.get(name),
+            (namespace[name].__code__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            # v180: identity-pin referenced global function execution metadata.
+            # Do not recurse into global callbacks or invoke their hooks.
+            (namespace[name].__defaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__kwdefaults__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            (namespace[name].__annotations__
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+            # v181: bounded snapshots capture in-place metadata modifications.
+            (snapshot_global_callback_metadata_tree(namespace[name])
+             if name in namespace and type(namespace[name]) is types.FunctionType
+             else None),
+        )
+        for name in names
+    )
+    return (namespace, entries)
+
+
+def verify_function_global_bindings(fn: object, proof: object) -> bool:
+    """Reject changed identity or presence of function code-name bindings."""
+    if (type(fn) is not types.FunctionType
+            or type(proof) is not tuple or len(proof) != 2
+            or type(proof[0]) is not dict
+            or fn.__globals__ is not proof[0]
+            or type(proof[1]) is not tuple
+            or len(proof[1]) > 256):
+        return False
+    names = fn.__code__.co_names
+    if (type(names) is not tuple or len(names) != len(proof[1])
+            or any(type(name) is not str for name in names)
+            or len(set(names)) != len(names)):
+        return False
+    namespace = fn.__globals__
+    for name, entry in zip(names, proof[1]):
+        if (type(entry) is not tuple or len(entry) != 8
+                or type(entry[0]) is not str or entry[0] != name
+                or type(entry[1]) is not bool):
+            return False
+        present = name in namespace
+        if present is not entry[1]:
+            return False
+        if present and namespace[name] is not entry[2]:
+            return False
+        if present and type(namespace[name]) is types.FunctionType:
+            target = namespace[name]
+            if (type(entry[3]) is not types.CodeType
+                    or target.__code__ is not entry[3]
+                    or target.__defaults__ is not entry[4]
+                    or target.__kwdefaults__ is not entry[5]
+                    or target.__annotations__ is not entry[6]
+                    or not verify_global_callback_metadata_tree(target, entry[7])):
+                return False
+        elif any(item is not None for item in entry[3:]):
+            return False
+    return True
+
+
+def verify_function_closure_cells(
+        cells: object, freevars: object, proof: object) -> bool:
+    """Require one distinct cell per ordered free variable and bound contents."""
+    if (type(freevars) is not tuple
+            or any(type(name) is not str for name in freevars)
+            or len(set(freevars)) != len(freevars)):
+        return False
+    if cells is None:
+        return proof is None and not freevars
+    if (type(cells) is not tuple or type(proof) is not tuple
+            or len(cells) != len(proof)
+            or len(cells) != len(freevars)
+            or len({id(cell) for cell in cells}) != len(cells)):
+        return False
+    try:
+        for name, cell, entry in zip(freevars, cells, proof):
+            if (type(cell) is not types.CellType
+                    or type(entry) is not tuple or len(entry) != 5
+                    or entry[0] != name or entry[1] is not cell
+                    or cell.cell_contents is not entry[3]
+                    or not verify_factory_metadata_tree(cell.cell_contents, entry[2])
+                    or not verify_container_identity_tree(
+                        cell.cell_contents, entry[4])):
+                return False
+    except (ValueError, TypeError, RecursionError, RuntimeError):
+        return False
+    return True
+
+
+def verify_factory_metadata_tree(value: object, snapshot: object) -> bool:
+    """Compare frozen structural metadata without executing custom equality."""
+    if type(snapshot) is not tuple or len(snapshot) != 3:
+        return False
+    tag, expected_type, saved = snapshot
+    if type(value) is not expected_type:
+        return False
+    if tag == "function_identity_metadata":
+        return (type(value) is types.FunctionType
+                and type(saved) is tuple and len(saved) == 20
+                and saved[0] is value and type(saved[1]) is types.CodeType
+                and value.__code__ is saved[1]
+                and verify_factory_metadata_tree(value.__defaults__, saved[2])
+                and verify_factory_metadata_tree(value.__kwdefaults__, saved[3])
+                and verify_factory_metadata_tree(value.__annotations__, saved[4])
+                and verify_factory_metadata_tree(vars(value), saved[5])
+                and verify_factory_metadata_tree(value.__name__, saved[6])
+                and verify_factory_metadata_tree(value.__qualname__, saved[7])
+                and verify_factory_metadata_tree(value.__module__, saved[8])
+                and verify_factory_metadata_tree(value.__doc__, saved[9])
+                and value.__defaults__ is saved[10]
+                and value.__kwdefaults__ is saved[11]
+                and value.__annotations__ is saved[12]
+                and vars(value) is saved[13]
+                and verify_container_identity_tree(value.__defaults__, saved[14])
+                and verify_container_identity_tree(value.__kwdefaults__, saved[15])
+                and verify_container_identity_tree(value.__annotations__, saved[16])
+                and verify_container_identity_tree(vars(value), saved[17])
+                and verify_function_global_bindings(value, saved[18])
+                and verify_function_closure_cells(
+                    value.__closure__, value.__code__.co_freevars, saved[19]))
+    if tag == "opaque":
+        return value is saved
+    if tag == "bytearray":
+        return (type(value) is bytearray and type(saved) is bytes
+                and len(value) <= 65536 and bytes(value) == saved)
+    if tag == "float_hex":
+        return (type(value) is float and type(saved) is str
+                and value.hex() not in ("nan", "inf", "-inf")
+                and value.hex() == saved)
+    if tag == "scalar":
+        return type(value) in (str, bytes, int, bool, type(None)) and value == saved
+    if tag != "container" or expected_type not in (dict, list, tuple):
+        return False
+    if type(saved) is not tuple:
+        return False
+    if expected_type is dict:
+        # Python dict iteration order is observable execution state. Existing
+        # key/value checks alone permit pop-and-reinsert reordering of the
+        # same dictionary object. Compare the exact insertion-order sequence.
+        if (len(value) != len(saved)
+                or any(type(key) is not str for key in value)
+                or tuple(value) != tuple(key for key, _child in saved)):
+            return False
+        for key, child in saved:
+            if not verify_factory_metadata_tree(value[key], child):
+                return False
+        return True
+    return (len(value) == len(saved)
+            and all(verify_factory_metadata_tree(item, child)
+                    for item, child in zip(value, saved)))
+
+
+def snapshot_factory_nested_method_metadata(metadata_snapshot: object) -> tuple | None:
+    """Freeze nested metadata for both pinned wrapper methods."""
+    if type(metadata_snapshot) is not tuple or len(metadata_snapshot) != 2:
+        return None
+    snapshots = []
+    for entry in metadata_snapshot:
+        if type(entry) is not tuple or len(entry) != 4:
+            return None
+        fn = entry[0]
+        attributes = freeze_factory_metadata_tree(vars(fn))
+        annotations = freeze_factory_metadata_tree(fn.__annotations__)
+        if attributes is None or annotations is None:
+            return None
+        snapshots.append((fn, attributes, annotations))
+    return tuple(snapshots)
+
+
+def verify_factory_nested_method_metadata(metadata_snapshot: object,
+                                          nested_snapshot: object) -> bool:
+    """Refuse in-place nested list/dict edits in function attributes/annotations."""
+    if type(nested_snapshot) is not tuple or len(nested_snapshot) != 2:
+        return False
+    try:
+        for original, frozen in zip(metadata_snapshot, nested_snapshot):
+            if type(original) is not tuple or len(original) != 4:
+                return False
+            if type(frozen) is not tuple or len(frozen) != 3:
+                return False
+            fn, attributes, annotations = frozen
+            if (fn is not original[0]
+                    or not verify_factory_metadata_tree(vars(fn), attributes)
+                    or not verify_factory_metadata_tree(fn.__annotations__, annotations)):
+                return False
+        return True
+    except (AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
+def snapshot_factory_stream_parameter_state(code_snapshot: object) -> tuple | None:
+    """Freeze mutable default/keyword-default values in pinned wrapper methods."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    snapshots = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            if type(fn) is not type(snapshot_factory_stream_parameter_state):
+                return None
+            defaults = freeze_factory_metadata_tree(fn.__defaults__)
+            kwdefaults = freeze_factory_metadata_tree(fn.__kwdefaults__)
+            if defaults is None or kwdefaults is None:
+                return None
+            # The audited unittest methods must not capture closure variables.
+            if fn.__closure__ is not None:
+                return None
+            snapshots.append((fn, defaults, kwdefaults))
+        return tuple(snapshots)
+    except (AttributeError, TypeError):
+        return None
+
+
+def verify_factory_stream_parameter_state(code_snapshot: object,
+                                          parameter_snapshot: object) -> bool:
+    """Deny in-place parameter-value mutations at each factory checkpoint."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or type(parameter_snapshot) is not tuple or len(parameter_snapshot) != 2):
+        return False
+    try:
+        for code_entry, state in zip(code_snapshot, parameter_snapshot):
+            if (type(code_entry) is not tuple or len(code_entry) != 5
+                    or type(state) is not tuple or len(state) != 3):
+                return False
+            fn, defaults, kwdefaults = state
+            if (fn is not code_entry[0] or fn.__closure__ is not None
+                    or not verify_factory_metadata_tree(fn.__defaults__, defaults)
+                    or not verify_factory_metadata_tree(fn.__kwdefaults__, kwdefaults)):
+                return False
+        return True
+    except (AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
+def snapshot_factory_container_identity(root: object) -> tuple | None:
+    """Retain every reachable built-in container at its structural path.
+
+    Strong references prevent id reuse. Repeated aliases are intentionally
+    recorded at each path. The v118 bounded structural snapshot first rejects
+    cycles, oversized structures, exotic dictionary keys and excess depth.
+    """
+    if freeze_factory_metadata_tree(root) is None:
+        return None
+    nodes = []
+
+    def walk(value, path):
+        if type(value) not in (dict, list, tuple, bytearray):
+            return
+        nodes.append((path, value))
+        if type(value) is bytearray:
+            return
+        if type(value) is dict:
+            for key, child in value.items():
+                walk(child, path + (key,))
+        else:
+            for index, child in enumerate(value):
+                walk(child, path + (index,))
+
+    try:
+        walk(root, ())
+        return tuple(nodes)
+    except (TypeError, RuntimeError, RecursionError):
+        return None
+
+
+def verify_factory_container_identity(root: object, snapshot: object) -> bool:
+    """Refuse swapped equal-content containers or changed alias topology."""
+    if type(snapshot) is not tuple:
+        return False
+    current = snapshot_factory_container_identity(root)
+    if current is None or len(current) != len(snapshot):
+        return False
+    try:
+        for (path, node), saved in zip(current, snapshot):
+            if (type(saved) is not tuple or len(saved) != 2
+                    or type(saved[0]) is not tuple
+                    or path != saved[0] or node is not saved[1]):
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def snapshot_factory_stream_container_identities(
+        code_snapshot: object) -> tuple | None:
+    """Pin nested metadata and default-container identities for both methods."""
+    if type(code_snapshot) is not tuple or len(code_snapshot) != 2:
+        return None
+    records = []
+    try:
+        for entry in code_snapshot:
+            if type(entry) is not tuple or len(entry) != 5:
+                return None
+            fn = entry[0]
+            roots = (vars(fn), fn.__annotations__, fn.__defaults__,
+                     fn.__kwdefaults__)
+            frozen = tuple(snapshot_factory_container_identity(root)
+                           for root in roots)
+            if any(record is None for record in frozen):
+                return None
+            records.append((fn, frozen))
+        return tuple(records)
+    except (TypeError, AttributeError):
+        return None
+
+
+def verify_factory_stream_container_identities(code_snapshot: object,
+                                               identity_snapshot: object) -> bool:
+    """Check all four metadata/default roots at each factory checkpoint."""
+    if (type(code_snapshot) is not tuple or len(code_snapshot) != 2
+            or type(identity_snapshot) is not tuple or len(identity_snapshot) != 2):
+        return False
+    try:
+        for code_entry, record in zip(code_snapshot, identity_snapshot):
+            if (type(record) is not tuple or len(record) != 2
+                    or record[0] is not code_entry[0]
+                    or type(record[1]) is not tuple or len(record[1]) != 4):
+                return False
+            fn = record[0]
+            roots = (vars(fn), fn.__annotations__, fn.__defaults__,
+                     fn.__kwdefaults__)
+            if any(not verify_factory_container_identity(root, saved)
+                   for root, saved in zip(roots, record[1])):
+                return False
+        return True
+    except (AttributeError, TypeError, RuntimeError, RecursionError):
+        return False
+
+
+def verify_factory_probe_runner_configuration_binding(runner: object,
+                                                      first: object,
+                                                      second: object) -> bool:
+    """Require both factory collectors to inherit the exact runner settings.
+
+    This checks the result constructor contract without running tests: both
+    inert collectors must retain the runner-owned output stream and the
+    original descriptions/verbosity values, with no silent redirection.
+    """
+    if (first is second
+            or not verify_text_test_runner_configuration(runner)):
+        return False
+    try:
+        runner_state = vars(runner)
+        for result in (first, second):
+            if type(result) is not TrackingTextTestResult:
+                return False
+            state = vars(result)
+            if (state.get("stream") is not runner_state.get("stream")
+                    or type(state.get("descriptions")) is not bool
+                    or state["descriptions"] is not runner_state.get("descriptions")
+                    or type(runner_state.get("verbosity")) is not int
+                    or state.get("showAll") is not (runner_state["verbosity"] > 1)
+                    or state.get("dots") is not (runner_state["verbosity"] == 1)):
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return False
+
+
+def verify_runner_result_factory_output(runner: object, callback_snapshot: object,
+                                        subtest_snapshot: object = None,
+                                        lifecycle_snapshot: object = None,
+                                        verdict_snapshot: object = None,
+                                        base_snapshot: object = None,
+                                        text_snapshot: object = None) -> bool:
+    """Create one inert probe result and verify its evidence contract.
+
+    This is a pre-execution factory probe: no tests are run or identities
+    issued. A poisoned factory returning an untracked collector fails closed.
+    """
+    if (not verify_text_test_runner_configuration(runner)
+            or not verify_runner_instance_method_bindings(runner)):
+        return False
+    try:
+        stream_snapshot = snapshot_factory_runner_stream_delegate(runner)
+        dispatch_snapshot = snapshot_factory_stream_dispatch(runner)
+        method_snapshot = snapshot_factory_stream_method_code(dispatch_snapshot)
+        metadata_snapshot = snapshot_factory_stream_method_metadata(method_snapshot)
+        nested_snapshot = snapshot_factory_nested_method_metadata(metadata_snapshot)
+        parameter_snapshot = snapshot_factory_stream_parameter_state(method_snapshot)
+        identity_snapshot = snapshot_factory_stream_container_identities(method_snapshot)
+        if (stream_snapshot is None or dispatch_snapshot is None
+                or method_snapshot is None or metadata_snapshot is None
+                or nested_snapshot is None or parameter_snapshot is None
+                or identity_snapshot is None):
+            return False
+        # Two separate retained probe objects expose reused collectors and
+        # factories that alternate between clean and contaminated outputs.
+        first = runner._makeResult()
+        if not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot)):
+            return False
+        second = runner._makeResult()
+        if (not (verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot))
+                or first is second):
+            return False
+        if not verify_factory_probe_runner_configuration_binding(runner, first, second):
+            return False
+        for result in (first, second):
+            if (not verify_tracking_result_instance_bindings(result, callback_snapshot)
+                    or type(result.testsRun) is not int or result.testsRun != 0):
+                return False
+            state = vars(result)
+            if (not all(type(state.get(name)) is list and not state[name]
+                        for name in RESULT_INITIAL_LIST_FIELDS)
+                    or not verify_result_initial_standard_state(result)):
+                return False
+        if subtest_snapshot is None:
+            subtest_snapshot = snapshot_subtest_result_callback()
+        if lifecycle_snapshot is None:
+            lifecycle_snapshot = snapshot_result_run_lifecycle()
+        if verdict_snapshot is None:
+            verdict_snapshot = snapshot_result_verdict_method()
+        if base_snapshot is None:
+            base_snapshot = snapshot_base_result_callbacks()
+        if text_snapshot is None:
+            text_snapshot = snapshot_text_result_callbacks()
+        return ((verify_factory_stream_method_code(runner, stream_snapshot, dispatch_snapshot,
+                                                  method_snapshot)
+                and verify_factory_stream_method_metadata(method_snapshot, metadata_snapshot)
+                and verify_factory_nested_method_metadata(metadata_snapshot, nested_snapshot)
+                and verify_factory_stream_parameter_state(method_snapshot, parameter_snapshot)
+                and verify_factory_stream_container_identities(method_snapshot, identity_snapshot))
+                and verify_factory_probe_runner_configuration_binding(runner, first, second)
+                and verify_result_probe_journal_independence(first, second)
+                and verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
+                and verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
+                and verify_factory_probe_verdict_execution(first, second,
+                                                           verdict_snapshot,
+                                                           subtest_snapshot,
+                                                           lifecycle_snapshot,
+                                                           callback_snapshot,
+                                                           base_snapshot,
+                                                           text_snapshot))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+BASE_RESULT_CALLBACK_METHODS = (
+    "startTest", "stopTest", "addSuccess", "addFailure", "addError",
+    "addSkip", "addExpectedFailure", "addUnexpectedSuccess",
+)
+
+
+def snapshot_base_result_callbacks() -> dict | None:
+    """Pin upstream unittest.TestResult evidence callbacks and their code."""
+    snapshot = {}
+    for name in BASE_RESULT_CALLBACK_METHODS:
+        function = vars(unittest.TestResult).get(name)
+        if type(function) is not type(snapshot_base_result_callbacks):
+            return None
+        metadata = vars(function)
+        if set(metadata) - {"__wrapped__"}:
+            return None
+        wrapped = metadata.get("__wrapped__")
+        if wrapped is not None and type(wrapped) is not type(snapshot_base_result_callbacks):
+            return None
+        wrapped_snapshot = (wrapped, wrapped.__code__) if wrapped is not None else None
+        snapshot[name] = (function, function.__code__, wrapped_snapshot)
+    return snapshot
+
+
+def verify_base_result_callback_snapshot(snapshot: object) -> bool:
+    """Fail closed if an upstream result callback or its code changed."""
+    if type(snapshot) is not dict or set(snapshot) != set(BASE_RESULT_CALLBACK_METHODS):
+        return False
+    for name, pair in snapshot.items():
+        if (type(pair) is not tuple or len(pair) != 3
+                or type(pair[0]) is not type(snapshot_base_result_callbacks)
+                or type(pair[1]) is not type(snapshot_base_result_callbacks.__code__)
+                or vars(unittest.TestResult).get(name) is not pair[0]
+                or pair[0].__code__ is not pair[1]):
+            return False
+    return True
+
+
+def snapshot_text_result_callbacks() -> dict | None:
+    """Pin resolved TextTestResult methods used by our result subclass.
+
+    This covers intermediate TextTestResult overrides as well as inherited
+    TestResult callbacks. Method objects and code are checked after execution.
+    """
+    snapshot = {}
+    for name in BASE_RESULT_CALLBACK_METHODS:
+        method = inspect.getattr_static(unittest.TextTestResult, name, None)
+        if type(method) is not type(snapshot_text_result_callbacks):
+            return None
+        snapshot[name] = (method, method.__code__)
+    return snapshot
+
+
+def verify_text_result_callback_snapshot(snapshot: object) -> bool:
+    """Fail closed on changed TextTestResult dispatch or executable code."""
+    if type(snapshot) is not dict or set(snapshot) != set(BASE_RESULT_CALLBACK_METHODS):
+        return False
+    try:
+        for name, pair in snapshot.items():
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not type(snapshot_text_result_callbacks)
+                    or type(pair[1]) is not type(snapshot_text_result_callbacks.__code__)
+                    or inspect.getattr_static(unittest.TextTestResult, name, None) is not pair[0]
+                    or pair[0].__code__ is not pair[1]):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_text_result_callback_parameters(snapshot: object) -> bool:
+    """Deny runtime changes to intermediate result callback defaults/metadata.
+
+    The eight standard TextTestResult callback implementations do not use
+    positional defaults, keyword defaults, or dynamic function attributes.
+    Method identity and executable code remain checked separately by v85.
+    """
+    if not verify_text_result_callback_snapshot(snapshot):
+        return False
+    try:
+        for function, _code in snapshot.values():
+            if (function.__defaults__ is not None
+                    or function.__kwdefaults__ is not None
+                    or type(function.__dict__) is not dict
+                    or function.__dict__):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_base_result_callback_parameters(snapshot: object) -> bool:
+    """Require base unittest callback functions to retain clean parameters.
+
+    This complements the identity/code pinning of v83-v84 and prevents
+    persistent defaults or metadata modifications that preserve __code__.
+    """
+    if not verify_base_result_callback_snapshot(snapshot):
+        return False
+    try:
+        for function, _code, wrapped_snapshot in snapshot.values():
+            metadata = vars(function)
+            if (function.__defaults__ is not None
+                    or function.__kwdefaults__ is not None
+                    or type(metadata) is not dict
+                    or set(metadata) - {"__wrapped__"}):
+                return False
+            wrapped = metadata.get("__wrapped__")
+            if wrapped_snapshot is None:
+                if wrapped is not None:
+                    return False
+            elif (type(wrapped_snapshot) is not tuple
+                  or len(wrapped_snapshot) != 2
+                  or wrapped is not wrapped_snapshot[0]
+                  or type(wrapped) is not type(verify_base_result_callback_parameters)
+                  or wrapped.__code__ is not wrapped_snapshot[1]
+                  or wrapped.__defaults__ is not None
+                  or wrapped.__kwdefaults__ is not None
+                  or type(vars(wrapped)) is not dict
+                  or vars(wrapped)):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+RESULT_RUN_LIFECYCLE_METHODS = ("startTestRun", "stopTestRun", "stop")
+
+
+def snapshot_result_run_lifecycle() -> dict | None:
+    """Pin upstream unittest.TestResult run-control methods and their code."""
+    snapshot = {}
+    for name in RESULT_RUN_LIFECYCLE_METHODS:
+        method = vars(unittest.TestResult).get(name)
+        if type(method) is not type(snapshot_result_run_lifecycle):
+            return None
+        snapshot[name] = (method, method.__code__)
+    return snapshot
+
+
+def verify_result_run_lifecycle(snapshot: object) -> bool:
+    """Reject changed run-control methods, executable code and defaults."""
+    if type(snapshot) is not dict or set(snapshot) != set(RESULT_RUN_LIFECYCLE_METHODS):
+        return False
+    try:
+        for name, pair in snapshot.items():
+            if (type(pair) is not tuple or len(pair) != 2
+                    or type(pair[0]) is not type(verify_result_run_lifecycle)
+                    or type(pair[1]) is not type(verify_result_run_lifecycle.__code__)
+                    or vars(unittest.TestResult).get(name) is not pair[0]
+                    or pair[0].__code__ is not pair[1]
+                    or pair[0].__defaults__ is not None
+                    or pair[0].__kwdefaults__ is not None
+                    or type(vars(pair[0])) is not dict
+                    or vars(pair[0])):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_result_instance_run_lifecycle(result: object, snapshot: object) -> bool:
+    """Reject per-result run-control shadows and unexpected class dispatch.
+
+    This checks the actual executed collector, supplementing the v90
+    unittest.TestResult class-level lifecycle snapshot.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_result_run_lifecycle(snapshot)):
+        return False
+    try:
+        state = vars(result)
+        for name in RESULT_RUN_LIFECYCLE_METHODS:
+            if name in state:
+                return False
+            expected = inspect.getattr_static(unittest.TextTestResult, name, None)
+            if (expected is not snapshot[name][0]
+                    or inspect.getattr_static(TrackingTextTestResult, name, None) is not expected):
+                return False
+            bound = getattr(result, name)
+            if (getattr(bound, "__self__", None) is not result
+                    or getattr(bound, "__func__", None) is not expected):
+                return False
+        return True
+    except (AttributeError, TypeError):
+        return False
+
+
+def snapshot_subtest_result_callback() -> tuple | None:
+    """Pin distinct TestResult and TextTestResult subtest implementations."""
+    base = vars(unittest.TestResult).get("addSubTest")
+    text_method = vars(unittest.TextTestResult).get("addSubTest")
+    if (type(base) is not type(snapshot_subtest_result_callback)
+            or type(text_method) is not type(snapshot_subtest_result_callback)):
+        return None
+    return (base, base.__code__, text_method, text_method.__code__)
+
+
+def verify_subtest_result_callback(snapshot: object) -> bool:
+    """Fail closed on mutation of either legitimate subtest callback layer."""
+    if (type(snapshot) is not tuple or len(snapshot) != 4
+            or type(snapshot[0]) is not type(verify_subtest_result_callback)
+            or type(snapshot[1]) is not type(verify_subtest_result_callback.__code__)
+            or type(snapshot[2]) is not type(verify_subtest_result_callback)
+            or type(snapshot[3]) is not type(verify_subtest_result_callback.__code__)):
+        return False
+    try:
+        base, base_code, text_method, text_code = snapshot
+        closure = text_method.__closure__
+        return (vars(unittest.TestResult).get("addSubTest") is base
+                and base.__code__ is base_code
+                and vars(unittest.TextTestResult).get("addSubTest") is text_method
+                and text_method.__code__ is text_code
+                and inspect.getattr_static(TrackingTextTestResult, "addSubTest", None) is text_method
+                and base.__defaults__ is None
+                and base.__kwdefaults__ is None
+                and base.__closure__ is None
+                and type(vars(base)) is dict and not vars(base)
+                and text_method.__defaults__ is None
+                and text_method.__kwdefaults__ is None
+                and type(closure) is tuple and len(closure) == 1
+                and closure[0].cell_contents is unittest.TextTestResult
+                and type(vars(text_method)) is dict and not vars(text_method))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def verify_executed_subtest_callback_binding(result: object, snapshot: object) -> bool:
+    """Require the executed collector's addSubTest to bind to its pinned class method.
+
+    This complements the two class callback snapshots from v95 and rejects
+    instance-level subtest dispatch shadowing on the actual result object.
+    """
+    if (type(result) is not TrackingTextTestResult
+            or not verify_subtest_result_callback(snapshot)):
+        return False
+    try:
+        if "addSubTest" in vars(result):
+            return False
+        expected = snapshot[2]
+        if inspect.getattr_static(type(result), "addSubTest", None) is not expected:
+            return False
+        bound = getattr(result, "addSubTest")
+        return (getattr(bound, "__self__", None) is result
+                and getattr(bound, "__func__", None) is expected)
+    except (AttributeError, TypeError):
+        return False
+
+
+def verify_factory_probe_subtest_bindings(first: object, second: object,
+                                          snapshot: object) -> bool:
+    """Require two distinct inert result-factory outputs to bind addSubTest safely.
+
+    This complements v96's post-execution guard and catches poisoned factory
+    output before synthetic suite execution, without invoking the callbacks.
+    """
+    return (first is not second
+            and verify_executed_subtest_callback_binding(first, snapshot)
+            and verify_executed_subtest_callback_binding(second, snapshot))
+
+
+def verify_factory_probe_run_lifecycle_bindings(first: object, second: object,
+                                                snapshot: object) -> bool:
+    """Require independent inert factory results with original run-control bindings.
+
+    This complements v91's executed-result lifecycle check without invoking
+    startTestRun, stopTestRun or stop during factory preflight.
+    """
+    return (first is not second
+            and verify_result_instance_run_lifecycle(first, snapshot)
+            and verify_result_instance_run_lifecycle(second, snapshot))
+
+
+def verify_factory_probe_verdict_bindings(first: object, second: object,
+                                          snapshot: object) -> bool:
+    """Require two distinct inert collectors with original wasSuccessful bindings.
+
+    This reuses the captured v73/v92 function and parameter evidence without
+    invoking either collector's verdict method during factory preflight.
+    """
+    return (first is not second
+            and verify_result_verdict_execution_parameters(snapshot)
+            and verify_result_verdict_method(first, snapshot)
+            and verify_result_verdict_method(second, snapshot))
+
+
+def verify_factory_probe_verdict_execution(first: object, second: object,
+                                           snapshot: object,
+                                           subtest_snapshot: object = None,
+                                           lifecycle_snapshot: object = None,
+                                           callback_snapshot: object = None,
+                                           base_snapshot: object = None,
+                                           text_snapshot: object = None) -> bool:
+    """Keep both factory probes' original evidence fixed across both verdicts.
+
+    The first result is rechecked after verifying the second, preventing a
+    second-probe call from silently replacing the first probe's clean lists.
+    """
+    if subtest_snapshot is None:
+        subtest_snapshot = snapshot_subtest_result_callback()
+    if lifecycle_snapshot is None:
+        lifecycle_snapshot = snapshot_result_run_lifecycle()
+    if callback_snapshot is None:
+        callback_snapshot = snapshot_tracking_result_callbacks()
+    # The strict runner forwards the original validated upstream snapshots.
+    # Direct legacy helper callers may supply no snapshots for compatibility.
+    if base_snapshot is None:
+        base_snapshot = snapshot_base_result_callbacks()
+    if text_snapshot is None:
+        text_snapshot = snapshot_text_result_callbacks()
+    if (first is second
+            or not verify_factory_probe_verdict_bindings(first, second, snapshot)
+            or not verify_factory_probe_subtest_bindings(first, second, subtest_snapshot)
+            or not verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
+            or not verify_tracking_result_instance_bindings(first, callback_snapshot)
+            or not verify_tracking_result_instance_bindings(second, callback_snapshot)
+            or not verify_base_result_callback_parameters(base_snapshot)
+            or not verify_text_result_callback_parameters(text_snapshot)
+            or not verify_result_probe_journal_independence(first, second)):
+        return False
+    try:
+        fields = RESULT_INITIAL_LIST_FIELDS + RESULT_STANDARD_LIST_FIELDS
+        expected = []
+        original_keys = []
+        original_other_state = []
+        immutable_types = (bool, int, float, str, bytes, type(None))
+        for result in (first, second):
+            state = vars(result)
+            if (not verify_result_initial_standard_state(result)
+                    or type(state.get("testsRun")) is not int
+                    or state["testsRun"] != 0):
+                return False
+            expected.append(tuple(state[name] for name in fields))
+            original_keys.append(frozenset(state))
+            # Keep original references alive, avoiding id-reuse false positives.
+            # Only exact built-in scalar types are compared by value; every
+            # other non-journal attribute must retain object identity.
+            original_other_state.append({
+                name: (value, type(value) in immutable_types)
+                for name, value in state.items() if name not in fields
+            })
+        for result in (first, second):
+            if not verify_executed_result_verdict_consistency(result, snapshot):
+                return False
+            if (not verify_factory_probe_verdict_bindings(first, second, snapshot)
+                    or not verify_factory_probe_subtest_bindings(first, second,
+                                                                 subtest_snapshot)
+                    or not verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                       lifecycle_snapshot)
+                    or not verify_tracking_result_instance_bindings(first, callback_snapshot)
+                    or not verify_tracking_result_instance_bindings(second, callback_snapshot)
+                    or not verify_base_result_callback_parameters(base_snapshot)
+                    or not verify_text_result_callback_parameters(text_snapshot)):
+                return False
+            for probe, originals, keys, other in zip(
+                    (first, second), expected, original_keys, original_other_state):
+                state = vars(probe)
+                if (frozenset(state) != keys
+                        or any(name not in state
+                               or type(state[name]) is not type(previous)
+                               or (state[name] != previous if scalar
+                                   else state[name] is not previous)
+                               for name, (previous, scalar) in other.items())
+                        or not verify_result_initial_standard_state(probe)
+                        or type(state.get("testsRun")) is not int
+                        or state["testsRun"] != 0
+                        or any(type(state.get(name)) is not list
+                               or state[name] is not original
+                               or state[name]
+                               for name, original in zip(fields, originals))):
+                    return False
+        return (verify_result_probe_journal_independence(first, second)
+                and verify_factory_probe_verdict_bindings(first, second, snapshot)
+                and verify_factory_probe_subtest_bindings(first, second,
+                                                          subtest_snapshot)
+                and verify_factory_probe_run_lifecycle_bindings(first, second,
+                                                                lifecycle_snapshot)
+                and verify_tracking_result_instance_bindings(first, callback_snapshot)
+                and verify_tracking_result_instance_bindings(second, callback_snapshot)
+                and verify_base_result_callback_parameters(base_snapshot)
+                and verify_text_result_callback_parameters(text_snapshot))
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return False
+
+
+def loaded_test_objects(suite: unittest.TestSuite) -> list[unittest.TestCase]:
+    """Retain actual loaded objects while unittest runs; refuse other items."""
+    objects = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            objects.extend(loaded_test_objects(item))
+        elif isinstance(item, unittest.TestCase):
+            objects.append(item)
+        else:
+            raise ValueError("PP_CI_UNEXPECTED_LOADED_ITEM")
+    return objects
+
+
+def verify_loaded_test_class_bindings(cases: object) -> bool:
+    """Each loaded TestCase class must be the named class in its suite module."""
+    if type(cases) is not list or not cases:
+        return False
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return False
+        cls = type(case)
+        suite_name = cls.__module__
+        if suite_name not in SUITES:
+            return False
+        module = sys.modules.get(suite_name)
+        if (module is None or getattr(module, cls.__name__, None) is not cls
+                or cls.__qualname__ != cls.__name__):
+            return False
+        method = getattr(case, "_testMethodName", None)
+        if (type(method) is not str or not method.startswith("test_")
+                or not callable(getattr(cls, method, None))):
+            return False
+    return True
+
+
+TEST_CASE_DISPATCH_METHODS = ("run", "__call__", "id")
+
+
+def snapshot_unittest_case_dispatch() -> dict | None:
+    """Pin core TestCase dispatch and identity functions with code objects."""
+    snapshot = {}
+    for name in TEST_CASE_DISPATCH_METHODS:
+        function = vars(unittest.TestCase).get(name)
+        if type(function) is not type(snapshot_unittest_case_dispatch):
+            return None
+        snapshot[name] = (function, function.__code__)
+    return snapshot
+
+
+def verify_unittest_case_dispatch_snapshot(snapshot: object) -> bool:
+    """Reject dispatch rebinding or in-place code replacement."""
+    return (
+        type(snapshot) is dict
+        and set(snapshot) == set(TEST_CASE_DISPATCH_METHODS)
+        and all(
+            type(pair) is tuple and len(pair) == 2
+            and type(pair[0]) is type(snapshot_unittest_case_dispatch)
+            and type(pair[1]) is type(snapshot_unittest_case_dispatch.__code__)
+            and vars(unittest.TestCase).get(name) is pair[0]
+            and pair[0].__code__ is pair[1]
+            for name, pair in snapshot.items()
+        )
+    )
+
+
+def verify_loaded_test_case_dispatch(cases: object, snapshot: object) -> bool:
+    """Reject TestCase subclass and instance overrides of dispatch methods."""
+    if (type(cases) is not list or not cases
+            or not verify_unittest_case_dispatch_snapshot(snapshot)):
+        return False
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return False
+        cls = type(case)
+        try:
+            attributes = vars(case)
+            for name, (function, _) in snapshot.items():
+                if name in attributes:
+                    return False
+                if inspect.getattr_static(cls, name) is not function:
+                    return False
+                bound = getattr(case, name)
+                if (getattr(bound, "__self__", None) is not case
+                        or getattr(bound, "__func__", None) is not function):
+                    return False
+        except (AttributeError, TypeError):
+            return False
+    return True
+
+
+def snapshot_loaded_test_methods(cases: object) -> dict | None:
+    """Pin the exact class-level test functions selected by unittest.
+
+    Reject instance-level overrides, descriptors and inherited methods.
+    Only the registered class's own ordinary function may be executed.
+    """
+    if type(cases) is not list or not cases:
+        return None
+    selected = {}
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return None
+        cls = type(case)
+        method = getattr(case, "_testMethodName", None)
+        if (type(method) is not str or not method.startswith("test_")
+                or method in vars(case)):
+            return None
+        source_function = vars(cls).get(method)
+        if (type(source_function) is not type(snapshot_loaded_test_methods)
+                or source_function.__module__ != cls.__module__):
+            return None
+        key = (cls, method)
+        previous = selected.get(key)
+        if previous is not None and previous is not source_function:
+            return None
+        selected[key] = source_function
+    return selected if selected else None
+
+
+def verify_loaded_test_method_snapshot(snapshot: object) -> bool:
+    """No audited class-level test method can be rebound or removed."""
+    return (type(snapshot) is dict and bool(snapshot)
+            and all(
+                type(cls) is type and type(method) is str
+                and vars(cls).get(method) is source_function
+                for (cls, method), source_function in snapshot.items()
+            ))
+
+
+def snapshot_test_method_code(methods: object) -> dict | None:
+    """Retain exact code objects for the selected, registered test methods."""
+    if type(methods) is not dict or not methods:
+        return None
+    snapshot = {}
+    for key, function in methods.items():
+        if (type(key) is not tuple or len(key) != 2
+                or type(function) is not type(snapshot_test_method_code)):
+            return None
+        code = getattr(function, "__code__", None)
+        if type(code) is not type(snapshot_test_method_code.__code__):
+            return None
+        snapshot[key] = (function, code)
+    return snapshot
+
+
+def verify_test_method_code_snapshot(snapshot: object) -> bool:
+    """A class method's function and its executable code must remain pinned."""
+    return (type(snapshot) is dict and bool(snapshot)
+            and all(
+                type(key) is tuple and len(key) == 2
+                and type(pair) is tuple and len(pair) == 2
+                and type(pair[0]) is type(snapshot_test_method_code)
+                and pair[0].__code__ is pair[1]
+                for key, pair in snapshot.items()
+            ))
+
+
+def verify_test_method_execution_parameters(methods: object) -> bool:
+    """Scoped TestCase methods must have no mutable call-time defaults/closures.
+
+    unittest runs the selected methods without supplying extra arguments.
+    Disallow hidden default and closure state instead of attempting to
+    certify that mutable objects have not changed.
+    """
+    return (type(methods) is dict and bool(methods)
+            and all(
+                type(fn) is type(verify_test_method_execution_parameters)
+                and fn.__defaults__ is None
+                and fn.__kwdefaults__ is None
+                and fn.__closure__ is None
+                for fn in methods.values()
+            ))
+
+
+def verify_test_method_global_namespace(methods: object) -> bool:
+    """Each selected test function must execute in its audited suite module.
+
+    The __module__ string alone is spoofable. The actual __globals__ mapping
+    must be the dictionary of the same registered module that owns the class.
+    This does not attest changes to individual globals within that mapping.
+    """
+    if type(methods) is not dict or not methods:
+        return False
+    for key, fn in methods.items():
+        if type(key) is not tuple or len(key) != 2:
+            return False
+        cls, method = key
+        if (type(cls) is not type or type(method) is not str
+                or cls.__module__ not in SUITES
+                or type(fn) is not type(verify_test_method_global_namespace)
+                or fn.__module__ != cls.__module__):
+            return False
+        module = sys.modules.get(cls.__module__)
+        if module is None or fn.__globals__ is not vars(module):
+            return False
+    return True
+
+
+TEST_FIXTURE_HOOKS = ("setUp", "tearDown", "setUpClass", "tearDownClass")
+
+
+def snapshot_test_fixture_hooks(cases: object) -> dict | None:
+    """Pin static unittest fixture descriptors and their exact code objects.
+
+    inspect.getattr_static avoids invoking descriptors while taking the
+    snapshot. Instance-level hook shadowing is never accepted.
+    """
+    if type(cases) is not list or not cases:
+        return None
+    result = {}
+    for case in cases:
+        if not isinstance(case, unittest.TestCase):
+            return None
+        cls = type(case)
+        for hook in TEST_FIXTURE_HOOKS:
+            if hook in vars(case):
+                return None
+            try:
+                descriptor = inspect.getattr_static(cls, hook)
+            except AttributeError:
+                return None
+            fn = descriptor.__func__ if isinstance(
+                descriptor, (classmethod, staticmethod)
+            ) else descriptor
+            if type(fn) is not type(snapshot_test_fixture_hooks):
+                return None
+            key = (cls, hook)
+            if key not in result:
+                result[key] = (descriptor, fn, fn.__code__)
+    return result if result else None
+
+
+def verify_test_fixture_hook_snapshot(snapshot: object, cases: object) -> bool:
+    """Reject fixture rebinding, code replacement or instance shadowing."""
+    if (type(snapshot) is not dict or not snapshot
+            or type(cases) is not list or not cases):
+        return False
+    if any(
+        not isinstance(case, unittest.TestCase)
+        or any(hook in vars(case) for hook in TEST_FIXTURE_HOOKS)
+        for case in cases
+    ):
+        return False
+    expected_keys = {
+        (type(case), hook)
+        for case in cases for hook in TEST_FIXTURE_HOOKS
+    }
+    if set(snapshot) != expected_keys:
+        return False
+    for (cls, hook), record in snapshot.items():
+        if type(record) is not tuple or len(record) != 3:
+            return False
+        descriptor, fn, code = record
+        try:
+            current = inspect.getattr_static(cls, hook)
+        except AttributeError:
+            return False
+        if current is not descriptor or fn.__code__ is not code:
+            return False
+    return True
+
+
+def verify_fixture_hook_execution_context(snapshot: object) -> bool:
+    """Fail closed on hidden fixture parameters or foreign function globals.
+
+    The module-name attribute is insufficient: each callable must execute
+    with the actual dictionary of the module declaring its function.
+    """
+    if type(snapshot) is not dict or not snapshot:
+        return False
+    for record in snapshot.values():
+        if type(record) is not tuple or len(record) != 3:
+            return False
+        _, fn, _ = record
+        if (type(fn) is not type(verify_fixture_hook_execution_context)
+                or fn.__defaults__ is not None
+                or fn.__kwdefaults__ is not None
+                or fn.__closure__ is not None
+                or type(fn.__module__) is not str):
+            return False
+        module = sys.modules.get(fn.__module__)
+        if module is None or fn.__globals__ is not vars(module):
+            return False
+    return True
+
+
+MODULE_FIXTURE_HOOKS = ("setUpModule", "tearDownModule")
+
+
+def verify_module_fixture_hooks_absent() -> bool:
+    """Refuse module-level unittest hooks in every registered security suite.
+
+    None of the audited suites declares module-wide fixtures. Rejecting any
+    such hook, including a new one introduced during execution, prevents
+    unreviewed module-level setup/teardown from influencing test outcomes.
+    """
+    for name in SUITES:
+        module = sys.modules.get(name)
+        if module is None or type(vars(module)) is not dict:
+            return False
+        if any(hook in vars(module) for hook in MODULE_FIXTURE_HOOKS):
+            return False
+    return True
+
+
+def verify_suite_loader_hook_absent() -> bool:
+    """Refuse registered module load_tests hooks in current import state."""
+    for name in SUITES:
+        module = sys.modules.get(name)
+        if module is None or "load_tests" in vars(module):
+            return False
+    return True
+
+
+def verify_loader_hook_not_declared(root: Path = ROOT) -> bool:
+    """Source preflight before unittest's loader could invoke load_tests.
+
+    Forbid any binding of the reserved module-loader hook name in the
+    registered source. AST inspection does not execute the suite.
+    """
+    try:
+        for name in SUITES:
+            source = root / f"{name}.py"
+            if source.is_symlink() or not source.is_file():
+                return False
+            tree = ast.parse(source.read_text(encoding="utf-8"))
+            if any(
+                (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                   ast.ClassDef)) and node.name == "load_tests")
+                or (isinstance(node, ast.Name) and node.id == "load_tests"
+                    and isinstance(node.ctx, (ast.Store, ast.Del)))
+                for node in ast.walk(tree)
+            ):
+                return False
+    except (OSError, UnicodeError, SyntaxError, ValueError):
+        return False
+    return True
+
+
+def verify_unittest_loader_configuration(loader: object) -> bool:
+    """Require a standard, unfiltered unittest loader for scoped discovery.
+
+    Do not merely compare with mutable TestLoader class attributes: enforce
+    concrete expected values and reject replacement of the default loader.
+    """
+    return (
+        type(loader) is unittest.TestLoader
+        and unittest.defaultTestLoader is loader
+        and type(loader.testMethodPrefix) is str
+        and loader.testMethodPrefix == "test"
+        and loader.testNamePatterns is None
+        and loader.suiteClass is unittest.TestSuite
+        and loader.sortTestMethodsUsing is unittest.util.three_way_cmp
+    )
+
+
+LOADER_METHODS = (
+    "loadTestsFromName", "loadTestsFromModule",
+    "loadTestsFromTestCase", "getTestCaseNames",
+)
+
+
+def snapshot_unittest_loader_methods() -> dict | None:
+    """Pin actual unittest.TestLoader methods and executable code objects."""
+    snapshot = {}
+    for method in LOADER_METHODS:
+        fn = vars(unittest.TestLoader).get(method)
+        if type(fn) is not type(snapshot_unittest_loader_methods):
+            return None
+        snapshot[method] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_unittest_loader_method_snapshot(snapshot: object) -> bool:
+    """Reject changed loader class methods even when settings remain normal."""
+    return (
+        type(snapshot) is dict
+        and set(snapshot) == set(LOADER_METHODS)
+        and all(
+            type(record) is tuple
+            and len(record) == 2
+            and type(record[0]) is type(snapshot_unittest_loader_methods)
+            and vars(unittest.TestLoader).get(method) is record[0]
+            and record[0].__code__ is record[1]
+            for method, record in snapshot.items()
+        )
+    )
+
+
+def verify_loader_instance_method_bindings(loader: object) -> bool:
+    """Refuse loader-instance shadowing of audited TestLoader class methods.
+
+    An instance attribute can bypass an unchanged TestLoader class method.
+    Require every selected method to resolve to that class's exact function.
+    """
+    if type(loader) is not unittest.TestLoader:
+        return False
+    for name in LOADER_METHODS:
+        if name in vars(loader):
+            return False
+        function = vars(unittest.TestLoader).get(name)
+        resolved = getattr(loader, name, None)
+        if (type(function) is not type(verify_loader_instance_method_bindings)
+                or getattr(resolved, "__self__", None) is not loader
+                or getattr(resolved, "__func__", None) is not function):
+            return False
+    return True
+
+
+SUITE_METHODS = ("addTest", "addTests", "countTestCases", "__iter__", "run")
+
+
+def snapshot_unittest_suite_methods() -> dict | None:
+    """Pin resolved TestSuite implementation and executable code objects.
+
+    Include inherited BaseTestSuite implementations and reject descriptors
+    that are not ordinary functions. This is an in-process mutation check.
+    """
+    snapshot = {}
+    for name in SUITE_METHODS:
+        try:
+            fn = inspect.getattr_static(unittest.TestSuite, name)
+        except AttributeError:
+            return None
+        if type(fn) is not type(snapshot_unittest_suite_methods):
+            return None
+        snapshot[name] = (fn, fn.__code__)
+    return snapshot
+
+
+def verify_unittest_suite_method_snapshot(snapshot: object) -> bool:
+    """Reject suite-method rebinding and in-place __code__ substitution."""
+    if type(snapshot) is not dict or set(snapshot) != set(SUITE_METHODS):
+        return False
+    for name, record in snapshot.items():
+        if (type(record) is not tuple or len(record) != 2
+                or type(record[0]) is not type(snapshot_unittest_suite_methods)
+                or type(record[1]) is not type(snapshot_unittest_suite_methods.__code__)):
+            return False
+        try:
+            current = inspect.getattr_static(unittest.TestSuite, name)
+        except AttributeError:
+            return False
+        if current is not record[0] or current.__code__ is not record[1]:
+            return False
+    return True
+
+
+def verify_suite_instance_method_bindings(suite: object) -> bool:
+    """Reject shadowed execution methods on an exact TestSuite instance.
+
+    Covers the outer combined suite and each nested suite before execution.
+    Instance dictionaries must not override any audited method, and bound
+    methods must resolve to the exact inherited or local class function.
+    """
+    if type(suite) is not unittest.TestSuite:
+        return False
+    try:
+        attributes = vars(suite)
+        for name in SUITE_METHODS:
+            if name in attributes:
+                return False
+            expected = inspect.getattr_static(unittest.TestSuite, name)
+            actual = getattr(suite, name)
+            if (type(expected) is not type(verify_suite_instance_method_bindings)
+                    or getattr(actual, "__self__", None) is not suite
+                    or getattr(actual, "__func__", None) is not expected):
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def verify_nested_suite_instance_bindings(suite: object) -> bool:
+    """Fail closed on invalid nested suite structure without recursion.
+
+    Reuse the iterative object walk, so cyclic structures cannot exhaust the
+    recursion stack before the later retained-suite preflight runs.
+    """
+    return snapshot_nested_suite_instances(suite) is not None
+
+
+def snapshot_nested_suite_instances(suite: object) -> tuple | None:
+    """Retain each exact nested suite object for a post-execution audit.
+
+    Guard repeated references/cycles without trusting countTestCases. Python
+    unittest may clear suite._tests during execution, so retain references
+    rather than attempting to reconstruct the hierarchy afterwards.
+    """
+    if not verify_suite_instance_method_bindings(suite):
+        return None
+    seen = set()
+    result = []
+    pending = [suite]
+    try:
+        while pending:
+            current = pending.pop()
+            if not verify_suite_instance_method_bindings(current):
+                return None
+            # Default unittest.TestSuite uses a concrete list. Forbid
+            # substituted or lazy containers and partially consumed suites.
+            if type(vars(current).get("_tests")) is not list:
+                return None
+            identity = id(current)
+            if identity in seen:
+                return None
+            seen.add(identity)
+            result.append(current)
+            for item in current:
+                if type(item) is unittest.TestSuite:
+                    pending.append(item)
+                elif not isinstance(item, unittest.TestCase):
+                    return None
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return None
+    return tuple(result) if result else None
+
+
+def verify_nested_suite_instance_snapshot(snapshot: object) -> bool:
+    """Check each retained suite object even if unittest consumed its tests."""
+    if type(snapshot) is not tuple or not snapshot:
+        return False
+    seen = set()
+    for suite in snapshot:
+        if id(suite) in seen or not verify_suite_instance_method_bindings(suite):
+            return False
+        seen.add(id(suite))
+    return True
+
+
+def loaded_test_ids(suite: unittest.TestSuite) -> list[str]:
+    """Flatten unittest's actual test cases without running any tests."""
+    ids = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            ids.extend(loaded_test_ids(item))
+        elif isinstance(item, unittest.TestCase):
+            ids.append(item.id())
+        else:
+            raise ValueError("PP_CI_UNEXPECTED_LOADED_ITEM")
+    return ids
+
+
+
+def verify_suite_origin(name: str, expected_sha256: str | None = None) -> bool:
+    """Reject an imported security suite outside the checked source tree."""
+    if type(name) is not str or not name.startswith("test_review_044_"):
+        return False
+    module = sys.modules.get(name)
+    origin = getattr(module, "__file__", None)
+    if type(origin) is not str:
+        return False
+    try:
+        root = ROOT.resolve(strict=True)
+        expected = root / f"{name}.py"
+        supplied = Path(origin)
+        if not (
+            expected.is_file()
+            and not expected.is_symlink()
+            and supplied.is_file()
+            and not supplied.is_symlink()
+            and supplied.resolve(strict=True) == expected.resolve(strict=True)
+        ):
+            return False
+        if expected_sha256 is None:
+            return True  # Standalone origin check; CI always passes a digest.
+        if (type(expected_sha256) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None):
+            return False
+        return hashlib.sha256(supplied.read_bytes()).hexdigest() == expected_sha256
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+
+
+def verify_imported_critical_module_origins(hashes: object) -> bool:
+    """Reject imported critical modules shadowed by another file.
+
+    Absence from sys.modules is allowed: not all review modules need importing.
+    This is an in-process origin check, not code execution provenance.
+    """
+    if (type(hashes) is not dict or set(hashes) != set(CRITICAL_MODULES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in CRITICAL_MODULES)):
+        return False
+    try:
+        root = ROOT.resolve(strict=True)
+        for name in CRITICAL_MODULES:
+            if name not in sys.modules:
+                continue
+            module = sys.modules[name]
+            origin = getattr(module, "__file__", None)
+            if type(origin) is not str:
+                return False
+            expected = root / f"{name}.py"
+            imported = Path(origin)
+            if (not expected.is_file() or expected.is_symlink()
+                    or not imported.is_file() or imported.is_symlink()
+                    or imported.resolve(strict=True)
+                    != expected.resolve(strict=True)
+                    or hashlib.sha256(imported.read_bytes()).hexdigest()
+                    != hashes[name]):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def verify_critical_source_integrity(hashes: object, root: Path = ROOT) -> bool:
+    """Compare current security source bytes to inventory; never import them."""
+    if (type(hashes) is not dict or set(hashes) != set(CRITICAL_MODULES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in CRITICAL_MODULES)):
+        return False
+    try:
+        for name in CRITICAL_MODULES:
+            path = root / f"{name}.py"
+            if (path.is_symlink() or not path.is_file()
+                    or hashlib.sha256(path.read_bytes()).hexdigest()
+                    != hashes[name]):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+
+def verify_test_source_integrity(hashes: object, root: Path = ROOT) -> bool:
+    """Refuse test-source changes since the scoped inventory snapshot."""
+    if (type(hashes) is not dict or set(hashes) != set(SUITES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in SUITES)):
+        return False
+    try:
+        for name in SUITES:
+            path = root / f"{name}.py"
+            if (path.is_symlink() or not path.is_file()
+                    or hashlib.sha256(path.read_bytes()).hexdigest()
+                    != hashes[name]):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+
+SUITES = (
+    "test_review_044_contract_parity",
+    "test_review_044_recovery_chain_e2e",
+    "test_review_044_release_boundary_snapshot",
+    "test_review_044_release_boundary_snapshot_cli",
+    "test_review_044_boundary_reconciliation",
+    "test_review_044_evidence_manifest",
+    "test_review_044_detached_signature_inspection",
+    "test_review_044_trust_anchor_preflight",
+    "test_review_044_proposed_key_binding",
+    "test_review_044_unsigned_revocation_notice",
+    "test_review_044_revocation_signature_inspection",
+)
+
+
+def run(argv: list[str] | None = None) -> int:
+    arguments = [] if argv is None else argv
+    if arguments:
+        print("PP_CI_INVALID_ARGUMENTS / HOLD / DENY")
+        return 2
+    try:
+        inventory = audit_security_inventory(SUITES)
+    except (ValueError, OSError, SyntaxError) as exc:
+        print(f"PP_CI_INVENTORY_FAILED: {type(exc).__name__} / HOLD / DENY")
+        return 1
+    if (type(inventory) is not dict
+            or inventory.get("authorization") != "HOLD"
+            or inventory.get("accessDecision") != "DENY"
+            or inventory.get("issuance") != "NOT_AUTHORIZED"
+            or inventory.get("deployment") != "BLOCKED"):
+        print("PP_CI_INVENTORY_AUTHORIZATION_INVALID / HOLD / DENY")
+        return 1
+    if (inventory.get("schema")
+            != "palaco.pp.recovery-002-ci-inventory-observation.v1"
+            or inventory.get("reference") != "PP-RECOVERY-002"
+            or inventory.get("coverageState")
+            != "ALL_SCOPED_FILES_PRESENT_NOT_EXECUTION_PROOF"
+            or type(inventory.get("registeredSuites")) is not int
+            or inventory["registeredSuites"] != len(SUITES)
+            or type(inventory.get("criticalModules")) is not int
+            or inventory["criticalModules"] != len(CRITICAL_MODULES)):
+        print("PP_CI_INVENTORY_BOUNDARY_INVALID / HOLD / DENY")
+        return 1
+    declared = inventory.get("declaredTestMethodsBySuite")
+    if (type(declared) is not dict or set(declared) != set(SUITES)
+            or any(type(declared.get(name)) is not int
+                   or declared[name] < 1 for name in SUITES)):
+        print("PP_CI_DECLARED_COUNTS_INVALID / HOLD / DENY")
+        return 1
+    expected_ids = inventory.get("declaredTestIdsBySuite")
+    if (type(expected_ids) is not dict or set(expected_ids) != set(SUITES)
+            or any(type(expected_ids.get(name)) is not list
+                   or len(expected_ids[name]) != declared[name]
+                   or any(type(item) is not str for item in expected_ids[name])
+                   or len(set(expected_ids[name])) != len(expected_ids[name])
+                   for name in SUITES)):
+        print("PP_CI_DECLARED_IDS_INVALID / HOLD / DENY")
+        return 1
+    hashes = inventory.get("testSourceSha256BySuite")
+    if (type(hashes) is not dict or set(hashes) != set(SUITES)
+            or any(type(hashes.get(name)) is not str
+                   or re.fullmatch(r"[0-9a-f]{64}", hashes[name]) is None
+                   for name in SUITES)):
+        print("PP_CI_SOURCE_HASHES_INVALID / HOLD / DENY")
+        return 1
+    if not verify_test_source_integrity(hashes):
+        print("PP_CI_TEST_SOURCE_INTEGRITY_FAILED / HOLD / DENY")
+        return 1
+    critical_hashes = inventory.get("criticalSourceSha256ByModule")
+    if not verify_critical_source_integrity(critical_hashes):
+        print("PP_CI_CRITICAL_SOURCE_INTEGRITY_FAILED / HOLD / DENY")
+        return 1
+    if not verify_loader_hook_not_declared():
+        print("PP_CI_LOAD_TESTS_HOOK_DECLARED / HOLD / DENY")
+        return 1
+    loader = unittest.defaultTestLoader
+    if not verify_unittest_loader_configuration(loader):
+        print("PP_CI_TEST_LOADER_CONFIGURATION_INVALID / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
+    loader_method_snapshot = snapshot_unittest_loader_methods()
+    if loader_method_snapshot is None:
+        print("PP_CI_TEST_LOADER_METHODS_INVALID / HOLD / DENY")
+        return 1
+    suite_method_snapshot = snapshot_unittest_suite_methods()
+    if suite_method_snapshot is None:
+        print("PP_CI_TEST_SUITE_METHODS_INVALID / HOLD / DENY")
+        return 1
+    combined = unittest.TestSuite()
+    expected_started_ids = []
+    expected_test_objects = []
+    for name in SUITES:
+        tests = loader.loadTestsFromName(name)
+        # loadTestsFromName can invoke a module's load_tests hook; the
+        # static preflight above must refuse such definitions beforehand.
+        module = sys.modules.get(name)
+        if module is not None and "load_tests" in vars(module):
+            print("PP_CI_LOAD_TESTS_HOOK_PRESENT / HOLD / DENY")
+            return 1
+        if not verify_nested_suite_instance_bindings(tests):
+            print("PP_CI_TEST_SUITE_INSTANCE_INVALID_DURING_LOAD / HOLD / DENY")
+            return 1
+        actual_count = tests.countTestCases()
+        if actual_count == 0:
+            print("PP_CI_EMPTY_SUITE / HOLD / DENY")
+            return 1
+        if actual_count != declared[name]:
+            print("PP_CI_LOADED_TEST_COUNT_MISMATCH / HOLD / DENY")
+            return 1
+        try:
+            loaded_ids = loaded_test_ids(tests)
+        except (ValueError, TypeError):
+            print("PP_CI_LOADED_TEST_ID_INVALID / HOLD / DENY")
+            return 1
+        if sorted(loaded_ids) != sorted(expected_ids[name]):
+            print("PP_CI_LOADED_TEST_ID_MISMATCH / HOLD / DENY")
+            return 1
+        if not verify_suite_origin(name, hashes[name]):
+            print("PP_CI_SUITE_ORIGIN_MISMATCH / HOLD / DENY")
+            return 1
+        try:
+            cases = loaded_test_objects(tests)
+        except (TypeError, ValueError):
+            print("PP_CI_LOADED_OBJECT_INVALID / HOLD / DENY")
+            return 1
+        if len(cases) != actual_count:
+            print("PP_CI_LOADED_OBJECT_COUNT_MISMATCH / HOLD / DENY")
+            return 1
+        expected_test_objects.extend(cases)
+        expected_started_ids.extend(expected_ids[name])
+        combined.addTests(tests)
+    if not verify_unittest_loader_configuration(loader):
+        print("PP_CI_TEST_LOADER_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_unittest_loader_method_snapshot(loader_method_snapshot):
+        print("PP_CI_TEST_LOADER_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
+        print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    case_dispatch_snapshot = snapshot_unittest_case_dispatch()
+    if not verify_loaded_test_case_dispatch(expected_test_objects, case_dispatch_snapshot):
+        print("PP_CI_TEST_CASE_DISPATCH_INVALID / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_class_bindings(expected_test_objects):
+        print("PP_CI_LOADED_TEST_CLASS_BINDING_INVALID / HOLD / DENY")
+        return 1
+    loaded_method_snapshot = snapshot_loaded_test_methods(expected_test_objects)
+    if loaded_method_snapshot is None:
+        print("PP_CI_LOADED_TEST_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_test_method_execution_parameters(loaded_method_snapshot):
+        print("PP_CI_TEST_METHOD_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_test_method_global_namespace(loaded_method_snapshot):
+        print("PP_CI_TEST_GLOBAL_NAMESPACE_INVALID / HOLD / DENY")
+        return 1
+    loaded_code_snapshot = snapshot_test_method_code(loaded_method_snapshot)
+    if loaded_code_snapshot is None:
+        print("PP_CI_LOADED_TEST_CODE_INVALID / HOLD / DENY")
+        return 1
+    loaded_fixture_snapshot = snapshot_test_fixture_hooks(expected_test_objects)
+    if loaded_fixture_snapshot is None:
+        print("PP_CI_TEST_FIXTURE_HOOKS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_fixture_hook_execution_context(loaded_fixture_snapshot):
+        print("PP_CI_TEST_FIXTURE_CONTEXT_INVALID / HOLD / DENY")
+        return 1
+    if not verify_suite_loader_hook_absent():
+        print("PP_CI_LOAD_TESTS_HOOK_PRESENT / HOLD / DENY")
+        return 1
+    if not verify_module_fixture_hooks_absent():
+        print("PP_CI_MODULE_FIXTURE_HOOKS_FORBIDDEN / HOLD / DENY")
+        return 1
+    # Pin every loaded security-suite module, not just each TestCase.
+    # The module must remain the audited import for the whole test run.
+    if any(not verify_suite_origin(name, hashes[name]) for name in SUITES):
+        print("PP_CI_TEST_IMPORT_ORIGIN_MISMATCH / HOLD / DENY")
+        return 1
+    loaded_suite_modules = {name: sys.modules[name] for name in SUITES}
+    if not verify_imported_critical_module_origins(critical_hashes):
+        print("PP_CI_CRITICAL_IMPORT_ORIGIN_MISMATCH / HOLD / DENY")
+        return 1
+    # Retain the imported module objects: a same-path substitute would
+    # otherwise pass the byte and location checks after execution.
+    loaded_critical_modules = {
+        name: sys.modules[name]
+        for name in CRITICAL_MODULES if name in sys.modules
+    }
+    # Check every suite, including those loaded earlier in the loop.
+    if not verify_test_source_integrity(hashes):
+        print("PP_CI_TEST_SOURCE_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    # Detect changes occurring while the loader imported the test modules.
+    if not verify_critical_source_integrity(critical_hashes):
+        print("PP_CI_CRITICAL_SOURCE_CHANGED_DURING_LOAD / HOLD / DENY")
+        return 1
+    if not verify_nested_suite_instance_bindings(combined):
+        print("PP_CI_TEST_SUITE_INSTANCE_INVALID_BEFORE_RUN / HOLD / DENY")
+        return 1
+    suite_instance_snapshot = snapshot_nested_suite_instances(combined)
+    if suite_instance_snapshot is None:
+        print("PP_CI_TEST_SUITE_INSTANCE_SNAPSHOT_INVALID / HOLD / DENY")
+        return 1
+    result_verdict_snapshot = snapshot_result_verdict_method()
+    if result_verdict_snapshot is None:
+        print("PP_CI_RESULT_VERDICT_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_execution_parameters(result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    text_result_callback_snapshot = snapshot_text_result_callbacks()
+    if text_result_callback_snapshot is None:
+        print("PP_CI_TEXT_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_parameters(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    subtest_callback_snapshot = snapshot_subtest_result_callback()
+    if not verify_subtest_result_callback(subtest_callback_snapshot):
+        print("PP_CI_SUBTEST_CALLBACK_INVALID / HOLD / DENY")
+        return 1
+    run_lifecycle_snapshot = snapshot_result_run_lifecycle()
+    if not verify_result_run_lifecycle(run_lifecycle_snapshot):
+        print("PP_CI_RESULT_RUN_LIFECYCLE_INVALID / HOLD / DENY")
+        return 1
+    base_callback_snapshot = snapshot_base_result_callbacks()
+    if base_callback_snapshot is None:
+        print("PP_CI_BASE_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_parameters(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACK_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    result_callback_snapshot = snapshot_tracking_result_callbacks()
+    if result_callback_snapshot is None:
+        print("PP_CI_RESULT_CALLBACKS_INVALID / HOLD / DENY")
+        return 1
+    runner_factory_snapshot = snapshot_runner_result_factory()
+    if runner_factory_snapshot is None:
+        print("PP_CI_RUNNER_RESULT_FACTORY_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_execution_parameters(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_PARAMETERS_INVALID / HOLD / DENY")
+        return 1
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=TrackingTextTestResult)
+    if not verify_text_test_runner_configuration(runner):
+        print("PP_CI_TEST_RUNNER_CONFIGURATION_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_instance_method_bindings(runner):
+        print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_INVALID / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_output(runner, result_callback_snapshot,
+                                               subtest_callback_snapshot,
+                                               run_lifecycle_snapshot,
+                                               result_verdict_snapshot,
+                                               base_callback_snapshot,
+                                               text_result_callback_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_OUTPUT_INVALID / HOLD / DENY")
+        return 1
+    result = runner.run(combined)
+    if not verify_runner_result_factory_snapshot(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_runner_result_factory_execution_parameters(runner_factory_snapshot):
+        print("PP_CI_RUNNER_RESULT_FACTORY_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_runner_instance_method_bindings(runner):
+        print("PP_CI_TEST_RUNNER_INSTANCE_METHOD_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_text_test_runner_configuration(runner):
+        print("PP_CI_TEST_RUNNER_CONFIGURATION_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_snapshot(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_text_result_callback_parameters(text_result_callback_snapshot):
+        print("PP_CI_TEXT_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_subtest_result_callback(subtest_callback_snapshot):
+        print("PP_CI_SUBTEST_CALLBACK_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_result_run_lifecycle(run_lifecycle_snapshot):
+        print("PP_CI_RESULT_RUN_LIFECYCLE_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_snapshot(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_base_result_callback_parameters(base_callback_snapshot):
+        print("PP_CI_BASE_RESULT_CALLBACK_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_tracking_result_callback_snapshot(result_callback_snapshot):
+        print("PP_CI_RESULT_CALLBACKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_loader_configuration(loader):
+        print("PP_CI_TEST_LOADER_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_loader_method_snapshot(loader_method_snapshot):
+        print("PP_CI_TEST_LOADER_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loader_instance_method_bindings(loader):
+        print("PP_CI_TEST_LOADER_INSTANCE_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_unittest_suite_method_snapshot(suite_method_snapshot):
+        print("PP_CI_TEST_SUITE_METHODS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_suite_instance_method_bindings(combined):
+        print("PP_CI_TEST_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_nested_suite_instance_snapshot(suite_instance_snapshot):
+        print("PP_CI_NESTED_SUITE_INSTANCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_source_integrity(hashes):
+        print("PP_CI_TEST_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    # A successful test run is invalid when the audited code changed mid-run.
+    if not verify_critical_source_integrity(critical_hashes):
+        print("PP_CI_CRITICAL_SOURCE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if any(sys.modules.get(name) is not module
+           for name, module in loaded_suite_modules.items()):
+        print("PP_CI_TEST_IMPORT_OBJECT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if any(not verify_suite_origin(name, hashes[name]) for name in SUITES):
+        print("PP_CI_TEST_IMPORT_ORIGIN_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_case_dispatch(expected_test_objects, case_dispatch_snapshot):
+        print("PP_CI_TEST_CASE_DISPATCH_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_method_snapshot(loaded_method_snapshot):
+        print("PP_CI_TEST_METHOD_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_method_code_snapshot(loaded_code_snapshot):
+        print("PP_CI_TEST_CODE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_method_execution_parameters(loaded_method_snapshot):
+        print("PP_CI_TEST_METHOD_PARAMETERS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_method_global_namespace(loaded_method_snapshot):
+        print("PP_CI_TEST_GLOBAL_NAMESPACE_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_loaded_test_class_bindings(expected_test_objects):
+        print("PP_CI_TEST_CLASS_BINDING_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_suite_loader_hook_absent():
+        print("PP_CI_LOAD_TESTS_HOOK_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_module_fixture_hooks_absent():
+        print("PP_CI_MODULE_FIXTURE_HOOKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_test_fixture_hook_snapshot(
+            loaded_fixture_snapshot, expected_test_objects):
+        print("PP_CI_TEST_FIXTURE_HOOKS_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if not verify_fixture_hook_execution_context(loaded_fixture_snapshot):
+        print("PP_CI_TEST_FIXTURE_CONTEXT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+
+    if not verify_imported_critical_module_origins(critical_hashes):
+        print("PP_CI_CRITICAL_IMPORT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    if any(sys.modules.get(name) is not module
+           for name, module in loaded_critical_modules.items()):
+        print("PP_CI_CRITICAL_IMPORT_OBJECT_CHANGED_DURING_RUN / HOLD / DENY")
+        return 1
+    # A count alone cannot detect duplicated or substituted executions.
+    started = getattr(result, "started_test_ids", None)
+    if (type(started) is not list
+            or any(type(item) is not str for item in started)
+            or sorted(started) != sorted(expected_started_ids)):
+        print("PP_CI_EXECUTED_TEST_ID_MISMATCH / HOLD / DENY")
+        return 1
+    # Each test must also finish exactly once. Equal start/stop multisets
+    # are insufficient if lifecycle events are misordered or interleaved.
+    stopped = getattr(result, "stopped_test_ids", None)
+    events = getattr(result, "test_lifecycle_events", None)
+    expected_events = [
+        event
+        for test_id in started
+        for event in (("start", test_id), ("stop", test_id))
+    ]
+    if (type(stopped) is not list
+            or any(type(item) is not str for item in stopped)
+            or stopped != started
+            or type(events) is not list
+            or events != expected_events):
+        print("PP_CI_TEST_LIFECYCLE_MISMATCH / HOLD / DENY")
+        return 1
+    # Every started test must produce exactly one successful unittest
+    # outcome, in the same order. A start/stop pair by itself is not a PASS.
+    outcomes = getattr(result, "test_outcome_events", None)
+    expected_outcomes = [("success", test_id) for test_id in started]
+    if type(outcomes) is not list or outcomes != expected_outcomes:
+        print("PP_CI_TEST_OUTCOME_MISMATCH / HOLD / DENY")
+        return 1
+    # Reconcile the actual chronological callbacks, not just independent
+    # start/stop and success lists. Each successful test is a triplet.
+    trace = getattr(result, "test_event_trace", None)
+    expected_trace = [
+        event
+        for test_id in started
+        for event in (("start", test_id), ("success", test_id), ("stop", test_id))
+    ]
+    if type(trace) is not list or trace != expected_trace:
+        print("PP_CI_TEST_EVENT_ORDER_MISMATCH / HOLD / DENY")
+        return 1
+    if (not result.wasSuccessful()
+            or result.testsRun != sum(declared.values())
+            or result.testsRun == 0
+            or result.skipped
+            or result.expectedFailures
+            or result.unexpectedSuccesses):
+        print("PP_CI_INCOMPLETE_OR_FAILED / HOLD / DENY")
+        return 1
+    # Same name is not the same loaded TestCase instance. Retain strong
+    # references above so Python cannot reuse an object identity mid-run.
+    expected_object_ids = [id(case) for case in expected_test_objects]
+    started_objects = getattr(result, "started_test_object_ids", None)
+    stopped_objects = getattr(result, "stopped_test_object_ids", None)
+    if (type(started_objects) is not list
+            or type(stopped_objects) is not list
+            or started_objects != expected_object_ids
+            or stopped_objects != expected_object_ids):
+        print("PP_CI_EXECUTED_TEST_OBJECT_MISMATCH / HOLD / DENY")
+        return 1
+    if not verify_tracking_result_instance_bindings(result, result_callback_snapshot):
+        print("PP_CI_RESULT_INSTANCE_CALLBACK_INVALID / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_method(result, result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_METHOD_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_result_verdict_execution_parameters(result_verdict_snapshot):
+        print("PP_CI_RESULT_VERDICT_PARAMETERS_CHANGED / HOLD / DENY")
+        return 1
+    if not verify_executed_result_journal_separation(result):
+        print("PP_CI_EXECUTED_RESULT_JOURNAL_ALIAS / HOLD / DENY")
+        return 1
+    if not verify_result_instance_run_lifecycle(result, run_lifecycle_snapshot):
+        print("PP_CI_RESULT_INSTANCE_RUN_LIFECYCLE_INVALID / HOLD / DENY")
+        return 1
+    if not verify_executed_result_verdict_consistency(result, result_verdict_snapshot):
+        print("PP_CI_EXECUTED_RESULT_VERDICT_INCONSISTENT / HOLD / DENY")
+        return 1
+    if not verify_executed_subtest_callback_binding(result, subtest_callback_snapshot):
+        print("PP_CI_EXECUTED_SUBTEST_CALLBACK_BINDING_INVALID / HOLD / DENY")
+        return 1
+    print(f"PP_CI_SYNTHETIC_PASS / {result.testsRun} tests / AUTHORIZATION_HOLD")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run(sys.argv[1:]))
