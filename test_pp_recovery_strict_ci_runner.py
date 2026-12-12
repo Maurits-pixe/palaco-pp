@@ -19526,5 +19526,112 @@ class AtomicExternalWitnessRotationV282Tests(unittest.TestCase):
         self.assertIs(self.seal(), True)
 
 
+
+class IndependentSuccessionCheckpointV283Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.atomic = AtomicExternalWitnessRotationV282Tests()
+        self.atomic.setUp()
+        self.addCleanup(self.atomic.doCleanups)
+        self.runner = self.atomic.runner
+        self.rotation = self.atomic.rotation
+        self.raw = self.atomic.fixture.raw
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.pins = self.rotation.pins(self.keys)
+        self.origin = hashlib.sha256(b"synthetic independent checkpoint origin").digest()
+        self.context = self.runner.v283_attestation_context(
+            self.rotation.context, self.atomic.custody.root,
+            self.rotation.initial_digest, self.pins)
+        self.assertIs(self.atomic.seal(), True)
+        self.first = self.record(self.atomic.custody.head(), 1,
+                                 self.rotation.initial_digest, (), self.origin)
+        self.primary = (self.first,)
+        self.tip = self.digest(self.first)
+
+    def record(self, head, epoch, roster, transitions, predecessor, evidence=None):
+        if evidence is None:
+            evidence = self.runner.v283_evidence_digest(self.rotation.initial_digest, transitions)
+        message = self.runner.v283_checkpoint_message(
+            self.context, head, epoch, roster, evidence, predecessor)
+        return (head, epoch, roster, evidence, predecessor,
+                tuple(self.raw(k) for k in self.keys), tuple(k.sign(message) for k in self.keys))
+
+    def digest(self, record):
+        return self.runner.v283_checkpoint_digest(
+            self.runner.v283_checkpoint_message(self.context, *record[:5]),
+            record[5], record[6])
+
+    def audit(self, **changes):
+        args = self.atomic.common()
+        args.update(attestation_pins=self.pins, attestation_origin=self.origin,
+                    expected_attestation_digest=self.tip, primary_view=self.primary,
+                    observed_view=self.primary)
+        args.update(changes)
+        return self.runner.audit_v283_succession_checkpoints(**args)
+
+    def rotate(self):
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), True)
+        second = self.record(self.atomic.custody.head(), 2, self.rotation.final_digest,
+                             self.rotation.transitions, self.tip)
+        self.primary += (second,)
+        self.tip = self.digest(second)
+
+    def test_exact_checkpoint_history_before_and_after_rotation(self):
+        before = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.rotate()
+        before = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), before)
+
+    def test_authentic_historical_split_view_is_quarantined(self):
+        self.rotate()
+        first = self.primary[0]
+        head = first[0][:4] + (hashlib.sha256(b"conflicting seal").digest(),)
+        alternate = self.record(head, 1, self.rotation.initial_digest, (), self.origin)
+        second = self.record(self.primary[1][0], 2, self.rotation.final_digest,
+                             self.rotation.transitions, self.digest(alternate))
+        self.assertEqual(self.audit(observed_view=(alternate, second)), "QUARANTINE")
+        self.assertEqual(self.audit(), "VERIFIED")
+
+    def test_bad_signature_or_missing_view_is_denied_not_quarantined(self):
+        bad = self.first[:6] + ((bytes(64), self.first[6][1]),)
+        self.assertEqual(self.audit(observed_view=(bad,)), "DENY")
+        self.assertEqual(self.audit(observed_view=()), "DENY")
+        self.assertEqual(self.audit(expected_attestation_digest=bytes(32)), "DENY")
+        self.assertEqual(self.audit(attestation_origin=bytes(32)), "DENY")
+
+    def test_signed_false_succession_evidence_is_denied_against_storage(self):
+        self.rotate()
+        second = self.record(self.primary[1][0], 2, self.rotation.final_digest,
+                             self.rotation.transitions, self.digest(self.first),
+                             evidence=bytes(32))
+        false_view = (self.first, second)
+        self.assertEqual(self.audit(primary_view=false_view, observed_view=false_view,
+                                    expected_attestation_digest=self.digest(second)), "DENY")
+
+    def test_stale_prefix_and_downgrade_denied(self):
+        self.rotate()
+        self.assertEqual(self.audit(observed_view=(self.first,)), "DENY")
+        self.assertEqual(self.audit(minimum_protocol_version=278), "DENY")
+        self.assertEqual(self.audit(minimum_seal_sequence=3), "DENY")
+        self.assertEqual(self.audit(), "VERIFIED")
+
+    def test_external_checkpoint_keys_must_be_separate(self):
+        self.keys = self.rotation.old
+        self.pins = self.rotation.pins(self.keys)
+        self.context = self.runner.v283_attestation_context(
+            self.rotation.context, self.atomic.custody.root,
+            self.rotation.initial_digest, self.pins)
+        first = self.record(self.atomic.custody.head(), 1, self.rotation.initial_digest,
+                            (), self.origin)
+        self.assertEqual(self.audit(attestation_pins=self.pins, primary_view=(first,),
+                                    observed_view=(first,),
+                                    expected_attestation_digest=self.digest(first)), "DENY")
+
+
 if __name__ == "__main__":
     unittest.main()
