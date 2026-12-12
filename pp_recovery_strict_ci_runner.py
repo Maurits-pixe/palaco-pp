@@ -9476,6 +9476,137 @@ def audit_v284_conflict_register(journal, **anchors):
     return _v284_conflict_store(journal, write=False, **anchors)
 
 
+
+# v285: independently signed recovery decisions; never release quarantine.
+def v285_recovery_message(context, seal_head, roster_digest, conflict_digests,
+                          decision, plan_digest, sequence, predecessor, tribunal_pins):
+    if (not _v280_anchor(seal_head) or seal_head[0] < 1
+            or type(sequence) is not int or not 1 <= sequence <= 2**63 - 1
+            or type(decision) is not str
+            or decision not in ("KEEP_QUARANTINE", "RECOMMEND_RECOVERY")
+            or type(conflict_digests) is not tuple or not 1 <= len(conflict_digests) <= 16
+            or type(tribunal_pins) is not tuple or len(tribunal_pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, roster_digest, plan_digest, predecessor,
+                    *conflict_digests, *tribunal_pins))
+            or tuple(sorted(set(conflict_digests))) != conflict_digests
+            or tribunal_pins[0] >= tribunal_pins[1]):
+        raise ValueError("invalid recovery decision")
+    return b"PALACO-PP:RECOVERY-TRIBUNAL:v285\x00" + json.dumps(
+        [context.hex(), [seal_head[0], seal_head[1], *[d.hex() for d in seal_head[2:]]],
+         roster_digest.hex(), [d.hex() for d in conflict_digests], decision,
+         plan_digest.hex(), sequence, predecessor.hex(), [d.hex() for d in tribunal_pins]],
+        separators=(",", ":")).encode("ascii")
+
+
+def v285_recovery_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 4096
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid recovery receipt")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-RECEIPT:v285\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def verify_v285_recovery_decision(journal, ledger, *, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, quarantine_pins,
+        quarantine_origin, tribunal_pins, tribunal_keys, tribunal_signatures,
+        conflict_digests, decision, plan_digest, decision_sequence, minimum_decision_sequence,
+        previous_decision_digest, expected_decision_digest, **anchors):
+    """Read-only recovery recommendation bound to a complete quarantined snapshot.
+
+    Expected digest, predecessor, sequence floor and tribunal pins are independently
+    retained trust inputs. The plan digest is a commitment, not execution proof.
+    No verdict here permits a write, release, migration or identity issuance.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]
+                or type(minimum_decision_sequence) is not int
+                or type(decision_sequence) is not int
+                or not 1 <= minimum_decision_sequence <= decision_sequence
+                or type(expected_decision_digest) is not bytes or len(expected_decision_digest) != 32
+                or type(quarantine_origin) is not bytes or len(quarantine_origin) != 32):
+            return "DENY"
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return "DENY"
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witnesses = verify_v281_external_witness_succession(
+            context=context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witnesses is None or witnesses[-1][3] > expected_seal_head[0]:
+            return "DENY"
+        for entry in witnesses:
+            internal.update(entry[1])
+        qcontext = v283_attestation_context(context, seal_root,
+                                           external_initial_roster_digest, quarantine_pins)
+        if set(quarantine_pins).intersection(internal):
+            return "DENY"
+        internal.update(quarantine_pins)
+        if set(tribunal_pins).intersection(internal):
+            return "DENY"
+        # Include the exact independently pinned quarantine origin in the decision domain.
+        recovery_context = hashlib.sha256(b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" +
+                                          qcontext + quarantine_origin).digest()
+        message = v285_recovery_message(recovery_context, expected_seal_head,
+            external_final_roster_digest, conflict_digests, decision, plan_digest,
+            decision_sequence, previous_decision_digest, tribunal_pins)
+        if (v285_recovery_digest(message, tribunal_keys, tribunal_signatures)
+                != expected_decision_digest
+                or tuple(hashlib.sha256(k).digest() for k in tribunal_keys) != tribunal_pins):
+            return "DENY"
+        for key, signature in zip(tribunal_keys, tribunal_signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if (_v284_conflicts_locked(db, qcontext, seal_root, quarantine_origin,
+                                       quarantine_pins) != conflict_digests
+                    or not _v281_seals_locked(db, registry=registry, trusted_root=trusted_root,
+                        policy=policy, seal_root=seal_root, seal_head=expected_seal_head,
+                        witness_history=witnesses, succession=True, quarantine=True)
+                    or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                external_transitions)):
+                return "DENY"
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                if not _v280_publications_locked(source, db, registry=registry,
+                        trusted_root=trusted_root, policy=policy, history=history,
+                        root_activation_digest=root_activation_digest,
+                        seal_root=seal_root, seal_head=expected_seal_head):
+                    return "DENY"
+                return decision
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return "DENY"
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
