@@ -9626,14 +9626,15 @@ _V286_SQL = (
 )
 
 
-def _v286_catalog(db, *, barrier=False, succession=False):
+def _v286_catalog(db, *, barrier=False, succession=False, conflict=False):
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
                  sql.split()[2], sql) for sql in (_V286_SQL +
                     (_V287_SQL if barrier else ()) +
-                    (_V289_SQL if succession else ()))]
+                    (_V289_SQL if succession else ()) +
+                    (_V291_SQL if conflict else ()))]
     expected.append(("index", "sqlite_autoindex_recovery_history_1", None))
     return sorted(expected) == sorted(db.execute(
-        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall())
+        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 64").fetchall())
 
 
 def _v286_anchor(anchor):
@@ -9908,11 +9909,11 @@ def verify_v288_tribunal_succession(*, context, seal_head, decision_origin,
 
 
 def _v288_recovery_locked(db, *, recovery_context, seal_head, roster_digest,
-                           origin, head, current_conflicts, witnesses, succession=False, exact=True):
+                           origin, head, current_conflicts, witnesses, succession=False, exact=True, conflict=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     if (not _v286_anchor(head) or head[0] < 1
             or type(origin) is not bytes or len(origin) != 32
-            or not _v286_catalog(db, barrier=True, succession=succession)):
+            or not _v286_catalog(db, barrier=True, succession=succession, conflict=conflict)):
         return False
     context = v286_recovery_context(recovery_context, seal_head, roster_digest, witnesses[0][1])
     if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
@@ -9956,10 +9957,12 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         tribunal_minimum_epoch, tribunal_minimum_roster_digest,
         tribunal_final_epoch, tribunal_final_roster_digest,
         checkpoint_pins=None, checkpoint_origin=None, expected_checkpoint_digest=None,
-        primary_checkpoints=None, observed_checkpoints=None, **anchors):
+        primary_checkpoints=None, observed_checkpoints=None,
+        expected_conflict_digest=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
-        if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint")
+        if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
+                                 "conflict_record", "conflict_verify")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10017,7 +10020,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                      timeout=5, isolation_level=None)
                 stack.callback(db.close)
                 db.execute("PRAGMA trusted_schema=OFF")
-                if source == path and operation in ("seal", "append"):
+                if source == path and operation in ("seal", "append", "conflict_record"):
                     db.execute("PRAGMA synchronous=FULL")
                     db.execute("PRAGMA recursive_triggers=ON")
                 db.execute("BEGIN IMMEDIATE")
@@ -10067,20 +10070,49 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 if result.rowcount != 1:
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
-                                        succession=True, **common)
+                                        succession=True, conflict=operation == "conflict_verify", **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
-            if operation == "checkpoint":
+            if operation in ("checkpoint", "conflict_record", "conflict_verify"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
                     return "DENY"
-                return _v290_checkpoints_locked(db, context=context, witnesses=witnesses,
+                checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
+                                                              checkpoint_origin)
+                if operation == "conflict_verify":
+                    if (type(expected_conflict_digest) is not bytes
+                            or len(expected_conflict_digest) != 32):
+                        return "DENY"
+                    rows = db.execute("SELECT singleton,digest,evidence FROM main.authority_conflict "
+                                      "LIMIT 2").fetchall()
+                    if len(rows) != 1 or rows[0][:2] != (1, expected_conflict_digest):
+                        return "DENY"
+                    evidence = rows[0][2]
+                    if _v291_conflict_digest(checkpoint_context, evidence) != expected_conflict_digest:
+                        return "DENY"
+                    primary_checkpoints, observed_checkpoints = _v291_decode_conflict(evidence)
+                verdict = _v290_checkpoints_locked(db, context=context, witnesses=witnesses,
                     transitions=tribunal_transitions, checkpoint_pins=checkpoint_pins,
                     checkpoint_origin=checkpoint_origin,
                     expected_checkpoint_digest=expected_checkpoint_digest,
                     primary_checkpoints=primary_checkpoints, observed_checkpoints=observed_checkpoints)
+                if operation == "checkpoint":
+                    return verdict
+                if verdict != "QUARANTINE":
+                    return "DENY"
+                if operation == "conflict_verify":
+                    return "QUARANTINE"
+                evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
+                digest = _v291_conflict_digest(checkpoint_context, evidence)
+                for sql in _V291_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.authority_conflict VALUES (1,?,?)", (digest, evidence))
+                if not _v286_catalog(db, barrier=True, succession=True, conflict=True):
+                    return "DENY"
+                db.commit()
+                return digest
             if operation in ("seal", "append"):
                 db.commit()
             return True
@@ -10245,6 +10277,91 @@ def audit_v290_recovery_checkpoints(recovery, journal, ledger, **anchors):
     """Read-only audit under all three writer reservations; never releases quarantine."""
     verdict = _v289_run(recovery, journal, ledger, operation="checkpoint", **anchors)
     return verdict if verdict in ("VERIFIED", "QUARANTINE") else "DENY"
+
+
+
+# v291: freeze the first authenticated split view in the recovery database.
+# A local freeze is not proof against wholesale database rollback. An external
+# custodian must retain the returned digest and the v290 primary checkpoint.
+_V291_SQL = (
+    "CREATE TABLE authority_conflict (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER authority_conflict_no_replace BEFORE INSERT ON authority_conflict "
+    "WHEN EXISTS (SELECT 1 FROM authority_conflict) "
+    "BEGIN SELECT RAISE(ABORT, 'permanent authority conflict'); END",
+) + tuple(
+    "CREATE TRIGGER authority_conflict_" + op.lower() + " BEFORE " + op +
+    " ON authority_conflict BEGIN SELECT RAISE(ABORT, 'permanent authority conflict'); END"
+    for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER v291_freeze_" + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'permanent authority conflict'); END"
+    for table, op in (("recovery_head", "INSERT"), ("recovery_head", "UPDATE"),
+                      ("recovery_head", "DELETE"), ("recovery_history", "INSERT"),
+                      ("tribunal_succession", "INSERT"))
+)
+
+_V291_RECORD_SIZE = 336
+_V291_MAX_EVIDENCE = 8 + 8192 * _V291_RECORD_SIZE
+
+
+def _v291_encode_conflict(primary, observed):
+    """Fixed-width representation of both complete, already verified v290 views."""
+    parts = []
+    for view in (primary, observed):
+        if type(view) is not tuple or not 1 <= len(view) <= 4096:
+            raise ValueError("invalid conflict view")
+        parts.append(len(view).to_bytes(4, "big"))
+        for head, epoch, roster, evidence, predecessor, keys, signatures in view:
+            parts.append(head[0].to_bytes(8, "big") + head[1] +
+                         epoch.to_bytes(8, "big") + roster + evidence + predecessor +
+                         b"".join(keys + signatures))
+    return b"".join(parts)
+
+
+def _v291_decode_conflict(payload):
+    if (type(payload) is not bytes or not 8 <= len(payload) <= _V291_MAX_EVIDENCE):
+        raise ValueError("invalid conflict evidence")
+    offset = 0
+    views = []
+    for _ in range(2):
+        if offset + 4 > len(payload):
+            raise ValueError("missing view count")
+        count = int.from_bytes(payload[offset:offset+4], "big")
+        offset += 4
+        if not 1 <= count <= 4096 or offset + count * _V291_RECORD_SIZE > len(payload):
+            raise ValueError("invalid view length")
+        view = []
+        for _ in range(count):
+            r = payload[offset:offset+_V291_RECORD_SIZE]
+            offset += _V291_RECORD_SIZE
+            view.append(((int.from_bytes(r[:8], "big"), r[8:40]),
+                         int.from_bytes(r[40:48], "big"), r[48:80], r[80:112],
+                         r[112:144], (r[144:176], r[176:208]),
+                         (r[208:272], r[272:336])))
+        views.append(tuple(view))
+    if offset != len(payload):
+        raise ValueError("trailing conflict evidence")
+    return tuple(views)
+
+
+def _v291_conflict_digest(context, evidence):
+    if (type(context) is not bytes or len(context) != 32
+            or type(evidence) is not bytes or not 8 <= len(evidence) <= _V291_MAX_EVIDENCE):
+        raise ValueError("invalid conflict digest input")
+    return hashlib.sha256(b"PALACO-PP:PERMANENT-AUTHORITY-CONFLICT:v291\x00" +
+                          context + len(evidence).to_bytes(4, "big") + evidence).digest()
+
+
+def record_v291_authority_conflict(recovery, journal, ledger, **anchors):
+    """Return a custody digest only after committing authentic conflicting views."""
+    result = _v289_run(recovery, journal, ledger, operation="conflict_record", **anchors)
+    return result if type(result) is bytes and len(result) == 32 else None
+
+
+def audit_v291_authority_conflict(recovery, journal, ledger, **anchors):
+    """Reconstruct signed views using independently retained conflict and primary anchors."""
+    verdict = _v289_run(recovery, journal, ledger, operation="conflict_verify", **anchors)
+    return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
