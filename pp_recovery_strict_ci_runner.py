@@ -9626,9 +9626,10 @@ _V286_SQL = (
 )
 
 
-def _v286_catalog(db):
+def _v286_catalog(db, *, barrier=False):
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
-                 sql.split()[2], sql) for sql in _V286_SQL]
+                 sql.split()[2], sql) for sql in (_V286_SQL +
+                    (_V287_SQL if barrier else ()))]
     expected.append(("index", "sqlite_autoindex_recovery_history_1", None))
     return sorted(expected) == sorted(db.execute(
         "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall())
@@ -9682,15 +9683,18 @@ def initialize_v286_recovery_journal(recovery, *, recovery_context, seal_head,
 
 
 def _v286_audit_locked(db, *, recovery_context, seal_head, roster_digest,
-        tribunal_pins, origin, head, current_conflicts, exact):
+        tribunal_pins, origin, head, current_conflicts, exact, barrier=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     if (not _v286_anchor(head) or type(origin) is not bytes or len(origin) != 32
-            or not _v286_catalog(db)):
+            or not _v286_catalog(db, barrier=barrier)):
         return False
     context = v286_recovery_context(recovery_context, seal_head, roster_digest,
                                     tribunal_pins)
     if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
             or db.execute("SELECT * FROM main.recovery_head LIMIT 2").fetchall() != [(1, *head)]):
+        return False
+    if barrier and db.execute("SELECT * FROM main.recovery_barrier LIMIT 2").fetchall() != [
+            (1, _v287_barrier_digest(context, origin))]:
         return False
     previous = (0, origin)
     prior_conflicts = set()
@@ -9716,7 +9720,7 @@ def _v286_audit_locked(db, *, recovery_context, seal_head, roster_digest,
 
 
 def _v286_run(recovery, journal, ledger, *, write, decision_origin,
-              previous_recovery_head=None, **anchors):
+              previous_recovery_head=None, barrier=False, migrate=False, **anchors):
     """Verify signed advice and append atomically in recovery custody only.
 
     The quarantine and publication snapshots remain read-only. This is not a
@@ -9747,19 +9751,21 @@ def _v286_run(recovery, journal, ledger, *, write, decision_origin,
                       roster_digest=anchors["external_final_roster_digest"],
                       tribunal_pins=anchors["tribunal_pins"], origin=decision_origin,
                       current_conflicts=anchors["conflict_digests"])
-        mode = "rw" if write else "ro"
+        if migrate and (write or not barrier):
+            return False
+        mode = "rw" if write or migrate else "ro"
         db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=5, isolation_level=None)
         try:
             db.execute("PRAGMA trusted_schema=OFF")
-            if write:
+            if write or migrate:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("PRAGMA recursive_triggers=ON")
                 db.execute("BEGIN IMMEDIATE")
-                if (not _v286_anchor(previous_recovery_head)
+                if write and (not _v286_anchor(previous_recovery_head)
                         or head[0] != previous_recovery_head[0]+1
                         or anchors["previous_decision_digest"] != previous_recovery_head[1]
                         or not _v286_audit_locked(db, head=previous_recovery_head,
-                                                   exact=False, **common)):
+                                                   exact=False, barrier=barrier, **common)):
                     return False
             else:
                 db.execute("PRAGMA query_only=ON")
@@ -9776,9 +9782,18 @@ def _v286_run(recovery, journal, ledger, *, write, decision_origin,
                     "WHERE singleton=1 AND sequence=? AND digest=?", (*head, *previous_recovery_head))
                 if result.rowcount != 1:
                     return False
-            if not _v286_audit_locked(db, head=head, exact=True, **common):
+            if migrate:
+                if not _v286_audit_locked(db, head=head, exact=True, **common):
+                    return False
+                for sql in _V287_SQL:
+                    db.execute(sql)
+                custody_context = v286_recovery_context(context, common["seal_head"],
+                    common["roster_digest"], common["tribunal_pins"])
+                db.execute("INSERT INTO main.recovery_barrier VALUES (1,?)",
+                           (_v287_barrier_digest(custody_context, decision_origin),))
+            if not _v286_audit_locked(db, head=head, exact=True, barrier=barrier, **common):
                 return False
-            if write:
+            if write or migrate:
                 db.commit()
             return True
         finally:
@@ -9791,12 +9806,75 @@ def _v286_run(recovery, journal, ledger, *, write, decision_origin,
 
 def append_v286_recovery_decision(recovery, journal, ledger, **anchors):
     """Durably append one signed recommendation; quarantine remains active."""
-    return _v286_run(recovery, journal, ledger, write=True, **anchors)
+    return _v286_run(recovery, journal, ledger, write=True, barrier=False, migrate=False, **anchors)
 
 
 def verify_v286_recovery_journal(recovery, journal, ledger, **anchors):
     """Read-only replay against the independently supplied current advice receipt."""
-    return _v286_run(recovery, journal, ledger, write=False, **anchors)
+    return _v286_run(recovery, journal, ledger, write=False, barrier=False, migrate=False, **anchors)
+
+
+
+# v287: lock both source writers before recovery custody verification/commit.
+_V287_SQL = (
+    "CREATE TABLE recovery_barrier (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TRIGGER recovery_barrier_update BEFORE UPDATE ON recovery_barrier BEGIN SELECT RAISE(ABORT, 'immutable barrier'); END",
+    "CREATE TRIGGER recovery_barrier_delete BEFORE DELETE ON recovery_barrier BEGIN SELECT RAISE(ABORT, 'immutable barrier'); END",
+    "CREATE TRIGGER recovery_barrier_no_replace BEFORE INSERT ON recovery_barrier WHEN EXISTS (SELECT 1 FROM recovery_barrier) BEGIN SELECT RAISE(ABORT, 'immutable barrier'); END",
+)
+
+
+def _v287_barrier_digest(context, origin):
+    if any(type(d) is not bytes or len(d) != 32 for d in (context, origin)):
+        raise ValueError("invalid barrier context")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-CONFLICT-BARRIER:v287\x00" +
+                            context + origin).digest()
+
+
+def _v287_guarded(recovery, journal, ledger, *, operation, **anchors):
+    """Hold SQLite source writer reservations through the recovery commit.
+
+    Lock order: quarantine, publication, recovery. Source transactions never
+    mutate rows and are rolled back on exit. This is a local concurrency barrier,
+    not a distributed transaction, external custody proof or release mechanism.
+    Stable paths, SQLite locking semantics and cooperating storage are required.
+    """
+    try:
+        if (operation not in ("seal", "append", "verify")
+                or type(recovery) is not str or not recovery or recovery == ":memory:"
+                or any(k in anchors for k in ("barrier", "migrate", "write"))):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        path = Path(recovery).resolve(strict=True)
+        if path.samefile(j) or path.samefile(l):
+            return False
+        with contextlib.ExitStack() as stack:
+            for source in (j, l):
+                db = sqlite3.connect(source.as_uri() + "?mode=rw", uri=True,
+                                     timeout=5, isolation_level=None)
+                stack.callback(db.close)
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN IMMEDIATE")
+                stack.callback(db.rollback)
+            return _v286_run(str(path), str(j), str(l), write=operation == "append",
+                             barrier=True, migrate=operation == "seal", **anchors)
+    except Exception:
+        return False
+
+
+def seal_v287_recovery_barrier(recovery, journal, ledger, **anchors):
+    """Seal a verified nonempty recovery journal; reject legacy writers thereafter."""
+    return _v287_guarded(recovery, journal, ledger, operation="seal", **anchors)
+
+
+def append_v287_recovery_decision(recovery, journal, ledger, **anchors):
+    """Append while both source write reservations are held."""
+    return _v287_guarded(recovery, journal, ledger, operation="append", **anchors)
+
+
+def verify_v287_recovery_barrier(recovery, journal, ledger, **anchors):
+    """Verify all three journals under local writer reservations; no row changes."""
+    return _v287_guarded(recovery, journal, ledger, operation="verify", **anchors)
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
