@@ -8365,6 +8365,113 @@ def verify_v278_publication_ledger(ledger, *, registry, trusted_root, expected_h
         return False
 
 
+
+# v279: portable external authority seal; external custody is not simulated.
+def v279_authority_seal_message(*, registry, trusted_root, expected_head,
+                                policy_digest, activation_digest, protocol_version,
+                                sequence, previous_seal_digest, signer_pins):
+    """Canonical, domain-separated message for two independent external witnesses."""
+    if (type(registry) is not str or not 1 <= len(registry) <= 256
+            or type(trusted_root) is not tuple or len(trusted_root) != 3
+            or type(expected_head) is not tuple or len(expected_head) != 3
+            or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)
+            or not 0 <= expected_head[0] - trusted_root[0] <= 4096
+            or type(protocol_version) is not int or protocol_version != 279
+            or type(sequence) is not int or not 1 <= sequence <= 2**63 - 1
+            or type(signer_pins) is not tuple or len(signer_pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (policy_digest, activation_digest, previous_seal_digest, *signer_pins))
+            or signer_pins[0] >= signer_pins[1]):
+        raise ValueError("invalid external authority seal context")
+    return b"PALACO-PP:EXTERNAL-AUTHORITY-SEAL:v279\x00" + json.dumps(
+        [registry, protocol_version, sequence,
+         [trusted_root[0], trusted_root[1].hex(), trusted_root[2].hex()],
+         [expected_head[0], expected_head[1].hex(), expected_head[2].hex()],
+         policy_digest.hex(), activation_digest.hex(), previous_seal_digest.hex(),
+         [p.hex() for p in signer_pins]], ensure_ascii=True,
+        separators=(",", ":")).encode("ascii")
+
+
+def v279_authority_seal_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 8192
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(sig) is not bytes or len(sig) != 64 for sig in signatures)):
+        raise ValueError("invalid external authority seal")
+    return hashlib.sha256(b"PALACO-PP:EXTERNAL-AUTHORITY-RECEIPT:v279\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def verify_v279_external_authority_seal(ledger, *, registry, trusted_root,
+                                        expected_head, root_activation_digest,
+                                        expected_activation_digest, protocol_version,
+                                        minimum_protocol_version, seal_sequence,
+                                        minimum_seal_sequence, previous_seal_digest,
+                                        expected_seal_digest, external_signer_pins,
+                                        seal_keys, seal_signatures, **anchors):
+    """Verify an exact externally retained seal and v278 custody snapshot.
+
+    Expected digest, version/sequence floors and signer pins MUST originate
+    outside this ledger. A caller that rolls back all external inputs defeats
+    this local check; no network, remote custody or issuance is performed.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(minimum_protocol_version) is not int
+                or type(protocol_version) is not int
+                or not 279 <= minimum_protocol_version <= protocol_version
+                or type(minimum_seal_sequence) is not int
+                or type(seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= seal_sequence
+                or type(expected_seal_digest) is not bytes or len(expected_seal_digest) != 32
+                or type(seal_keys) is not tuple or len(seal_keys) != 2
+                or type(seal_signatures) is not tuple or len(seal_signatures) != 2
+                or any(type(k) is not bytes or len(k) != 32 for k in seal_keys)
+                or any(type(sig) is not bytes or len(sig) != 64 for sig in seal_signatures)
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)):
+            return False
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        pins = tuple(hashlib.sha256(key).digest() for key in seal_keys)
+        if pins != external_signer_pins:
+            return False
+        # External seal witnesses must be distinct from all historical custody
+        # witnesses (including retired keys) and governance keys.
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        if set(pins).intersection(internal):
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        message = v279_authority_seal_message(
+            registry=registry, trusted_root=trusted_root, expected_head=expected_head,
+            policy_digest=policy, activation_digest=expected_activation_digest,
+            protocol_version=protocol_version, sequence=seal_sequence,
+            previous_seal_digest=previous_seal_digest, signer_pins=pins)
+        if v279_authority_seal_digest(message, seal_keys, seal_signatures) != expected_seal_digest:
+            return False
+        for key, signature in zip(seal_keys, seal_signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                history, root_activation_digest, expected_activation_digest, policy, sealed=True) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
