@@ -20727,5 +20727,119 @@ class DurableRecoveryAuthorityConflictV291Tests(unittest.TestCase):
         self.assertEqual(self.audit(digest), "QUARANTINE")
 
 
+
+class ExternalConflictCustodyV292Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.local = DurableRecoveryAuthorityConflictV291Tests()
+        self.local.setUp()
+        self.addCleanup(self.local.doCleanups)
+        self.runner = self.local.runner
+        self.c = self.local.checkpoint
+        self.observed = self.local.alternate()
+        self.conflict = self.runner._v291_conflict_digest(
+            self.c.context, self.runner._v291_encode_conflict(self.c.primary, self.observed))
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.c.raw(k)).digest()))
+        self.receipt = self.sign(self.keys)
+
+    def sign(self, keys, **changes):
+        raw = tuple(self.c.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in raw)
+        fields = dict(context=self.c.context, head=self.c.fixture.head(),
+                      primary_digest=self.c.tip, conflict_digest=self.conflict, pins=pins)
+        fields.update(changes)
+        message = self.runner.v292_custody_message(**fields)
+        sigs = tuple(k.sign(message) for k in keys)
+        return dict(custody_pins=pins, custody_keys=raw, custody_signatures=sigs,
+                    expected_custody_digest=self.runner.v292_custody_digest(message, raw, sigs))
+
+    def args(self, **changes):
+        a = self.local.args(observed_checkpoints=self.observed,
+                            expected_conflict_digest=self.conflict)
+        a.update(self.receipt)
+        a.update(changes)
+        return a
+
+    def audit(self, **changes):
+        a = self.args()
+        a.pop("primary_checkpoints")
+        a.pop("observed_checkpoints")
+        a.update(changes)
+        return self.runner.audit_v292_external_conflict(**a)
+
+    def restore(self, **changes):
+        return self.runner.restore_v292_external_conflict(**self.args(**changes))
+
+    def test_external_receipt_reconciles_existing_conflict_read_only(self):
+        self.assertEqual(self.local.register(), self.conflict)
+        before = self.local.atomic.snapshot()
+        self.assertEqual(self.audit(), "QUARANTINE")
+        self.assertEqual(self.local.atomic.snapshot(), before)
+        self.assertIsNone(self.restore())
+
+    def test_rollback_copy_denied_then_exact_freeze_reinstalled(self):
+        import sqlite3
+        from contextlib import closing
+        path = self.args()["recovery"]
+        restored = str(Path(path).with_name("v292-pre-conflict.sqlite"))
+        with closing(sqlite3.connect(path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertEqual(self.local.register(), self.conflict)
+        self.assertEqual(self.audit(recovery=restored), "DENY")
+        self.assertEqual(self.restore(recovery=restored), self.conflict)
+        self.assertEqual(self.audit(recovery=restored), "QUARANTINE")
+        with closing(sqlite3.connect(restored)) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE recovery_head SET sequence=sequence")
+
+    def test_invalid_or_missing_receipt_never_installs_freeze(self):
+        before = self.local.atomic.snapshot()
+        for changes in (dict(expected_custody_digest=None),
+                        dict(expected_custody_digest=bytes(32)),
+                        dict(custody_signatures=(bytes(64), self.receipt["custody_signatures"][1])),
+                        dict(custody_keys=tuple(reversed(self.receipt["custody_keys"])))):
+            self.assertIsNone(self.restore(**changes))
+        self.assertEqual(self.local.atomic.snapshot(), before)
+        self.assertEqual(self.c.audit(), "VERIFIED")
+
+    def test_receipt_bound_to_context_head_primary_and_conflict(self):
+        for changes in (dict(context=bytes(32)), dict(head=(1, bytes(32))),
+                        dict(primary_digest=bytes(32)), dict(conflict_digest=bytes(32))):
+            self.assertIsNone(self.restore(**self.sign(self.keys, **changes)))
+        self.assertEqual(self.c.audit(), "VERIFIED")
+
+    def test_checkpoint_keys_cannot_act_as_external_custodians(self):
+        self.assertIsNone(self.restore(**self.sign(self.c.keys)))
+        self.assertEqual(self.c.audit(), "VERIFIED")
+
+    def test_external_receipt_does_not_replace_original_conflict_evidence(self):
+        wrong = self.c.record((1, hashlib.sha256(b"another split").digest()),
+                              1, self.c.authority.initial_digest, (), self.c.origin)
+        self.assertIsNone(self.restore(observed_checkpoints=(wrong,)))
+        self.assertIsNone(self.restore(observed_checkpoints=self.c.primary))
+        self.assertIsNone(self.restore(observed_checkpoints=None))
+        self.assertEqual(self.c.audit(), "VERIFIED")
+
+    def test_restore_keeps_three_writer_reservations(self):
+        import sqlite3
+        from contextlib import closing
+        original = self.runner.verify_v292_custody_receipt
+        paths = tuple(self.args()[k] for k in ("journal", "ledger", "recovery"))
+        checked = []
+        def check(*args, **kwargs):
+            for path in paths:
+                with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as db:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        db.execute("BEGIN IMMEDIATE")
+                checked.append(path)
+            return original(*args, **kwargs)
+        with patch.object(self.runner, "verify_v292_custody_receipt", side_effect=check):
+            self.assertEqual(self.restore(), self.conflict)
+        self.assertEqual(checked, list(paths))
+        self.assertEqual(self.audit(), "QUARANTINE")
+
+
 if __name__ == "__main__":
     unittest.main()
