@@ -19876,5 +19876,157 @@ class ConstitutionalRecoveryTribunalV285Tests(unittest.TestCase):
         self.assertEqual(self.verify(**self.signed_decision(roster=bytes(32))), "DENY")
 
 
+
+class DurableRecoveryDecisionLedgerV286Tests(unittest.TestCase):
+    def setUp(self):
+        self.tribunal = ConstitutionalRecoveryTribunalV285Tests()
+        self.tribunal.setUp()
+        self.addCleanup(self.tribunal.doCleanups)
+        self.runner = self.tribunal.runner
+        self.path = str(Path(self.tribunal.quarantine.journal).with_name("v286-recovery.sqlite"))
+        self.origin = self.tribunal.predecessor
+        self.previous = (0, self.origin)
+        self.assertIs(self.initialize(), True)
+
+    def initialize(self):
+        a = self.tribunal.quarantine.common()
+        return self.runner.initialize_v286_recovery_journal(
+            self.path, recovery_context=self.tribunal.context,
+            seal_head=a["expected_seal_head"], roster_digest=a["external_final_roster_digest"],
+            tribunal_pins=self.tribunal.receipt["tribunal_pins"], decision_origin=self.origin)
+
+    def head(self):
+        r = self.tribunal.receipt
+        return (r["decision_sequence"], r["expected_decision_digest"])
+
+    def common(self, **changes):
+        a = self.tribunal.quarantine.common()
+        a.update(self.tribunal.receipt)
+        a.update(recovery=self.path, decision_origin=self.origin)
+        a.update(changes)
+        return a
+
+    def append(self, **changes):
+        a = self.common(previous_recovery_head=self.previous)
+        a.update(changes)
+        return self.runner.append_v286_recovery_decision(**a)
+
+    def verify(self, **changes):
+        return self.runner.verify_v286_recovery_journal(**self.common(**changes))
+
+    def advance(self, **changes):
+        self.previous = self.head()
+        self.tribunal.receipt = self.tribunal.signed_decision(
+            sequence=self.previous[0]+1, predecessor=self.previous[1], **changes)
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("recovery_root", "recovery_head", "recovery_history"))
+
+    def test_three_decisions_preserve_history_and_quarantine(self):
+        self.assertIs(self.verify(), False)
+        for i in range(3):
+            before = self.snapshot()
+            self.assertIs(self.append(), True)
+            self.assertIs(self.verify(), True)
+            after = self.snapshot()
+            self.assertEqual(after[0], before[0])
+            self.assertEqual(after[2][:-1], before[2])
+            self.assertEqual(len(after[2]), i+1)
+            self.assertIs(self.tribunal.quarantine.verify(), False)
+            if i < 2:
+                self.advance(decision="KEEP_QUARANTINE")
+        self.assertIs(self.initialize(), False)
+
+    def test_replay_conflicting_predecessor_and_signature_denied(self):
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        self.assertIs(self.append(), False)
+        self.advance()
+        valid = self.tribunal.receipt
+        self.tribunal.receipt = self.tribunal.signed_decision(sequence=2, predecessor=bytes(32))
+        self.assertIs(self.append(), False)
+        self.tribunal.receipt = valid
+        signatures = valid["tribunal_signatures"]
+        self.assertIs(self.append(tribunal_signatures=(bytes(64), signatures[1])), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_new_conflict_invalidates_old_advice_until_new_decision(self):
+        self.assertIs(self.append(), True)
+        q = self.tribunal.quarantine
+        first = q.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"v286 second conflict").digest(),)
+        alternate = q.attest.record(head, 1, q.attest.rotation.initial_digest, (), q.attest.origin)
+        current = q.record(observed_view=(alternate,))
+        self.assertEqual(len(current), 2)
+        self.assertIs(self.verify(), False)
+        self.advance(conflicts=current)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(q.audit(), current)
+
+    def test_failed_post_audit_rolls_back_history_and_head(self):
+        original = self.runner._v286_audit_locked
+        before = self.snapshot()
+        def reject(db, **kwargs):
+            if kwargs["exact"]:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM recovery_history").fetchone(), (1,))
+                self.assertIs(original(db, **kwargs), True)
+                return False
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v286_audit_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_concurrent_append_only_one_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertIs(self.verify(), True)
+
+    def test_old_copy_and_same_database_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        restored = str(Path(self.path).with_name("v286-restored.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.advance()
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(recovery=restored), False)
+        self.assertIs(self.verify(recovery=self.tribunal.quarantine.journal), False)
+        self.assertIs(self.verify(minimum_decision_sequence=3), False)
+        self.assertIs(self.verify(), True)
+
+    def test_immutable_recovery_evidence(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.path)) as db:
+            for table, field in (("recovery_root", "origin"), ("recovery_history", "digest")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
