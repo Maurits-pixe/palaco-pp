@@ -20933,5 +20933,95 @@ class MandatoryExternalConflictFenceV293Tests(unittest.TestCase):
                     **self.external.args()), "DENY")
 
 
+
+class IndependentRuntimeFenceAttestationV294Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.fence = MandatoryExternalConflictFenceV293Tests()
+        self.fence.setUp()
+        self.addCleanup(self.fence.doCleanups)
+        self.external = self.fence.external
+        self.runner = self.fence.runner
+        self.assertEqual(self.external.local.register(), self.external.conflict)
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.external.c.raw(k)).digest()))
+        self.source = hashlib.sha256(Path(self.runner.__file__).read_bytes()).digest()
+        self.receipt = self.sign(self.keys)
+
+    def sign(self, keys, **changes):
+        raw = tuple(self.external.c.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in raw)
+        fields = dict(revision="a"*40, protocol=294, source_digest=self.source,
+                      challenge=hashlib.sha256(b"synthetic independent challenge").digest(),
+                      pins=pins)
+        fields.update(changes)
+        message = self.runner.v294_runtime_message(
+            self.external.c.context, self.external.receipt["expected_custody_digest"], **fields)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(fields, keys=raw, signatures=signatures,
+                    expected_digest=self.runner.v294_runtime_digest(message, raw, signatures))
+
+    def audit(self, evidence):
+        return self.runner.evaluate_v294_attested_recovery_fence(
+            **self.external.args(runtime_evidence=evidence))
+
+    def test_exact_source_and_active_fence_with_independent_receipt(self):
+        with self.fence.default_runtime():
+            self.assertIs(self.runner._v294_active_source_matches(self.source), True)
+            self.assertEqual(self.audit(self.receipt), "QUARANTINE")
+            self.assertIs(self.runner.append_v293_recovery_decision(**self.external.args()), False)
+
+    def test_missing_or_changed_trusted_fields_denied(self):
+        with self.fence.default_runtime():
+            self.assertEqual(self.audit(None), "DENY")
+            for changes in (dict(revision="b"*40), dict(protocol=293),
+                            dict(source_digest=bytes(32)),
+                            dict(challenge=hashlib.sha256(b"new challenge").digest()),
+                            dict(expected_digest=bytes(32)),
+                            dict(signatures=(bytes(64), self.receipt["signatures"][1]))):
+                with self.subTest(changes=changes):
+                    self.assertEqual(self.audit(dict(self.receipt, **changes)), "DENY")
+
+    def test_even_signed_wrong_source_and_old_protocol_denied(self):
+        with self.fence.default_runtime():
+            self.assertEqual(self.audit(self.sign(self.keys, source_digest=bytes(32))), "DENY")
+            with self.assertRaises(ValueError):
+                self.sign(self.keys, protocol=293)
+
+    def test_runtime_signers_independent_of_custody_and_checkpoints(self):
+        with self.fence.default_runtime():
+            for keys in (self.external.keys, self.external.c.keys):
+                self.assertEqual(self.audit(self.sign(keys)), "DENY")
+
+    def test_live_gate_and_writer_function_rebinding_detected(self):
+        # The historical fixture uses a mock gate; it must never attest.
+        self.assertEqual(self.audit(self.receipt), "DENY")
+        with self.fence.default_runtime():
+            with patch.object(self.runner, "append_v293_recovery_decision",
+                              new=lambda *a, **k: True):
+                self.assertEqual(self.audit(self.receipt), "DENY")
+            self.assertEqual(self.audit(self.receipt), "QUARANTINE")
+
+    def test_live_dispatch_defaults_tampering_detected(self):
+        with self.fence.default_runtime():
+            fn = self.runner._v289_run
+            old = fn.__kwdefaults__
+            try:
+                fn.__kwdefaults__ = dict(old, runtime_evidence=True)
+                self.assertEqual(self.audit(self.receipt), "DENY")
+            finally:
+                fn.__kwdefaults__ = old
+            self.assertEqual(self.audit(self.receipt), "QUARANTINE")
+
+    def test_source_file_replacement_denied_without_executing_replacement(self):
+        with TemporaryDirectory() as directory:
+            altered = Path(directory) / "replacement.py"
+            altered.write_text("raise RuntimeError('must never execute')", encoding="utf-8")
+            with self.fence.default_runtime():
+                with patch.object(self.runner, "__file__", str(altered)):
+                    self.assertEqual(self.audit(self.receipt), "DENY")
+                self.assertEqual(self.audit(self.receipt), "QUARANTINE")
+
+
 if __name__ == "__main__":
     unittest.main()
