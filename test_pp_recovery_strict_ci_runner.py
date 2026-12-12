@@ -18978,5 +18978,109 @@ class MandatoryPublicationAuthorityV278Tests(unittest.TestCase):
         self.assertIs(self.verify(), True)
 
 
+
+class ExternalAuthoritySealV279Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = MandatoryPublicationAuthorityV278Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.assertIs(self.fixture.seal(), True)
+        self.raw = lambda key: key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.previous = hashlib.sha256(b"synthetic external seal predecessor").digest()
+        self.seal = self.signed_seal()
+
+    def signed_seal(self, *, keys=None, sequence=1, previous=None):
+        keys = self.keys if keys is None else keys
+        keys = tuple(sorted(keys, key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        public = tuple(self.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in public)
+        a = self.fixture.audit_args()
+        policy = self.runner._v278_policy_digest(
+            a["registry"], a["trusted_root"], a["root_activation_digest"],
+            a["roster_initial_digest"], a["governance_pins"])
+        previous = self.previous if previous is None else previous
+        message = self.runner.v279_authority_seal_message(
+            registry=a["registry"], trusted_root=a["trusted_root"],
+            expected_head=a["expected_head"], policy_digest=policy,
+            activation_digest=a["expected_activation_digest"], protocol_version=279,
+            sequence=sequence, previous_seal_digest=previous, signer_pins=pins)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(protocol_version=279, minimum_protocol_version=279,
+                    seal_sequence=sequence, minimum_seal_sequence=sequence,
+                    previous_seal_digest=previous, external_signer_pins=pins,
+                    seal_keys=public, seal_signatures=signatures,
+                    expected_seal_digest=self.runner.v279_authority_seal_digest(
+                        message, public, signatures))
+
+    def verify(self, **changes):
+        args = self.fixture.audit_args()
+        args.update(self.seal)
+        args.update(changes)
+        return self.runner.verify_v279_external_authority_seal(**args)
+
+    def test_exact_external_seal_and_read_only_snapshot(self):
+        before = self.fixture.custody.snapshot()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.custody.snapshot(), before)
+
+    def test_protocol_and_sequence_downgrade_denied(self):
+        self.assertIs(self.verify(), True)
+        for field, value in (("protocol_version", 278), ("minimum_protocol_version", 278),
+                             ("minimum_protocol_version", 280), ("minimum_seal_sequence", 2),
+                             ("seal_sequence", True), ("minimum_seal_sequence", True)):
+            with self.subTest(field=field, value=value):
+                self.assertIs(self.verify(**{field: value}), False)
+
+    def test_both_signatures_pins_and_exact_digest_required(self):
+        self.assertIs(self.verify(), True)
+        for field in ("seal_keys", "seal_signatures", "external_signer_pins"):
+            for index in range(2):
+                bad = list(self.seal[field])
+                bad[index] = bytes(len(bad[index]))
+                with self.subTest(field=field, index=index):
+                    self.assertIs(self.verify(**{field: tuple(bad)}), False)
+        for field in ("expected_seal_digest", "previous_seal_digest",
+                      "expected_activation_digest", "root_activation_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.verify(**{field: bytes(32)}), False)
+
+    def test_internal_historical_witnesses_cannot_be_external_witnesses(self):
+        for keys in (self.fixture.custody.fixture.ledger.old,
+                     self.fixture.custody.fixture.ledger.new):
+            with self.subTest(keys=keys):
+                self.assertIs(self.verify(**self.signed_seal(keys=keys)), False)
+
+    def test_conflicting_signed_seal_not_equal_to_external_anchor(self):
+        conflicting = self.signed_seal(previous=hashlib.sha256(b"fork").digest())
+        self.assertIs(self.verify(**conflicting), True)
+        conflicting["expected_seal_digest"] = self.seal["expected_seal_digest"]
+        self.assertIs(self.verify(**conflicting), False)
+        self.assertIs(self.verify(), True)
+
+    def test_old_ledger_and_receipt_rejected_against_new_external_anchor(self):
+        import sqlite3
+        from contextlib import closing
+        old = dict(self.seal)
+        old_head = self.fixture.head
+        restored = str(Path(self.fixture.custody.path).with_name("v279-old.sqlite"))
+        with closing(sqlite3.connect(self.fixture.custody.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.fixture.custody.advance()
+        self.assertIs(self.fixture.append(), True)
+        self.fixture.head = self.fixture.custody.current()
+        self.seal = self.signed_seal(sequence=2, previous=old["expected_seal_digest"])
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(ledger=restored), False)
+        old["minimum_seal_sequence"] = 2
+        old["expected_seal_digest"] = self.seal["expected_seal_digest"]
+        self.assertIs(self.verify(ledger=restored, expected_head=old_head, **old), False)
+
+
 if __name__ == "__main__":
     unittest.main()
