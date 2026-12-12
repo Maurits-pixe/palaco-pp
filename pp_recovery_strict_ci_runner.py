@@ -5551,11 +5551,35 @@ def _v258_schema_locked(connection, expected_schema_digest, registry_id):
 
 def _v258_seventh_receipt_locked(connection, args):
     from pp_v255_signed_fence import succession_message, verify_signed_sextuple_lineage_fence
-    rows = connection.execute("SELECT * FROM main.pp_seventh_receipt_v256 LIMIT 2").fetchall()
-    if len(rows) != 1 or len(rows[0]) != 6:
+    # v259: validate storage types and lengths before materializing BLOBs.
+    shape = connection.execute(
+        "SELECT singleton,typeof(statement),length(statement),"
+        "typeof(key1),length(key1),typeof(key2),length(key2),"
+        "typeof(signature1),length(signature1),typeof(signature2),length(signature2) "
+        "FROM main.pp_seventh_receipt_v256 LIMIT 2").fetchall()
+    if len(shape) != 1 or len(shape[0]) != 11:
+        return None
+    expected_statement = succession_message(*args)
+    if type(expected_statement) is not bytes or not 1 <= len(expected_statement) <= 65536:
+        return None
+    if shape[0] != (1, "blob", len(expected_statement), "blob", 32,
+                    "blob", 32, "blob", 64, "blob", 64):
+        return None
+    rows = connection.execute(
+        "SELECT * FROM main.pp_seventh_receipt_v256 WHERE singleton=1 "
+        "AND typeof(statement)='blob' AND length(statement)=? "
+        "AND typeof(key1)='blob' AND length(key1)=32 "
+        "AND typeof(key2)='blob' AND length(key2)=32 "
+        "AND typeof(signature1)='blob' AND length(signature1)=64 "
+        "AND typeof(signature2)='blob' AND length(signature2)=64 LIMIT 2",
+        (len(expected_statement),)).fetchall()
+    if len(rows) != 1 or type(rows[0]) is not tuple or len(rows[0]) != 6:
         return None
     row = rows[0]
-    if row[0] != 1 or row[1] != succession_message(*args):
+    if (type(row[0]) is not int or row[0] != 1
+            or any(type(field) is not bytes for field in row[1:])
+            or tuple(map(len, row[1:])) != (len(expected_statement), 32, 32, 64, 64)
+            or row[1] != expected_statement):
         return None
     if verify_signed_sextuple_lineage_fence(*args, tuple(row[2:4]), tuple(row[4:6])) is not True:
         return None
