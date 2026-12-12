@@ -7929,10 +7929,11 @@ def _v276_anchor(generation, checkpoint, publication):
             and all(type(d) is bytes and len(d) == 32 for d in (checkpoint, publication)))
 
 
-def _v276_catalog_locked(connection):
+def _v276_catalog_locked(connection, *, authority=False):
     rows = connection.execute("SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
     expected = sorted((("table" if sql.startswith("CREATE TABLE") else "trigger"),
-                       sql.split()[2], sql) for sql in _V276_PUBLICATION_SQL)
+                       sql.split()[2], sql) for sql in (_V276_PUBLICATION_SQL +
+                       (_V278_AUTHORITY_SQL if authority else ())))
     actual = sorted(row for row in rows if row != ("index", "sqlite_autoindex_publication_history_1", None))
     return actual == expected and len(rows) == len(expected) + 1 and (
         "index", "sqlite_autoindex_publication_history_1", None) in rows
@@ -7970,10 +7971,10 @@ def initialize_v276_publication_ledger(ledger, *, registry, generation, checkpoi
         return False
 
 
-def _v276_audit_locked(connection, registry, root, expected_head):
+def _v276_audit_locked(connection, registry, root, expected_head, *, authority=False):
     """Verify stored receipt bytes and chain; historical roster trust is established at admission."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    if not _v276_catalog_locked(connection):
+    if not _v276_catalog_locked(connection, authority=authority):
         return False
     if connection.execute("SELECT * FROM main.publication_root LIMIT 2").fetchall() != [(1, registry, *root)]:
         return False
@@ -8130,34 +8131,234 @@ def verify_v277_publication_authority(ledger, *, registry, trusted_root,
             connection.execute("BEGIN")
             if _v276_audit_locked(connection, registry, trusted_root, expected_head) is not True:
                 return False
-            # Every transition at or after the custody root must match the
-            # authenticated checkpoint at exactly its activation generation.
-            activations = {entry[3]: entry[4] for entry in history[1:]
-                           if entry[3] >= trusted_root[0]}
-            if (trusted_root[0] in activations
-                    and activations.pop(trusted_root[0]) != trusted_root[1]):
+            return _v278_authority_rows_locked(connection, trusted_root, history, root_history,
+                                               root_activation_digest)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v278: distinct catalog seals the historical-authority admission boundary.
+_V278_AUTHORITY_SQL = (
+    "CREATE TABLE publication_authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), policy BLOB NOT NULL)",
+    "CREATE TRIGGER publication_authority_update BEFORE UPDATE ON publication_authority BEGIN SELECT RAISE(ABORT, 'immutable authority'); END",
+    "CREATE TRIGGER publication_authority_delete BEFORE DELETE ON publication_authority BEGIN SELECT RAISE(ABORT, 'immutable authority'); END",
+    "CREATE TRIGGER publication_authority_no_replace BEFORE INSERT ON publication_authority WHEN EXISTS (SELECT 1 FROM publication_authority) BEGIN SELECT RAISE(ABORT, 'immutable authority'); END",
+)
+
+
+def _v278_authority_rows_locked(connection, trusted_root, history, root_history,
+                                root_activation_digest):
+    # Every transition at or after the custody root must match the
+    # authenticated checkpoint at exactly its activation generation.
+    activations = {entry[3]: entry[4] for entry in history[1:]
+                   if entry[3] >= trusted_root[0]}
+    if (trusted_root[0] in activations
+            and activations.pop(trusted_root[0]) != trusted_root[1]):
+        return False
+    index = len(root_history) - 1
+    activation_digest = root_activation_digest
+    domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+    for generation, checkpoint, message, k1, k2 in connection.execute(
+            "SELECT generation,checkpoint,message,key1,key2 FROM "
+            "main.publication_history ORDER BY generation LIMIT 4097"):
+        if generation in activations and activations.pop(generation) != checkpoint:
+            return False
+        if index + 1 < len(history) and history[index + 1][3] <= generation:
+            index += 1
+            activation_digest = _v272_activation_digest(history[:index + 1])
+        epoch, pins, roster_digest, _, _ = history[index]
+        # The v276 audit already checked canonical message encoding,
+        # both signatures, receipt digest and predecessor continuity.
+        value = json.loads(message[len(domain):])
+        if (value[2] != epoch
+                or bytes.fromhex(value[3][2]) != roster_digest
+                or bytes.fromhex(value[3][3]) != activation_digest
+                or tuple(hashlib.sha256(key).digest() for key in (k1, k2)) != pins):
+            return False
+    return not activations and index == len(history) - 1
+
+
+def _v278_policy_digest(registry, root, root_activation_digest, initial_roster_digest,
+                        governance_pins):
+    if (type(governance_pins) is not tuple or len(governance_pins) != 2
+            or any(type(p) is not bytes or len(p) != 32 for p in governance_pins)
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (root_activation_digest, initial_roster_digest))):
+        raise ValueError("invalid authority policy")
+    return hashlib.sha256(b"PALACO-PP:PUBLICATION-AUTHORITY-POLICY:v278\x00" +
+        json.dumps([registry, root[0], root[1].hex(), root[2].hex(),
+                    root_activation_digest.hex(), initial_roster_digest.hex(),
+                    [p.hex() for p in governance_pins]],
+                   ensure_ascii=True, separators=(",", ":")).encode("ascii")).digest()
+
+
+def _v278_history(registry, anchors):
+    return verify_v269_witness_succession(
+        registry_id=registry, initial_epoch=anchors["roster_initial_epoch"],
+        initial_pins=anchors["roster_initial_pins"],
+        expected_initial_roster_digest=anchors["roster_initial_digest"],
+        transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+        minimum_epoch=anchors["roster_minimum_epoch"],
+        minimum_roster_digest=anchors["roster_minimum_digest"],
+        expected_final_epoch=anchors["roster_final_epoch"],
+        expected_final_roster_digest=anchors["roster_final_digest"])
+
+
+def _v278_audit_locked(connection, registry, root, head, history,
+                       root_activation_digest, head_activation_digest, policy,
+                       *, sealed):
+    if (history is None or any(type(d) is not bytes or len(d) != 32 for d in
+                              (root_activation_digest, head_activation_digest, policy))
+            or not _v276_anchor(*root) or not _v276_anchor(*head)):
+        return False
+    root_history = tuple(e for e in history if e[3] <= root[0])
+    head_history = tuple(e for e in history if e[3] <= head[0])
+    if (not root_history or not head_history
+            or _v272_activation_digest(root_history) != root_activation_digest
+            or _v272_activation_digest(head_history) != head_activation_digest):
+        return False
+    if not _v276_audit_locked(connection, registry, root, head, authority=sealed):
+        return False
+    if sealed and connection.execute(
+            "SELECT * FROM main.publication_authority LIMIT 2").fetchall() != [(1, policy)]:
+        return False
+    return _v278_authority_rows_locked(connection, root, head_history, root_history,
+                                        root_activation_digest) is True
+
+
+def seal_v278_publication_ledger(ledger, *, registry, trusted_root, expected_head,
+                                 root_activation_digest, expected_activation_digest,
+                                 **anchors):
+    """Explicit synthetic migration; verify old evidence before sealing its catalog."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)):
+            return False
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=rw",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            if not _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                    history, root_activation_digest, expected_activation_digest, policy, sealed=False):
                 return False
-            index = len(root_history) - 1
-            activation_digest = root_activation_digest
-            domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
-            for generation, checkpoint, message, k1, k2 in connection.execute(
-                    "SELECT generation,checkpoint,message,key1,key2 FROM "
-                    "main.publication_history ORDER BY generation LIMIT 4097"):
-                if generation in activations and activations.pop(generation) != checkpoint:
-                    return False
-                if index + 1 < len(history) and history[index + 1][3] <= generation:
-                    index += 1
-                    activation_digest = _v272_activation_digest(history[:index + 1])
-                epoch, pins, roster_digest, _, _ = history[index]
-                # The v276 audit already checked canonical message encoding,
-                # both signatures, receipt digest and predecessor continuity.
-                value = json.loads(message[len(domain):])
-                if (value[2] != epoch
-                        or bytes.fromhex(value[3][2]) != roster_digest
-                        or bytes.fromhex(value[3][3]) != activation_digest
-                        or tuple(hashlib.sha256(key).digest() for key in (k1, k2)) != pins):
-                    return False
-            return not activations and index == len(history) - 1
+            for sql in _V278_AUTHORITY_SQL:
+                connection.execute(sql)
+            connection.execute("INSERT INTO main.publication_authority VALUES (1,?)", (policy,))
+            if not _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                    history, root_activation_digest, expected_activation_digest, policy, sealed=True):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def append_v278_publication(ledger, database, initial_registry, initial_digest, *,
+                             trusted_root, root_activation_digest,
+                             previous_activation_digest, expected_activation_digest,
+                             publication_keys, publication_signatures,
+                             previous_publication_digest, expected_publication_digest,
+                             external_previous_generation, external_previous_checkpoint_digest,
+                             **anchors):
+    """Mandatory historical authority pre/post audit within one write transaction."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(database) is not str or not database or database == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3):
+            return False
+        path = Path(ledger).resolve(strict=True)
+        if path.samefile(Path(database).resolve(strict=True)):
+            return False
+        previous = (external_previous_generation, external_previous_checkpoint_digest,
+                    previous_publication_digest)
+        successor = (anchors["final_generation"], anchors["final_digest"],
+                     expected_publication_digest)
+        if (not all(_v276_anchor(*a) for a in (trusted_root, previous, successor))
+                or successor[0] != previous[0] + 1):
+            return False
+        registry = anchors["expected_registry_id"]
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > successor[0]:
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            if not _v278_audit_locked(connection, registry, trusted_root, previous,
+                    history, root_activation_digest, previous_activation_digest, policy, sealed=True):
+                return False
+            message = _v276_verified_publication(database, initial_registry, initial_digest,
+                publication_keys=publication_keys, publication_signatures=publication_signatures,
+                previous_publication_digest=previous_publication_digest,
+                expected_publication_digest=expected_publication_digest,
+                external_previous_generation=external_previous_generation,
+                external_previous_checkpoint_digest=external_previous_checkpoint_digest, **anchors)
+            if type(message) is not bytes:
+                return False
+            connection.execute("INSERT INTO main.publication_history VALUES (?,?,?,?,?,?,?,?,?)",
+                (successor[0], successor[1], previous[2], successor[2], message,
+                 *publication_keys, *publication_signatures))
+            result = connection.execute(
+                "UPDATE main.publication_head SET generation=?,checkpoint=?,publication=? "
+                "WHERE singleton=1 AND generation=? AND checkpoint=? AND publication=?",
+                (*successor, *previous))
+            if result.rowcount != 1 or not _v278_audit_locked(
+                    connection, registry, trusted_root, successor, history,
+                    root_activation_digest, expected_activation_digest, policy, sealed=True):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def verify_v278_publication_ledger(ledger, *, registry, trusted_root, expected_head,
+                                   root_activation_digest, expected_activation_digest,
+                                   **anchors):
+    """Independent read-only audit requires the sealed v278 catalog."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)):
+            return False
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                history, root_activation_digest, expected_activation_digest, policy, sealed=True) is True
         finally:
             connection.close()
     except Exception:
