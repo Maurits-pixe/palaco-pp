@@ -20298,5 +20298,179 @@ class IndependentTribunalSuccessionV288Tests(unittest.TestCase):
         self.assertIs(self.verify(), False)
 
 
+
+class AtomicTribunalRotationV289Tests(unittest.TestCase):
+    def setUp(self):
+        self.authority = IndependentTribunalSuccessionV288Tests()
+        self.authority.setUp()
+        self.addCleanup(self.authority.doCleanups)
+        self.fixture = self.authority.fixture
+        self.runner = self.authority.runner
+
+    def common(self):
+        a = self.authority
+        return self.fixture.common(
+            tribunal_initial_pins=a.initial_pins,
+            tribunal_initial_roster_digest=a.initial_digest,
+            tribunal_transitions=a.transitions,
+            tribunal_minimum_epoch=len(a.transitions)+1,
+            tribunal_minimum_roster_digest=a.final_digest,
+            tribunal_final_epoch=len(a.transitions)+1,
+            tribunal_final_roster_digest=a.final_digest)
+
+    def seal(self, **changes):
+        a = self.common()
+        a.update(changes)
+        return self.runner.seal_v289_tribunal_journal(**a)
+
+    def verify(self, **changes):
+        a = self.common()
+        a.update(changes)
+        return self.runner.verify_v289_tribunal_journal(**a)
+
+    def append(self, **changes):
+        a = self.common()
+        a.update(previous_recovery_head=self.fixture.previous,
+                 previous_tribunal_roster_digest=self.prior_roster)
+        a.update(changes)
+        return self.runner.append_v289_recovery_decision(**a)
+
+    def prepare_rotation(self, *, retired=False):
+        a = self.authority
+        self.prior_roster = a.final_digest
+        t, d = a.transition(a.old, a.new, 2, a.initial_digest, 2, self.fixture.head()[1])
+        a.transitions, a.final_digest = (t,), d
+        self.fixture.advance(keys=a.old if retired else a.new)
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("recovery_root", "recovery_head", "recovery_history",
+                                       "recovery_barrier", "tribunal_succession_root",
+                                       "tribunal_succession"))
+
+    def test_migration_rotation_and_following_decision(self):
+        before = self.fixture.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.prepare_rotation()
+        self.assertIs(self.authority.barrier.append(), False)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        rotated = self.snapshot()
+        self.assertEqual(rotated[2][0], before[2][0])
+        self.assertEqual(len(rotated[5]), 1)
+        self.prior_roster = self.authority.final_digest
+        self.fixture.advance(keys=self.authority.new, decision="KEEP_QUARANTINE")
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.snapshot()[5], rotated[5])
+        self.assertIs(self.fixture.tribunal.quarantine.verify(), False)
+
+    def test_retired_signers_and_wrong_prior_anchor_rejected(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation(retired=True)
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.fixture.tribunal.receipt = self.fixture.tribunal.signed_decision(
+            keys=self.authority.new, sequence=2, predecessor=self.fixture.previous[1])
+        self.assertIs(self.append(previous_tribunal_roster_digest=bytes(32)), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_post_audit_failure_rolls_back_both_evidence_and_decision(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation()
+        original = self.runner._v289_evidence_locked
+        def reject(db, initial_digest, transitions):
+            if transitions:
+                self.assertTrue(db.in_transaction)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM tribunal_succession").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM recovery_history").fetchone(), (2,))
+                self.assertIs(original(db, initial_digest, transitions), True)
+                return False
+            return original(db, initial_digest, transitions)
+        with patch.object(self.runner, "_v289_evidence_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_competing_rotations_commit_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.assertIs(self.seal(), True)
+        self.prepare_rotation()
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertEqual(len(self.snapshot()[5]), 1)
+        self.assertIs(self.verify(), True)
+
+    def test_source_writers_remain_reserved_during_rotation(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        self.prepare_rotation()
+        original = self.runner._v289_evidence_locked
+        checked = []
+        def check(db, initial_digest, transitions):
+            if transitions:
+                for path in (self.common()["journal"], self.common()["ledger"]):
+                    with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            other.execute("BEGIN IMMEDIATE")
+                    checked.append(path)
+            return original(db, initial_digest, transitions)
+        with patch.object(self.runner, "_v289_evidence_locked", side_effect=check):
+            self.assertIs(self.append(), True)
+        self.assertEqual(len(checked), 2)
+        self.assertIs(self.verify(), True)
+
+    def test_immutable_successions_and_old_snapshot_denied(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.fixture.path).with_name("v289-preseal.sqlite"))
+        with closing(sqlite3.connect(self.fixture.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(recovery=restored), False)
+        self.prepare_rotation()
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            for table, field in (("tribunal_succession_root", "digest"),
+                                 ("tribunal_succession", "evidence")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+    def test_failed_migration_rolls_back_catalog(self):
+        before = self.fixture.snapshot()
+        with patch.object(self.runner, "_v289_evidence_locked", return_value=False):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.authority.verify(), True)
+        self.assertIs(self.seal(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
