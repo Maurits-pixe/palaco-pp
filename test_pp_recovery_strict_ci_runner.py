@@ -19633,5 +19633,140 @@ class IndependentSuccessionCheckpointV283Tests(unittest.TestCase):
                                     expected_attestation_digest=self.digest(first)), "DENY")
 
 
+
+class DurableConstitutionalQuarantineV284Tests(unittest.TestCase):
+    def setUp(self):
+        self.attest = IndependentSuccessionCheckpointV283Tests()
+        self.attest.setUp()
+        self.addCleanup(self.attest.doCleanups)
+        self.atomic = self.attest.atomic
+        self.runner = self.attest.runner
+        self.journal = self.atomic.custody.journal
+
+    def common(self, **changes):
+        args = self.atomic.common()
+        args.update(quarantine_pins=self.attest.pins,
+                    quarantine_origin=self.attest.origin)
+        args.update(changes)
+        return args
+
+    def seal(self, **changes):
+        return self.runner.seal_v284_quarantine_journal(**self.common(**changes))
+
+    def verify(self, **changes):
+        return self.runner.verify_v284_clear_journal(**self.common(**changes))
+
+    def append(self, **changes):
+        args = self.common(previous_seal_head=self.atomic.custody.previous,
+                    previous_roster_digest=self.atomic.prior_roster,
+                    seal_keys=self.atomic.fixture.seal["seal_keys"],
+                    seal_signatures=self.atomic.fixture.seal["seal_signatures"])
+        args.update(changes)
+        return self.runner.append_v284_external_seal(**args)
+
+    def evidence_args(self, **changes):
+        args = dict(journal=self.journal, context=self.attest.context,
+                    seal_root=self.atomic.custody.root,
+                    attestation_origin=self.attest.origin, attestation_pins=self.attest.pins)
+        args.update(changes)
+        return args
+
+    def alternate(self):
+        first = self.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"v284 conflicting seal").digest(),)
+        return self.attest.record(head, 1, self.attest.rotation.initial_digest,
+                                  (), self.attest.origin)
+
+    def record(self, **changes):
+        args = self.evidence_args(primary_view=(self.attest.first,),
+                                  observed_view=(self.alternate(),))
+        args.update(changes)
+        return self.runner.record_v284_signed_conflict(**args)
+
+    def audit(self, **changes):
+        return self.runner.audit_v284_conflict_register(**self.evidence_args(**changes))
+
+    def test_migration_clear_and_legacy_writer_denied(self):
+        before = self.atomic.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.audit(), ())
+        self.assertIs(self.seal(), False)
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), False)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.audit(), ())
+
+    def test_signed_conflict_is_durable_and_blocks_rotation(self):
+        self.assertIs(self.seal(), True)
+        before = self.atomic.snapshot()
+        digests = self.record()
+        self.assertIsInstance(digests, tuple)
+        self.assertEqual(len(digests), 1)
+        self.assertEqual(self.audit(), digests)
+        self.assertIs(self.verify(), False)
+        self.atomic.prepare_rotation()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertEqual(self.audit(), digests)
+
+    def test_reversed_observation_is_idempotent(self):
+        self.assertIs(self.seal(), True)
+        first = self.record()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(self.record(primary_view=(self.alternate(),),
+                                     observed_view=(self.attest.first,)), first)
+        self.assertEqual(self.audit(), first)
+
+    def test_invalid_or_nonconflicting_evidence_does_not_latch(self):
+        self.assertIs(self.seal(), True)
+        bad = self.alternate()
+        bad = bad[:6] + ((bytes(64), bad[6][1]),)
+        self.assertIsNone(self.record(observed_view=(bad,)))
+        self.assertIsNone(self.record(observed_view=(self.attest.first,)))
+        self.assertIsNone(self.record(context=bytes(32)))
+        self.assertEqual(self.audit(), ())
+        self.assertIs(self.verify(), True)
+
+    def test_conflict_and_policy_cannot_be_updated_or_deleted(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        digests = self.record()
+        with closing(sqlite3.connect(self.journal)) as db:
+            for table, field in (("seal_conflict", "evidence"),
+                                 ("seal_quarantine_root", "origin")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE seal_head SET sequence=sequence")
+            db.rollback()
+        self.assertEqual(self.audit(), digests)
+
+    def test_migration_failure_leaves_original_catalog(self):
+        before = self.atomic.snapshot()
+        with patch.object(self.runner, "_v280_publications_locked", return_value=False):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertIs(self.atomic.verify(), True)
+        self.assertIsNone(self.audit())
+        self.assertIs(self.seal(), True)
+
+    def test_quarantine_policy_requires_independent_pins_and_exact_origin(self):
+        self.assertIs(self.seal(quarantine_pins=self.attest.rotation.initial_pins), False)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(quarantine_origin=bytes(32)), False)
+        self.assertIsNone(self.audit(attestation_origin=bytes(32)))
+        self.assertIs(self.verify(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
