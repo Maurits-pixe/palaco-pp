@@ -16399,5 +16399,4204 @@ class SeptupleWriterV259Tests(unittest.TestCase):
         self.assert_preserved(2)
 
 
+
+
+class AtomicProtectionV261Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        from pp_v260_receipt_protection import RECEIPT_TABLES, REPLACEMENT_GUARD_SQL
+        self.fixture = SeptupleWriterV259Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.migrate()
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.gov = self.store.fixture
+        self.tables = RECEIPT_TABLES
+        self.guards = REPLACEMENT_GUARD_SQL
+        self.before = tuple(self.store.sql("SELECT * FROM " + table)[0] for table in self.tables)
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.guards + self.runner._V261_PROTECTION_SQL:
+                    target.execute(sql)
+                self.new = hashlib.sha256(self.runner._v261_storage_schema_manifest(target)).digest()
+
+    def install(self, **changes):
+        from pp_v260_receipt_protection import succession_message
+        a = dict(self.fixture.args)
+        for key in ("previous", "successor", "previous_generation", "successor_generation",
+                    "previous_digest", "successor_digest", "signatures", "governance_keys"):
+            a.pop(key)
+        generation, digest = self.store.sql(
+            "SELECT generation,digest FROM pp_governance_checkpoint_v218")[0]
+        a.update(governance_pins=a.pop("expected_governance_digests"),
+                 final_generation=generation, final_digest=digest,
+                 protected_schema_digest=self.new)
+        a.update(changes)
+        protocols = (227, 232, 236, 240, 244, 250, 256)
+        generations = tuple(a[n+"_generation"] for n in
+                            ("migration", "epoch", "fence", "succession", "fifth", "sixth", "seventh"))
+        lineage = tuple((g, self.runner._v261_receipt_row_digest(p, row))
+                        for p, g, row in zip(protocols, generations, self.before))
+        message = succession_message(a["expected_registry_id"], a["final_generation"],
+            a["final_digest"], a["expected_schema_digest"], a["protected_schema_digest"],
+            lineage, a["governance_pins"])
+        a.setdefault("protection_keys", self.gov.public)
+        a.setdefault("protection_signatures", tuple(k.sign(message) for k in self.gov.keys))
+        return self.runner.install_v261_receipt_protection(**a)
+
+    def assert_preserved(self):
+        self.assertEqual(tuple(self.store.sql("SELECT * FROM " + table)[0]
+                               for table in self.tables), self.before)
+
+    def assert_uninstalled(self):
+        self.assert_preserved()
+        self.assertEqual(self.store.sql("SELECT name FROM sqlite_schema WHERE name GLOB 'pp_v260_receipt_*' OR name GLOB 'pp_protection_*v261*'"), [])
+
+    def test_atomic_installation(self):
+        self.assertTrue(self.install())
+        self.assert_preserved()
+        self.assertEqual(self.store.head(), 2)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_protection_receipt_v261"), [(1,)])
+        self.assertEqual(len(self.store.sql("SELECT name FROM sqlite_schema WHERE name GLOB 'pp_v260_receipt_*'")), 7)
+        self.assertEqual(len(self.store.sql("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'pp_protection_v261_*'")), 3)
+
+    def test_install_after_three_writes(self):
+        for generation in (3, 4, 5):
+            self.assertTrue(self.fixture.advance())
+            self.fixture.next_transition()
+        self.assertTrue(self.install())
+        self.assertEqual(self.store.head(), 5)
+        self.assert_preserved()
+
+    def test_bad_signature_denied(self):
+        self.assertFalse(self.install(protection_signatures=(bytes(64), bytes(64))))
+        self.assert_uninstalled()
+
+    def test_wrong_target_catalog_rollback(self):
+        self.assertFalse(self.install(protected_schema_digest=bytes(32)))
+        self.assert_uninstalled()
+
+    def test_postcheck_rollback(self):
+        with patch.object(self.runner, "_v261_receipt_rows_locked", side_effect=[self.before, ()]):
+            self.assertFalse(self.install())
+        self.assert_uninstalled()
+
+    def test_replay_denied(self):
+        self.assertTrue(self.install())
+        before = self.store.sql("SELECT * FROM pp_protection_receipt_v261")
+        self.assertFalse(self.install())
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"), before)
+        self.assert_preserved()
+
+    def test_concurrent_installation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: self.install(), range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_protection_receipt_v261"), [(1,)])
+        self.assert_preserved()
+
+    def test_real_receipt_replacement_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertTrue(self.install())
+        eighth = self.store.sql("SELECT * FROM pp_protection_receipt_v261")[0]
+        for recursive in (0, 1):
+            with closing(sqlite3.connect(self.store.database)) as db:
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                # Synthetic legacy capabilities: let SQLite prepare every historical
+                # trigger and test the new guard rather than missing-function denial.
+                for capability in ("pp_v227_migration", "pp_v232_epoch",
+                                   "pp_v236_fence", "pp_v240_succession"):
+                    db.create_function(capability, 0, lambda: 1)
+                for table, row in zip(self.tables + ("pp_protection_receipt_v261",),
+                                      self.before + (eighth,)):
+                    for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                        with self.subTest(table=table, recursive=recursive, verb=verb):
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, 'immutable receipt'):
+                                db.execute(verb + " INTO " + table + " VALUES (" +
+                                           ",".join("?" for _ in row) + ")", row)
+                    self.assertEqual(db.execute("SELECT * FROM " + table).fetchall(), [row])
+        self.assert_preserved()
+
+    def test_legacy_writer_denied_after_installation(self):
+        self.assertTrue(self.install())
+        self.assertFalse(self.fixture.advance())
+        self.assertEqual(self.store.head(), 2)
+        self.assert_preserved()
+
+    def test_row_digest_type_and_protocol_separation(self):
+        digest = self.runner._v261_receipt_row_digest
+        self.assertNotEqual(digest(227, (1,)), digest(227, ("1",)))
+        self.assertNotEqual(digest(227, (b"1",)), digest(227, ("1",)))
+        self.assertNotEqual(digest(227, (1,)), digest(232, (1,)))
+        with self.assertRaises(ValueError):
+            digest(227, (1.0,))
+
+
+class OctupleSnapshotV262Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = AtomicProtectionV261Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def install(self, advances=0):
+        for _ in range(advances):
+            self.assertTrue(self.fixture.fixture.advance())
+            self.fixture.fixture.next_transition()
+        self.assertTrue(self.fixture.install())
+        generation, digest = self.store.sql(
+            "SELECT generation,digest FROM pp_governance_checkpoint_v218")[0]
+        self.args = dict(self.fixture.fixture.args)
+        for key in ("previous", "successor", "previous_generation",
+                    "successor_generation", "previous_digest", "successor_digest",
+                    "signatures", "governance_keys"):
+            self.args.pop(key)
+        self.args.update(governance_pins=self.args.pop("expected_governance_digests"),
+                         final_generation=generation, final_digest=digest,
+                         protection_generation=generation, protection_digest=digest,
+                         protected_schema_digest=self.fixture.new)
+        self.eighth = self.store.sql("SELECT * FROM pp_protection_receipt_v261")
+
+    def verify(self, **changes):
+        return self.runner.verify_v262_octuple_lineage_snapshot(**dict(self.args, **changes))
+
+    def test_initial_and_historical_snapshots(self):
+        self.install()
+        self.assertIs(self.verify(), True)
+        self.fixture.assert_preserved()
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"), self.eighth)
+
+    def test_snapshot_after_three_writes(self):
+        self.install(3)
+        self.assertEqual(self.args["final_generation"], 5)
+        self.assertIs(self.verify(), True)
+        self.fixture.assert_preserved()
+
+    def test_wrong_schema_and_checkpoint_anchors(self):
+        self.install()
+        self.assertIs(self.verify(), True)
+        for key in ("expected_schema_digest", "protected_schema_digest",
+                    "previous_schema_digest", "receipt_schema_digest",
+                    "epoch_schema_digest", "fence_schema_digest",
+                    "succession_schema_digest", "fifth_schema_digest",
+                    "sixth_schema_digest", "migration_digest", "epoch_digest",
+                    "fence_digest", "succession_digest", "fifth_digest",
+                    "sixth_digest", "seventh_digest", "protection_digest",
+                    "fifth_receipt_digest", "sixth_receipt_digest"):
+            with self.subTest(anchor=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+
+    def test_each_protection_trigger_missing(self):
+        import sqlite3
+        from contextlib import closing
+        self.install()
+        self.assertIs(self.verify(), True)
+        definitions = self.fixture.guards + self.runner._V261_PROTECTION_SQL
+        triggers = [sql for sql in definitions if sql.startswith("CREATE TRIGGER ")]
+        self.assertEqual(len(triggers), 10)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in triggers:
+                name = sql.split()[2]
+                with self.subTest(trigger=name):
+                    db.execute("DROP TRIGGER " + name)
+                    db.commit()
+                    self.assertIs(self.verify(), False)
+                    db.execute(sql)
+                    db.commit()
+                    self.assertIs(self.verify(), True)
+
+    def test_read_only_transaction(self):
+        import sqlite3
+        self.install()
+        original = self.runner._v262_protection_receipt_locked
+        observed = []
+        def check(connection, *args):
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            self.assertTrue(connection.in_transaction)
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v262 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args)
+        with patch.object(self.runner, "_v262_protection_receipt_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"), self.eighth)
+
+    def test_missing_database_and_invalid_generation(self):
+        from pathlib import Path
+        self.install()
+        self.assertIs(self.verify(), True)
+        missing = Path(self.store.database).with_name("absent-v262.sqlite")
+        self.assertFalse(missing.exists())
+        self.assertIs(self.verify(database=str(missing)), False)
+        self.assertFalse(missing.exists())
+        self.assertIs(self.verify(protection_generation=True), False)
+        self.assertIs(self.verify(protection_generation=self.args["final_generation"] + 1), False)
+
+    def test_missing_or_corrupted_protection_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        self.install()
+        self.assertIs(self.verify(), True)
+        triggers = [sql for sql in self.runner._V261_PROTECTION_SQL
+                    if sql.startswith("CREATE TRIGGER ")]
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in triggers:
+                db.execute("DROP TRIGGER " + sql.split()[2])
+            db.execute("DELETE FROM pp_protection_receipt_v261")
+            for sql in triggers:
+                db.execute(sql)
+            db.commit()
+            self.assertIs(self.verify(), False)
+            db.execute("INSERT INTO pp_protection_receipt_v261 VALUES (?,?,?,?,?,?)",
+                       (*self.eighth[0][:5], bytes(64)))
+            db.commit()
+            self.assertIs(self.verify(), False)
+
+
+class OctupleWriterV263Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = OctupleSnapshotV262Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+
+    def install(self, advances=0):
+        self.fixture.install(advances)
+        self.writer = self.fixture.fixture.fixture
+        self.args = self.writer.args
+        self.protection = {key: self.fixture.args[key] for key in
+                           ("protected_schema_digest", "protection_generation",
+                            "protection_digest")}
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.args, **self.protection)
+        args.update(changes)
+        return self.runner.advance_v263_octuple_lineage_checkpoint(**args)
+
+    def state(self):
+        return (
+            self.store.sql("SELECT * FROM pp_governance_checkpoint_v218"),
+            self.store.sql("SELECT * FROM pp_governance_journal_v219 ORDER BY generation"),
+            tuple(self.store.sql("SELECT * FROM " + table)
+                  for table in self.fixture.fixture.tables),
+            self.store.sql("SELECT * FROM pp_protection_receipt_v261"),
+            self.store.sql("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name"),
+        )
+
+    def assert_preserved(self, generation):
+        self.fixture.fixture.assert_preserved()
+        self.assertEqual(self.store.sql("SELECT * FROM pp_protection_receipt_v261"),
+                         self.fixture.eighth)
+        self.assertEqual(self.store.head(), generation)
+
+    def test_three_successive_writes_and_snapshots(self):
+        self.install()
+        for generation in (3, 4, 5):
+            self.assertIs(self.advance(), True)
+            self.assert_preserved(generation)
+            self.assertIs(self.fixture.verify(final_generation=generation,
+                          final_digest=self.args["successor_digest"]), True)
+            self.writer.next_transition()
+            self.args = self.writer.args
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(3,)])
+
+    def test_write_after_historical_protection(self):
+        self.install(3)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(6)
+        self.assertIs(self.fixture.verify(final_generation=6,
+                      final_digest=self.args["successor_digest"]), True)
+
+    def test_concurrent_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.install()
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_preserved(3)
+        before = self.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.store.sql("SELECT count(*) FROM pp_governance_journal_v219"), [(1,)])
+
+    def test_postverification_failure_rolls_back(self):
+        self.install()
+        before = self.state()
+        original = self.runner._v263_verify_locked
+        calls = []
+        def check(connection, **anchors):
+            calls.append((connection, anchors["final_generation"]))
+            self.assertTrue(connection.in_transaction)
+            if len(calls) == 1:
+                return original(connection, **anchors)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (3,))
+            return False
+        with patch.object(self.runner, "_v263_verify_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([generation for _, generation in calls], [2, 3])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_receipt_snapshot_mismatch_rolls_back(self):
+        self.install()
+        before = self.state()
+        original = self.runner._v263_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 1:
+                return rows
+            return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+        with patch.object(self.runner, "_v263_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0], calls[1])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_invalid_anchors_and_signatures(self):
+        self.install()
+        before = self.state()
+        for changes in (dict(protected_schema_digest=bytes(32)),
+                        dict(protection_digest=bytes(32)),
+                        dict(protection_generation=True),
+                        dict(protection_generation=3),
+                        dict(signatures=(bytes(64), bytes(64)))):
+            with self.subTest(changes=changes):
+                self.assertIs(self.advance(**changes), False)
+                self.assertEqual(self.state(), before)
+
+    def test_legacy_writer_denied(self):
+        self.install()
+        before = self.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(3)
+
+
+class ExternalWitnessV264Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = OctupleWriterV263Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.install()
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.anchors = dict(self.fixture.fixture.args)
+        self.keys = tuple(sorted(
+            (Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+            key=lambda key: hashlib.sha256(key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw)).digest()))
+        self.public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                            for key in self.keys)
+        self.pins = tuple(hashlib.sha256(key).digest() for key in self.public)
+        self.witness = self.signed_witness()
+
+    def signed_witness(self, keys=None, public=None, pins=None):
+        keys = self.keys if keys is None else keys
+        public = self.public if public is None else public
+        pins = self.pins if pins is None else pins
+        generation = self.anchors["final_generation"]
+        digest = self.anchors["final_digest"]
+        rows = self.fixture.fixture.fixture.before + (
+            self.fixture.fixture.eighth[0],)
+        receipt_digests = tuple(self.runner._v261_receipt_row_digest(p, row)
+                                for p, row in zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        message = self.runner.v264_witness_message(
+            self.anchors["expected_registry_id"], generation, digest,
+            self.anchors["protected_schema_digest"], receipt_digests, pins)
+        return dict(witness_generation=generation, witness_digest=digest,
+                    minimum_generation=generation, minimum_digest=digest,
+                    witness_keys=public, expected_witness_pins=pins,
+                    witness_signatures=tuple(key.sign(message) for key in keys))
+
+    def verify(self, **changes):
+        args = dict(self.anchors, **self.witness)
+        args.update(changes)
+        return self.runner.verify_v264_external_checkpoint_snapshot(**args)
+
+    def advance(self):
+        self.assertIs(self.fixture.advance(), True)
+        self.anchors.update(final_generation=self.fixture.args["successor_generation"],
+                            final_digest=self.fixture.args["successor_digest"])
+        self.fixture.writer.next_transition()
+        self.fixture.args = self.fixture.writer.args
+
+    def test_valid_independent_witness_and_no_mutation(self):
+        before = self.fixture.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.state(), before)
+
+    def test_historical_witness_on_advanced_snapshot(self):
+        self.advance()
+        self.advance()
+        self.assertIs(self.verify(), True)
+        self.witness = self.signed_witness()
+        self.assertIs(self.verify(), True)
+
+    def test_restored_sqlite_copy_below_external_floor(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        old_anchors = dict(self.anchors)
+        old_witness = dict(self.witness)
+        restored = Path(self.store.database).with_name("v264-restored.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.advance()
+        self.witness = self.signed_witness()
+        self.assertIs(self.verify(), True)
+        old_anchors["database"] = str(restored)
+        self.assertIs(self.runner.verify_v262_octuple_lineage_snapshot(**old_anchors), True)
+        self.assertIs(self.runner.verify_v264_external_checkpoint_snapshot(
+            **dict(old_anchors, **self.witness)), False)
+        stale = dict(old_witness, minimum_generation=self.witness["minimum_generation"],
+                     minimum_digest=self.witness["minimum_digest"])
+        self.assertIs(self.runner.verify_v264_external_checkpoint_snapshot(
+            **dict(old_anchors, **stale)), False)
+
+    def test_conflicting_floor_and_witness_digests(self):
+        self.assertIs(self.verify(), True)
+        for changes in (dict(minimum_digest=bytes(32)),
+                        dict(witness_digest=bytes(32)),
+                        dict(minimum_generation=True),
+                        dict(witness_generation=True),
+                        dict(minimum_generation=self.witness["witness_generation"] + 1)):
+            with self.subTest(changes=changes):
+                self.assertIs(self.verify(**changes), False)
+
+    def test_signature_pin_and_key_manipulation(self):
+        self.assertIs(self.verify(), True)
+        for changes in (
+                dict(witness_signatures=(bytes(64), self.witness["witness_signatures"][1])),
+                dict(witness_signatures=self.witness["witness_signatures"][::-1]),
+                dict(witness_keys=self.public[::-1]),
+                dict(expected_witness_pins=self.pins[::-1]),
+                dict(expected_witness_pins=(self.pins[0], self.pins[0])),
+                dict(witness_keys=(self.public[0], self.public[0])),
+                dict(witness_keys=()), dict(witness_signatures=())):
+            with self.subTest(changes=changes):
+                self.assertIs(self.verify(**changes), False)
+
+    def test_governance_key_reuse_denied(self):
+        import hashlib
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        governance_key = self.fixture.fixture.fixture.gov.keys[0]
+        keys = tuple(sorted((governance_key, self.keys[0]),
+                            key=lambda key: hashlib.sha256(key.public_key().public_bytes(
+                                Encoding.Raw, PublicFormat.Raw)).digest()))
+        public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                       for key in keys)
+        pins = tuple(hashlib.sha256(key).digest() for key in public)
+        self.assertTrue(set(pins).intersection(self.anchors["governance_pins"]))
+        self.assertIs(self.verify(**self.signed_witness(keys, public, pins)), False)
+
+    def test_receipt_digest_binding(self):
+        self.assertIs(self.verify(), True)
+        original = self.runner._v263_all_receipt_rows_locked
+        def changed(connection):
+            rows = original(connection)
+            return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+        with patch.object(self.runner, "_v263_all_receipt_rows_locked", side_effect=changed):
+            self.assertIs(self.verify(), False)
+
+    def test_read_only_transaction(self):
+        import sqlite3
+        original = self.runner._v263_verify_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v264 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v263_verify_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
+class WitnessBoundWriterV265Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = ExternalWitnessV264Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.writer = self.fixture.fixture
+        self.store = self.fixture.store
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.args, **self.writer.protection)
+        args.update(self.fixture.witness)
+        args.update(changes)
+        return self.runner.advance_v265_witness_bound_checkpoint(**args)
+
+    def next_transition(self):
+        self.fixture.anchors.update(
+            final_generation=self.writer.args["successor_generation"],
+            final_digest=self.writer.args["successor_digest"])
+        self.writer.writer.next_transition()
+        self.writer.args = self.writer.writer.args
+
+    def test_successive_witness_bound_transactions(self):
+        for generation in (3, 4, 5):
+            self.assertIs(self.advance(), True)
+            self.writer.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.fixture.witness = self.fixture.signed_witness()
+            self.assertIs(self.fixture.verify(), True)
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM pp_governance_journal_v219"), [(3,)])
+
+    def test_invalid_external_evidence_no_mutation(self):
+        before = self.writer.state()
+        for changes in (dict(witness_signatures=(bytes(64), bytes(64))),
+                        dict(minimum_digest=bytes(32)),
+                        dict(witness_digest=bytes(32)),
+                        dict(witness_keys=()),
+                        dict(expected_witness_pins=()),
+                        dict(minimum_generation=True),
+                        dict(witness_generation=3)):
+            with self.subTest(changes=changes):
+                self.assertIs(self.advance(**changes), False)
+                self.assertEqual(self.writer.state(), before)
+
+    def test_post_witness_failure_rolls_back(self):
+        before = self.writer.state()
+        original = self.runner._v265_witness_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"],
+                          connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (3,))
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM pp_governance_journal_v219").fetchone(), (1,))
+            return False
+        with patch.object(self.runner, "_v265_witness_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(2, True), (3, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_concurrent_witness_bound_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.writer.assert_preserved(3)
+        before = self.writer.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_restored_database_below_external_floor(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        restored = Path(self.store.database).with_name("v265-restored.sqlite")
+        old_args = dict(self.writer.args, **self.writer.protection)
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.assertIs(self.advance(), True)
+        self.next_transition()
+        self.fixture.witness = self.fixture.signed_witness()
+        self.assertIs(self.fixture.verify(), True)
+        old_args.update(database=str(restored))
+        with closing(sqlite3.connect(restored)) as db:
+            before = tuple(db.iterdump())
+        self.assertIs(self.runner.advance_v265_witness_bound_checkpoint(
+            **dict(old_args, **self.fixture.witness)), False)
+        with closing(sqlite3.connect(restored)) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
+        self.writer.assert_preserved(3)
+
+    def test_receipt_snapshot_mismatch_rolls_back(self):
+        before = self.writer.state()
+        original = self.runner._v263_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 4:
+                return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+            return rows
+        with patch.object(self.runner, "_v263_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(connection is calls[0] for connection in calls))
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_legacy_v263_writer_still_requires_storage_fence(self):
+        # Document the outstanding migration requirement, not a security PASS:
+        # v263 can still advance without independently provisioned witness evidence.
+        self.assertIs(self.writer.advance(), True)
+        self.writer.assert_preserved(3)
+
+
+class WitnessEnforcementV266Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = WitnessBoundWriterV265Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.external = self.fixture.fixture
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.writer = self.fixture.writer
+        self.keys = tuple(sorted(self.external.fixture.fixture.fixture.gov.keys,
+            key=lambda key: hashlib.sha256(key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw)).digest()))
+        self.public = tuple(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                            for key in self.keys)
+        self.assertEqual(tuple(hashlib.sha256(key).digest() for key in self.public),
+                         tuple(sorted(self.external.anchors["governance_pins"])))
+        with closing(sqlite3.connect(self.store.database)) as source:
+            self.old_catalog = self.runner._v261_storage_schema_manifest(source)
+            self.rows = self.runner._v263_all_receipt_rows_locked(source)
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V266_ENFORCEMENT_SQL:
+                    target.execute(sql)
+                historical, current = self.runner._v266_catalog_locked(target)
+                self.assertEqual(historical, self.old_catalog)
+                self.successor = hashlib.sha256(current).digest()
+        row_hashes = tuple(self.runner._v261_receipt_row_digest(p, row)
+                           for p, row in zip((227, 232, 236, 240, 244, 250, 256, 261), self.rows))
+        a = self.external.anchors
+        w = self.external.witness
+        witness_message = self.runner.v264_witness_message(
+            a["expected_registry_id"], w["witness_generation"], w["witness_digest"],
+            a["protected_schema_digest"], row_hashes, w["expected_witness_pins"])
+        self.message = self.runner.v266_enforcement_message(
+            witness_message, a["protected_schema_digest"], self.successor, tuple(sorted(a["governance_pins"])))
+        self.signatures = tuple(key.sign(self.message) for key in self.keys)
+
+    def install(self, **changes):
+        args = dict(self.external.anchors, **self.external.witness)
+        args.update(successor_catalog_digest=self.successor,
+                    enforcement_keys=self.public, enforcement_signatures=self.signatures)
+        args.update(changes)
+        return self.runner.install_v266_witness_enforcement(**args)
+
+    def test_signed_migration_preserves_eight_receipts_and_catalog(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            historical, current = self.runner._v266_catalog_locked(db)
+            self.assertEqual(historical, self.old_catalog)
+            self.assertEqual(hashlib.sha256(current).digest(), self.successor)
+            self.assertEqual(self.runner._v263_all_receipt_rows_locked(db), self.rows)
+            self.assertEqual(db.execute(
+                "SELECT * FROM pp_witness_receipt_v266").fetchall(),
+                [(1, self.message, *self.public, *self.signatures)])
+            definitions = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE name GLOB 'pp_witness_v266_*'").fetchall()
+            self.assertEqual(len(definitions), 9)
+            self.assertEqual({row[0] for row in definitions},
+                {sql for sql in self.runner._V266_ENFORCEMENT_SQL if sql.startswith("CREATE TRIGGER ")})
+
+    def test_legacy_writers_frozen(self):
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.fixture.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.head(), 2)
+
+    def test_ninth_receipt_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        receipt = (1, self.message, *self.public, *self.signatures)
+        for recursive in (0, 1):
+            with closing(sqlite3.connect(self.store.database)) as db:
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                    with self.subTest(recursive=recursive, verb=verb):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(verb + " INTO pp_witness_receipt_v266 VALUES (?,?,?,?,?,?)", receipt)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE pp_witness_receipt_v266 SET statement=?", (b"bad",))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM pp_witness_receipt_v266")
+                self.assertEqual(db.execute("SELECT * FROM pp_witness_receipt_v266").fetchall(), [receipt])
+
+    def test_invalid_signatures_and_witness_leave_database_unchanged(self):
+        before = self.writer.state()
+        for changes in (dict(enforcement_signatures=(bytes(64), bytes(64))),
+                        dict(enforcement_keys=self.public[::-1]),
+                        dict(witness_signatures=(bytes(64), bytes(64))),
+                        dict(minimum_digest=bytes(32)),
+                        dict(successor_catalog_digest=bytes(32))):
+            with self.subTest(changes=changes):
+                self.assertIs(self.install(**changes), False)
+                self.assertEqual(self.writer.state(), before)
+                self.assertIs(self.external.verify(), True)
+
+    def test_postcheck_failure_rolls_back_schema_and_receipt(self):
+        before = self.writer.state()
+        with patch.object(self.runner, "_v266_catalog_locked", side_effect=ValueError("injected")) as check:
+            self.assertIs(self.install(), False)
+        check.assert_called_once()
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.external.verify(), True)
+
+    def test_concurrent_migration_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.install()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        before = self.writer.state()
+        receipt = self.store.sql("SELECT * FROM pp_witness_receipt_v266")
+        self.assertEqual(len(receipt), 1)
+        self.assertIs(self.install(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_witness_receipt_v266"), receipt)
+
+    def test_storage_fence_rejects_old_capability(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.create_function("pp_v254_writer", 0, lambda: 1)
+            for statement in (
+                    "UPDATE pp_governance_checkpoint_v218 SET generation=generation",
+                    "DELETE FROM pp_governance_checkpoint_v218"):
+                with self.subTest(statement=statement):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(statement)
+        self.assertEqual(self.writer.state(), before)
+
+
+class NonupleSnapshotV267Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = WitnessEnforcementV266Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.external = self.fixture.external
+        self.assertIs(self.fixture.install(), True)
+        w = self.external.witness
+        self.args = dict(self.external.anchors, **w)
+        self.args.update(successor_catalog_digest=self.fixture.successor,
+                         enforcement_generation=w["witness_generation"],
+                         enforcement_digest=w["witness_digest"],
+                         enforcement_witness_keys=w["witness_keys"],
+                         enforcement_witness_signatures=w["witness_signatures"])
+        self.receipt = self.store.sql("SELECT * FROM pp_witness_receipt_v266")
+
+    def verify(self, **changes):
+        return self.runner.verify_v267_nonuple_lineage_snapshot(**dict(self.args, **changes))
+
+    def test_valid_nonuple_snapshot_no_mutation(self):
+        before = self.fixture.writer.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_witness_receipt_v266"), self.receipt)
+        self.assertIs(self.external.verify(), False)
+
+    def test_each_of_nine_new_triggers_missing(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        definitions = [sql for sql in self.runner._V266_ENFORCEMENT_SQL
+                       if sql.startswith("CREATE TRIGGER ")]
+        self.assertEqual(len(definitions), 9)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in definitions:
+                name = sql.split()[2]
+                with self.subTest(trigger=name):
+                    db.execute("DROP TRIGGER " + name)
+                    db.commit()
+                    self.assertIs(self.verify(), False)
+                    db.execute(sql)
+                    db.commit()
+                    self.assertIs(self.verify(), True)
+
+    def test_ninth_receipt_missing_and_corrupted(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        guards = [sql for sql in self.runner._V266_ENFORCEMENT_SQL
+                  if sql.startswith("CREATE TRIGGER ") and
+                  " ON pp_witness_receipt_v266 " in sql]
+        self.assertEqual(len(guards), 3)
+        row = self.receipt[0]
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in guards:
+                db.execute("DROP TRIGGER " + sql.split()[2])
+            db.execute("DELETE FROM pp_witness_receipt_v266")
+            for sql in guards:
+                db.execute(sql)
+            db.commit()
+            self.assertIs(self.verify(), False)
+            db.execute("INSERT INTO pp_witness_receipt_v266 VALUES (?,?,?,?,?,?)",
+                       (*row[:5], bytes(64)))
+            db.commit()
+            self.assertIs(self.verify(), False)
+
+    def test_historical_and_current_witness_manipulation(self):
+        self.assertIs(self.verify(), True)
+        for key in ("enforcement_witness_signatures", "witness_signatures"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: (bytes(64), self.args[key][1])}), False)
+                self.assertIs(self.verify(**{key: self.args[key][::-1]}), False)
+        for key in ("enforcement_witness_keys", "witness_keys", "expected_witness_pins"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: self.args[key][::-1]}), False)
+                self.assertIs(self.verify(**{key: (self.args[key][0],) * 2}), False)
+
+    def test_invalid_catalog_and_checkpoint_anchors(self):
+        self.assertIs(self.verify(), True)
+        for key in ("expected_schema_digest", "protected_schema_digest",
+                    "successor_catalog_digest", "enforcement_digest",
+                    "minimum_digest", "witness_digest", "protection_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+        for key in ("enforcement_generation", "minimum_generation", "witness_generation"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: True}), False)
+                self.assertIs(self.verify(**{key: self.args["final_generation"] + 1}), False)
+
+    def test_read_only_snapshot_transaction(self):
+        import sqlite3
+        original = self.runner._v267_nonuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v267 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v267_nonuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+    def test_pre_enforcement_copy_denied(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        restored = Path(self.store.database).with_name("v267-pre-enforcement.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+                for sql in reversed(self.runner._V266_ENFORCEMENT_SQL):
+                    if sql.startswith("CREATE TRIGGER "):
+                        target.execute("DROP TRIGGER " + sql.split()[2])
+                target.execute("DROP TABLE pp_witness_receipt_v266")
+                target.commit()
+        self.assertIs(self.external.verify(database=str(restored)), True)
+        self.assertIs(self.verify(database=str(restored)), False)
+        self.assertIs(self.verify(), True)
+
+
+class NonupleWriterV268Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = NonupleSnapshotV267Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.external = self.fixture.external
+        self.writer = self.fixture.fixture.writer
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.args, **self.writer.protection)
+        for key in ("successor_catalog_digest", "enforcement_generation",
+                    "enforcement_digest", "enforcement_witness_keys",
+                    "enforcement_witness_signatures", "witness_generation",
+                    "witness_digest", "minimum_generation", "minimum_digest",
+                    "witness_keys", "witness_signatures", "expected_witness_pins"):
+            args[key] = self.fixture.args[key]
+        args.update(changes)
+        return self.runner.advance_v268_nonuple_checkpoint(**args)
+
+    def state(self):
+        return (self.writer.state(), self.store.sql(
+            "SELECT * FROM pp_witness_receipt_v266"))
+
+    def next_transition(self):
+        self.external.anchors.update(
+            final_generation=self.writer.args["successor_generation"],
+            final_digest=self.writer.args["successor_digest"])
+        self.fixture.args.update(
+            final_generation=self.external.anchors["final_generation"],
+            final_digest=self.external.anchors["final_digest"])
+        self.writer.writer.next_transition()
+        self.writer.args = self.writer.writer.args
+
+    def assert_preserved(self, generation):
+        self.writer.assert_preserved(generation)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_witness_receipt_v266"),
+                         self.fixture.receipt)
+
+    def test_three_successive_nonuple_transactions(self):
+        for generation in (3, 4, 5):
+            self.assertIs(self.advance(), True)
+            self.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.fixture.args.update(self.external.signed_witness())
+            self.assertIs(self.fixture.verify(), True)
+        self.assertEqual(self.store.sql(
+            "SELECT count(*) FROM pp_governance_journal_v219"), [(3,)])
+
+    def test_concurrent_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_preserved(3)
+        before = self.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.state(), before)
+
+    def test_postverification_rollback(self):
+        before = self.state()
+        original = self.runner._v267_nonuple_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"], connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (3,))
+            return False
+        with patch.object(self.runner, "_v267_nonuple_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(2, True), (3, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_ninth_receipt_snapshot_mismatch_rolls_back(self):
+        before = self.state()
+        original = self.runner._v268_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 2:
+                return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+            return rows
+        with patch.object(self.runner, "_v268_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0], calls[1])
+        self.assertEqual(self.state(), before)
+
+    def test_invalid_external_and_historical_anchors(self):
+        before = self.state()
+        for changes in (dict(successor_catalog_digest=bytes(32)),
+                        dict(enforcement_digest=bytes(32)),
+                        dict(minimum_digest=bytes(32)),
+                        dict(witness_digest=bytes(32)),
+                        dict(witness_signatures=(bytes(64), bytes(64))),
+                        dict(enforcement_witness_signatures=(bytes(64), bytes(64))),
+                        dict(minimum_generation=3)):
+            with self.subTest(changes=changes):
+                self.assertIs(self.advance(**changes), False)
+                self.assertEqual(self.state(), before)
+
+    def test_legacy_writers_remain_frozen(self):
+        before = self.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.fixture.fixture.fixture.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(3)
+
+    def test_capability_registration_and_revocation_order(self):
+        import sqlite3
+        original_connect = sqlite3.connect
+        events = []
+        class ObservedConnection(sqlite3.Connection):
+            def create_function(self, name, count, function, **kwargs):
+                if name in ("pp_v254_writer", "pp_v266_writer"):
+                    events.append((name, function is not None, self.in_transaction))
+                return super().create_function(name, count, function, **kwargs)
+            def commit(self):
+                events.append(("commit", False, self.in_transaction))
+                return super().commit()
+        def connect(*args, **kwargs):
+            return original_connect(*args, factory=ObservedConnection, **kwargs)
+        original_verify = self.runner._v267_nonuple_locked
+        def verify(connection, *args, **kwargs):
+            events.append(("verify", kwargs["final_generation"], connection.in_transaction))
+            return original_verify(connection, *args, **kwargs)
+        with patch.object(self.runner.sqlite3, "connect", side_effect=connect):
+            with patch.object(self.runner, "_v267_nonuple_locked", side_effect=verify):
+                self.assertIs(self.advance(), True)
+        self.assertEqual(events, [
+            ("verify", 2, True),
+            ("pp_v254_writer", True, True),
+            ("pp_v266_writer", True, True),
+            ("verify", 3, True),
+            ("pp_v266_writer", False, True),
+            ("pp_v254_writer", False, True),
+            ("commit", False, True)])
+        self.assert_preserved(3)
+
+
+class WitnessSuccessionV269Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import pp_recovery_strict_ci_runner as runner
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.runner = runner
+        self.registry = "synthetic-v269"
+        self.keys = tuple(Ed25519PrivateKey.generate() for _ in range(10))
+        self.raw = lambda key: key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.pin = lambda key: hashlib.sha256(self.raw(key)).digest()
+        self.governance = tuple(self.pin(key) for key in self.keys[8:])
+        self.root = self.pair(0, 1)
+        self.root_pins = tuple(self.pin(key) for key in self.root)
+        self.initial = self.runner.v269_witness_roster_digest(1, self.root_pins, bytes(32))
+        self.mid = self.pair(2, 3)
+        self.end = self.pair(4, 5)
+        first, d1 = self.transition(self.root, self.mid, 1, self.initial, 3)
+        second, d2 = self.transition(self.mid, self.end, 2, d1, 5)
+        self.transitions = (first, second)
+        self.args = dict(registry_id=self.registry, initial_epoch=1, initial_pins=self.root_pins,
+            expected_initial_roster_digest=self.initial, transitions=self.transitions,
+            governance_pins=self.governance, minimum_epoch=2, minimum_roster_digest=d1,
+            expected_final_epoch=3, expected_final_roster_digest=d2)
+
+    def pair(self, *indices):
+        return tuple(sorted((self.keys[i] for i in indices), key=self.pin))
+
+    def transition(self, old, new, epoch, previous, generation, checkpoint=None):
+        import hashlib
+        pins = tuple(self.pin(key) for key in new)
+        digest = self.runner.v269_witness_roster_digest(epoch + 1, pins, previous)
+        checkpoint = hashlib.sha256(str(generation).encode("ascii")).digest() if checkpoint is None else checkpoint
+        message = self.runner.v269_witness_succession_message(
+            self.registry, epoch, previous, digest, generation, checkpoint)
+        return (pins, generation, checkpoint, tuple(self.raw(key) for key in old),
+                tuple(key.sign(message) for key in old), tuple(self.raw(key) for key in new),
+                tuple(key.sign(message) for key in new)), digest
+
+    def verify(self, **changes):
+        return self.runner.verify_v269_witness_succession(**dict(self.args, **changes))
+
+    def test_two_successive_rotations_and_immutable_history(self):
+        history = self.verify()
+        self.assertIsInstance(history, tuple)
+        self.assertEqual(len(history), 3)
+        self.assertEqual(tuple(row[0] for row in history), (1, 2, 3))
+        self.assertEqual(tuple(row[3] for row in history), (0, 3, 5))
+        self.assertEqual(history[0][1], self.root_pins)
+        self.assertEqual(history[1][2], self.args["minimum_roster_digest"])
+        self.assertEqual(history[2][2], self.args["expected_final_roster_digest"])
+        self.assertEqual(history[2][4], self.transitions[1][2])
+
+    def test_permanent_retirement_rejects_reintroduction(self):
+        self.assertIsNotNone(self.verify())
+        for new in (self.root, self.pair(0, 6), self.pair(2, 7)):
+            with self.subTest(pins=tuple(self.pin(key) for key in new)):
+                third, digest = self.transition(self.end, new, 3,
+                    self.args["expected_final_roster_digest"], 7)
+                self.assertIsNone(self.verify(transitions=self.transitions + (third,),
+                    expected_final_epoch=4, expected_final_roster_digest=digest))
+
+    def test_partial_rotation_preserves_only_retained_key(self):
+        new = self.pair(0, 2)
+        first, d1 = self.transition(self.root, new, 1, self.initial, 3)
+        second, d2 = self.transition(new, self.pair(0, 4), 2, d1, 5)
+        self.assertIsNotNone(self.verify(transitions=(first, second),
+            minimum_roster_digest=d1, expected_final_roster_digest=d2))
+        third, d3 = self.transition(self.pair(0, 4), self.pair(1, 4), 3, d2, 7)
+        self.assertIsNone(self.verify(transitions=(first, second, third),
+            minimum_roster_digest=d1, expected_final_epoch=4, expected_final_roster_digest=d3))
+
+    def test_every_transition_signature_required(self):
+        self.assertIsNotNone(self.verify())
+        for index in range(2):
+            for field in (4, 6):
+                for signer in range(2):
+                    with self.subTest(transition=index, field=field, signer=signer):
+                        rows = list(self.transitions)
+                        row = list(rows[index])
+                        signatures = list(row[field])
+                        signatures[signer] = bytes(64)
+                        row[field] = tuple(signatures)
+                        rows[index] = tuple(row)
+                        self.assertIsNone(self.verify(transitions=tuple(rows)))
+
+    def test_fully_signed_conflicting_roster_denied_by_external_anchor(self):
+        self.assertIsNotNone(self.verify())
+        fork = self.pair(6, 7)
+        first, d1 = self.transition(self.root, fork, 1, self.initial, 3)
+        second, d2 = self.transition(fork, self.end, 2, d1, 5)
+        self.assertIsNotNone(self.verify(transitions=(first, second),
+            minimum_roster_digest=d1, expected_final_roster_digest=d2))
+        self.assertIsNone(self.verify(transitions=(first, second),
+            expected_final_roster_digest=d2))
+        self.assertIsNone(self.verify(transitions=(first, second), minimum_roster_digest=d1))
+
+    def test_rollback_and_invalid_external_anchors(self):
+        self.assertIsNotNone(self.verify())
+        for changes in (dict(transitions=self.transitions[:1], expected_final_epoch=2,
+                             expected_final_roster_digest=self.args["minimum_roster_digest"],
+                             minimum_epoch=3),
+                        dict(expected_initial_roster_digest=bytes(32)),
+                        dict(minimum_roster_digest=bytes(32)),
+                        dict(expected_final_roster_digest=bytes(32)),
+                        dict(initial_epoch=True), dict(minimum_epoch=True),
+                        dict(expected_final_epoch=True),
+                        dict(transitions=self.transitions * 513)):
+            with self.subTest(changes=tuple(changes)):
+                self.assertIsNone(self.verify(**changes))
+
+    def test_governance_key_overlap_denied(self):
+        self.assertIsNotNone(self.verify())
+        for index in (8, 9):
+            first, d1 = self.transition(self.root, self.pair(index, 2), 1, self.initial, 3)
+            self.assertIsNone(self.verify(transitions=(first,), minimum_roster_digest=d1,
+                expected_final_epoch=2, expected_final_roster_digest=d1))
+        self.assertIsNone(self.verify(governance_pins=(self.root_pins[0], self.governance[0])))
+
+    def test_checkpoint_and_registry_binding(self):
+        self.assertIsNotNone(self.verify())
+        self.assertIsNone(self.verify(registry_id="foreign-registry"))
+        row = list(self.transitions[0])
+        row[2] = bytes(32)
+        self.assertIsNone(self.verify(transitions=(tuple(row), self.transitions[1])))
+        for generation in (3, 2):
+            second, d2 = self.transition(self.mid, self.end, 2,
+                self.args["minimum_roster_digest"], generation)
+            self.assertIsNone(self.verify(transitions=(self.transitions[0], second),
+                expected_final_roster_digest=d2))
+
+    def test_malformed_pairs_and_noop_rotation(self):
+        self.assertIsNotNone(self.verify())
+        for field in (3, 5):
+            row = list(self.transitions[0])
+            row[field] = row[field][::-1]
+            self.assertIsNone(self.verify(transitions=(tuple(row), self.transitions[1])))
+        first, d1 = self.transition(self.root, self.root, 1, self.initial, 3)
+        self.assertIsNone(self.verify(transitions=(first,), minimum_roster_digest=d1,
+            expected_final_epoch=2, expected_final_roster_digest=d1))
+
+
+class LedgerBoundWitnessV270Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = NonupleWriterV268Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.snapshot = self.fixture.fixture
+        self.external = self.fixture.external
+        self.raw = lambda key: key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.pin = lambda key: hashlib.sha256(self.raw(key)).digest()
+        self.old = self.external.keys
+        self.new = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()), key=self.pin))
+        self.old_pins = self.external.pins
+        self.new_pins = tuple(self.pin(key) for key in self.new)
+        self.root = self.runner.v269_witness_roster_digest(1, self.old_pins, bytes(32))
+        self.assertIs(self.fixture.advance(), True)
+        self.fixture.next_transition()
+        self.generation = self.snapshot.args["final_generation"]
+        self.digest = self.snapshot.args["final_digest"]
+        self.assertEqual(self.generation, 3)
+        self.transition, self.end = self.rotation(self.generation, self.digest)
+        self.args = dict(self.snapshot.args)
+        del self.args["expected_witness_pins"]
+        self.args.update(roster_initial_epoch=1, roster_initial_pins=self.old_pins,
+            roster_initial_digest=self.root, roster_transitions=(self.transition,),
+            roster_minimum_epoch=2, roster_minimum_digest=self.end,
+            roster_final_epoch=2, roster_final_digest=self.end)
+        self.args.update(self.witness(self.new, self.generation, self.digest))
+
+    def rotation(self, generation, digest):
+        end = self.runner.v269_witness_roster_digest(2, self.new_pins, self.root)
+        message = self.runner.v269_witness_succession_message(
+            self.snapshot.args["expected_registry_id"], 1, self.root, end, generation, digest)
+        return (self.new_pins, generation, digest, tuple(self.raw(k) for k in self.old),
+                tuple(k.sign(message) for k in self.old), tuple(self.raw(k) for k in self.new),
+                tuple(k.sign(message) for k in self.new)), end
+
+    def witness(self, keys, generation, digest):
+        pins = tuple(self.pin(key) for key in keys)
+        evidence = self.external.signed_witness(keys=keys,
+            public=tuple(self.raw(key) for key in keys), pins=pins)
+        # signed_witness uses the current authenticated head in the fixture.
+        if generation != self.external.anchors["final_generation"] or digest != self.external.anchors["final_digest"]:
+            old = dict(self.external.anchors)
+            try:
+                self.external.anchors.update(final_generation=generation, final_digest=digest)
+                evidence = self.external.signed_witness(keys=keys,
+                    public=tuple(self.raw(key) for key in keys), pins=pins)
+            finally:
+                self.external.anchors.clear()
+                self.external.anchors.update(old)
+        del evidence["expected_witness_pins"]
+        return evidence
+
+    def verify(self, **changes):
+        return self.runner.verify_v270_ledger_bound_nonuple_snapshot(**dict(self.args, **changes))
+
+    def test_real_activation_with_distinct_historical_and_current_pairs(self):
+        before = self.fixture.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.state(), before)
+
+    def test_fully_signed_nonexistent_or_wrong_activation(self):
+        self.assertIs(self.verify(), True)
+        for generation, digest in ((4, bytes(32)), (3, bytes(32)), (1, bytes(32))):
+            transition, end = self.rotation(generation, digest)
+            self.assertIsNotNone(self.runner.verify_v269_witness_succession(
+                registry_id=self.args["expected_registry_id"], initial_epoch=1,
+                initial_pins=self.old_pins, expected_initial_roster_digest=self.root,
+                transitions=(transition,), governance_pins=self.args["governance_pins"],
+                minimum_epoch=2, minimum_roster_digest=end,
+                expected_final_epoch=2, expected_final_roster_digest=end))
+            self.assertIs(self.verify(roster_transitions=(transition,),
+                roster_minimum_digest=end, roster_final_digest=end), False)
+
+    def test_retired_pair_rejected_at_activation_boundary(self):
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(**self.witness(self.old, self.generation, self.digest)), False)
+
+    def test_current_pair_cannot_sign_before_activation(self):
+        self.assertIs(self.verify(), True)
+        generation = self.args["enforcement_generation"]
+        digest = self.args["enforcement_digest"]
+        self.assertIs(self.verify(**self.witness(self.new, generation, digest)), False)
+
+    def test_historical_pair_cannot_be_substituted(self):
+        self.assertIs(self.verify(), True)
+        historical = self.witness(self.new, self.args["enforcement_generation"],
+                                  self.args["enforcement_digest"])
+        self.assertIs(self.verify(enforcement_witness_keys=historical["witness_keys"],
+            enforcement_witness_signatures=historical["witness_signatures"]), False)
+
+    def test_roster_floor_and_final_anchors(self):
+        self.assertIs(self.verify(), True)
+        for key in ("roster_initial_digest", "roster_minimum_digest", "roster_final_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+        self.assertIs(self.verify(roster_transitions=(), roster_final_epoch=1,
+            roster_final_digest=self.root), False)
+
+    def test_exact_epoch_boundary(self):
+        history = ((1, self.old_pins, self.root, 0, bytes(32)),
+                   (2, self.new_pins, self.end, self.generation, self.digest))
+        self.assertEqual(self.runner._v270_pins_at_generation(history, 2), self.old_pins)
+        self.assertEqual(self.runner._v270_pins_at_generation(history, 3), self.new_pins)
+        self.assertEqual(self.runner._v270_pins_at_generation(history, 4), self.new_pins)
+        for value in (True, -1):
+            with self.assertRaises(ValueError):
+                self.runner._v270_pins_at_generation(history, value)
+
+    def test_read_only_snapshot(self):
+        import sqlite3
+        original = self.runner._v270_nonuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v270 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v270_nonuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
+class SuccessionWriterV271Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = LedgerBoundWitnessV270Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.writer = self.fixture.fixture
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.writer.args, **self.writer.writer.protection)
+        for key in ("successor_catalog_digest", "enforcement_generation",
+                    "enforcement_digest", "enforcement_witness_keys",
+                    "enforcement_witness_signatures", "witness_generation",
+                    "witness_digest", "minimum_generation", "minimum_digest",
+                    "witness_keys", "witness_signatures", "roster_initial_epoch",
+                    "roster_initial_pins", "roster_initial_digest", "roster_transitions",
+                    "roster_minimum_epoch", "roster_minimum_digest", "roster_final_epoch",
+                    "roster_final_digest"):
+            args[key] = self.fixture.args[key]
+        args.update(changes)
+        return self.runner.advance_v271_succession_checkpoint(**args)
+
+    def next_transition(self):
+        self.writer.next_transition()
+        self.fixture.args.update(final_generation=self.writer.fixture.args["final_generation"],
+                                 final_digest=self.writer.fixture.args["final_digest"])
+
+    def test_successive_rotated_witness_transactions(self):
+        for generation in (4, 5, 6):
+            self.assertIs(self.advance(), True)
+            self.writer.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.fixture.args.update(self.fixture.witness(self.fixture.new,
+                self.fixture.args["final_generation"], self.fixture.args["final_digest"]))
+            self.assertIs(self.fixture.verify(), True)
+
+    def test_historical_but_stale_witness_denied(self):
+        self.assertIs(self.advance(), True)
+        self.next_transition()
+        self.assertIs(self.fixture.verify(), True)
+        before = self.writer.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.fixture.args.update(self.fixture.witness(self.fixture.new,
+            self.fixture.args["final_generation"], self.fixture.args["final_digest"]))
+        self.assertIs(self.advance(), True)
+        self.writer.assert_preserved(5)
+
+    def test_retired_witness_and_invalid_roster_denied(self):
+        before = self.writer.state()
+        retired = self.fixture.witness(self.fixture.old, self.fixture.generation, self.fixture.digest)
+        self.assertIs(self.advance(**retired), False)
+        for key in ("roster_initial_digest", "roster_minimum_digest", "roster_final_digest",
+                    "enforcement_digest", "successor_catalog_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.advance(**{key: bytes(32)}), False)
+                self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_signed_false_activation_denied(self):
+        before = self.writer.state()
+        transition, digest = self.fixture.rotation(3, bytes(32))
+        self.assertIs(self.advance(roster_transitions=(transition,),
+            roster_minimum_digest=digest, roster_final_digest=digest), False)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_concurrent_writers_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.writer.assert_preserved(4)
+        before = self.writer.state()
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+
+    def test_postverification_rollback(self):
+        before = self.writer.state()
+        original = self.runner._v270_nonuple_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"], connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (4,))
+            return False
+        with patch.object(self.runner, "_v270_nonuple_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(3, True), (4, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.writer.state(), before)
+
+    def test_catalog_snapshot_mismatch_rolls_back(self):
+        before = self.writer.state()
+        original = self.runner._v266_catalog_locked
+        calls = []
+        def check(connection):
+            catalog = original(connection)
+            calls.append(connection)
+            if len(calls) == 4:
+                return catalog[0], catalog[1] + b"mismatch"
+            return catalog
+        with patch.object(self.runner, "_v266_catalog_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c is calls[0] for c in calls))
+        self.assertEqual(self.writer.state(), before)
+
+    def test_legacy_v268_gap_remains(self):
+        # Explicitly document the outstanding storage fence migration.
+        self.assertIs(self.writer.advance(), True)
+        self.writer.assert_preserved(4)
+
+
+class SuccessionMigrationV272Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.fixture = SuccessionWriterV271Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.ledger = self.fixture.fixture
+        self.writer = self.fixture.writer
+        self.store = self.writer.store
+        self.args = dict(self.ledger.args)
+        self.gov = self.writer.fixture.fixture.keys
+        self.gov_public = tuple(self.ledger.raw(key) for key in self.gov)
+        self.assertEqual(tuple(self.ledger.pin(key) for key in self.gov),
+                         tuple(sorted(self.args["governance_pins"])))
+        with closing(sqlite3.connect(self.store.database)) as source:
+            self.previous_catalog = self.runner._v266_catalog_locked(source)[1]
+            self.rows = self.runner._v268_all_receipt_rows_locked(source)
+            with closing(sqlite3.connect(":memory:")) as target:
+                source.backup(target)
+                for sql in self.runner._V272_SUCCESSION_SQL:
+                    target.execute(sql)
+                historical, current = self.runner._v272_catalog_locked(target)
+                self.assertEqual(historical, self.previous_catalog)
+                self.catalog = hashlib.sha256(current).digest()
+        history = self.runner.verify_v269_witness_succession(
+            registry_id=self.args["expected_registry_id"], initial_epoch=self.args["roster_initial_epoch"],
+            initial_pins=self.args["roster_initial_pins"],
+            expected_initial_roster_digest=self.args["roster_initial_digest"],
+            transitions=self.args["roster_transitions"], governance_pins=self.args["governance_pins"],
+            minimum_epoch=self.args["roster_minimum_epoch"],
+            minimum_roster_digest=self.args["roster_minimum_digest"],
+            expected_final_epoch=self.args["roster_final_epoch"],
+            expected_final_roster_digest=self.args["roster_final_digest"])
+        self.assertIsNotNone(history)
+        hashes = tuple(self.runner._v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261, 266), self.rows))
+        self.message = self.runner.v272_succession_enforcement_message(
+            self.args["expected_registry_id"], self.args["final_generation"], self.args["final_digest"],
+            self.args["successor_catalog_digest"], self.catalog, history[-1][0], history[-1][2],
+            self.runner._v272_activation_digest(history), hashes,
+            tuple(sorted(self.args["governance_pins"])), history[-1][1])
+        self.signatures = tuple(key.sign(self.message) for key in self.gov)
+        self.witness_signatures = tuple(key.sign(self.message) for key in self.ledger.new)
+        self.receipt = (1, self.message, *self.gov_public, *self.signatures,
+                        *self.args["witness_keys"], *self.witness_signatures)
+
+    def install(self, **changes):
+        args = dict(self.args, decuple_catalog_digest=self.catalog,
+                    migration_keys=self.gov_public, migration_signatures=self.signatures,
+                    migration_witness_signatures=self.witness_signatures)
+        args.update(changes)
+        return self.runner.install_v272_succession_enforcement(**args)
+
+    def test_signed_migration_preserves_nine_receipts_and_catalog(self):
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            historical, current = self.runner._v272_catalog_locked(db)
+            self.assertEqual(historical, self.previous_catalog)
+            self.assertEqual(hashlib.sha256(current).digest(), self.catalog)
+            self.assertEqual(self.runner._v268_all_receipt_rows_locked(db), self.rows)
+            self.assertEqual(db.execute("SELECT * FROM pp_succession_receipt_v272").fetchall(),
+                             [self.receipt])
+            self.assertEqual(len(db.execute(
+                "SELECT name FROM sqlite_schema WHERE name GLOB 'pp_succession_v272_*'").fetchall()), 9)
+
+    def test_every_migration_signature_required(self):
+        before = self.writer.state()
+        for field, signatures in (("migration_signatures", self.signatures),
+                                  ("migration_witness_signatures", self.witness_signatures)):
+            for index in range(2):
+                bad = list(signatures)
+                bad[index] = bytes(64)
+                with self.subTest(field=field, index=index):
+                    self.assertIs(self.install(**{field: tuple(bad)}), False)
+                    self.assertEqual(self.writer.state(), before)
+                    self.assertIs(self.ledger.verify(), True)
+
+    def test_legacy_writers_frozen(self):
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.fixture.advance(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v272"), [self.receipt])
+
+    def test_tenth_receipt_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        for recursive in (0, 1):
+            with closing(sqlite3.connect(self.store.database)) as db:
+                db.execute("PRAGMA recursive_triggers=" + str(recursive))
+                for verb in ("INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE", "REPLACE"):
+                    with self.subTest(recursive=recursive, verb=verb):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(verb + " INTO pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                       self.receipt)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE pp_succession_receipt_v272 SET statement=?", (b"bad",))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM pp_succession_receipt_v272")
+                self.assertEqual(db.execute("SELECT * FROM pp_succession_receipt_v272").fetchall(),
+                                 [self.receipt])
+
+    def test_activation_digest_and_catalog_binding(self):
+        before = self.writer.state()
+        with patch.object(self.runner, "_v272_activation_digest", return_value=bytes(32)):
+            self.assertIs(self.install(), False)
+        self.assertIs(self.install(decuple_catalog_digest=bytes(32)), False)
+        transition, digest = self.ledger.rotation(3, bytes(32))
+        self.assertIs(self.install(roster_transitions=(transition,),
+            roster_minimum_digest=digest, roster_final_digest=digest), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.ledger.verify(), True)
+
+    def test_postcheck_failure_rolls_back_schema_and_receipt(self):
+        before = self.writer.state()
+        with patch.object(self.runner, "_v272_catalog_locked", side_effect=ValueError("injected")) as check:
+            self.assertIs(self.install(), False)
+        check.assert_called_once()
+        self.assertEqual(self.writer.state(), before)
+        self.assertIs(self.ledger.verify(), True)
+
+    def test_concurrent_migration_and_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.install()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        before = self.writer.state()
+        self.assertIs(self.install(), False)
+        self.assertEqual(self.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v272"), [self.receipt])
+
+    def test_storage_fence_rejects_both_old_capabilities(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.install(), True)
+        before = self.writer.state()
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.create_function("pp_v254_writer", 0, lambda: 1)
+            db.create_function("pp_v266_writer", 0, lambda: 1)
+            for statement in (
+                    "UPDATE pp_governance_checkpoint_v218 SET generation=generation",
+                    "DELETE FROM pp_governance_checkpoint_v218"):
+                with self.subTest(statement=statement):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.execute(statement)
+        self.assertEqual(self.writer.state(), before)
+
+
+class DecupleSnapshotV273Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SuccessionMigrationV272Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.store = self.fixture.store
+        self.assertIs(self.fixture.install(), True)
+        self.args = dict(self.fixture.args, decuple_catalog_digest=self.fixture.catalog,
+            migration_generation_v272=self.fixture.args["final_generation"],
+            migration_digest_v272=self.fixture.args["final_digest"],
+            migration_roster_epoch=self.fixture.args["roster_final_epoch"])
+
+    def verify(self, **changes):
+        return self.runner.verify_v273_decuple_snapshot(**dict(self.args, **changes))
+
+    def test_valid_decuple_snapshot_no_mutation(self):
+        before = self.fixture.writer.state()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.writer.state(), before)
+        self.assertEqual(self.store.sql("SELECT * FROM pp_succession_receipt_v272"),
+                         [self.fixture.receipt])
+        self.assertIs(self.fixture.ledger.verify(), False)
+
+    def test_each_of_nine_storage_triggers_required(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        definitions = [sql for sql in self.runner._V272_SUCCESSION_SQL
+                       if sql.startswith("CREATE TRIGGER ")]
+        self.assertEqual(len(definitions), 9)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in definitions:
+                name = sql.split()[2]
+                with self.subTest(trigger=name):
+                    db.execute("DROP TRIGGER " + name)
+                    db.commit()
+                    self.assertIs(self.verify(), False)
+                    db.execute(sql)
+                    db.commit()
+                    self.assertIs(self.verify(), True)
+
+    def test_each_migration_signature_and_key_required(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        guards = [sql for sql in self.runner._V272_SUCCESSION_SQL
+                  if sql.startswith("CREATE TRIGGER ") and
+                  " ON pp_succession_receipt_v272 " in sql]
+        self.assertEqual(len(guards), 3)
+        row = self.fixture.receipt
+        with closing(sqlite3.connect(self.store.database)) as db:
+            def replace(value):
+                for sql in guards:
+                    db.execute("DROP TRIGGER " + sql.split()[2])
+                db.execute("DELETE FROM pp_succession_receipt_v272")
+                db.execute("INSERT INTO pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)", value)
+                for sql in guards:
+                    db.execute(sql)
+                db.commit()
+            for index in range(2, 10):
+                with self.subTest(index=index):
+                    bad = list(row)
+                    bad[index] = bytes(len(bad[index]))
+                    replace(tuple(bad))
+                    self.assertIs(self.verify(), False)
+                    replace(row)
+                    self.assertIs(self.verify(), True)
+
+    def test_missing_and_corrupted_tenth_receipt(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        guards = [sql for sql in self.runner._V272_SUCCESSION_SQL
+                  if sql.startswith("CREATE TRIGGER ") and
+                  " ON pp_succession_receipt_v272 " in sql]
+        with closing(sqlite3.connect(self.store.database)) as db:
+            for sql in guards:
+                db.execute("DROP TRIGGER " + sql.split()[2])
+            db.execute("DELETE FROM pp_succession_receipt_v272")
+            for sql in guards:
+                db.execute(sql)
+            db.commit()
+            self.assertIs(self.verify(), False)
+            row = self.fixture.receipt
+            db.execute("INSERT INTO pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (row[0], row[1] + b"bad", *row[2:]))
+            db.commit()
+            self.assertIs(self.verify(), False)
+
+    def test_external_catalog_checkpoint_and_roster_anchors(self):
+        self.assertIs(self.verify(), True)
+        for key in ("decuple_catalog_digest", "successor_catalog_digest",
+                    "migration_digest_v272", "minimum_digest", "roster_initial_digest",
+                    "roster_minimum_digest", "roster_final_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.verify(**{key: bytes(32)}), False)
+        for key in ("migration_generation_v272", "migration_roster_epoch"):
+            for value in (True, 0, self.args[key] + 1):
+                with self.subTest(key=key, value=value):
+                    self.assertIs(self.verify(**{key: value}), False)
+
+    def test_activation_history_binding_independent_of_roster_digest(self):
+        self.assertIs(self.verify(), True)
+        original = self.runner._v272_activation_digest
+        observed = []
+        def check(history):
+            observed.append(history)
+            return bytes(32)
+        with patch.object(self.runner, "_v272_activation_digest", side_effect=check):
+            self.assertIs(self.verify(), False)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][-1][0], self.args["migration_roster_epoch"])
+        self.assertEqual(observed[0][-1][3], self.args["migration_generation_v272"])
+        self.assertNotEqual(original(observed[0]), bytes(32))
+        self.assertIs(self.verify(), True)
+
+    def test_pre_migration_copy_denied(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        restored = Path(self.store.database).with_name("v273-pre-migration.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+                for sql in reversed(self.runner._V272_SUCCESSION_SQL):
+                    if sql.startswith("CREATE TRIGGER "):
+                        target.execute("DROP TRIGGER " + sql.split()[2])
+                target.execute("DROP TABLE pp_succession_receipt_v272")
+                target.commit()
+        self.assertIs(self.fixture.ledger.verify(database=str(restored)), True)
+        self.assertIs(self.verify(database=str(restored)), False)
+        self.assertIs(self.verify(), True)
+
+    def test_read_only_snapshot_transaction(self):
+        import sqlite3
+        original = self.runner._v273_decuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v273 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v273_decuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
+class DecupleWriterV274Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = DecupleSnapshotV273Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.migration = self.fixture.fixture
+        self.writer = self.migration.writer
+        self.ledger = self.migration.ledger
+        self.store = self.fixture.store
+        self.assertIs(self.fixture.verify(), True)
+
+    def advance(self, **changes):
+        args = dict(self.writer.writer.args, **self.writer.writer.protection)
+        for key in ("successor_catalog_digest", "enforcement_generation",
+                    "enforcement_digest", "enforcement_witness_keys",
+                    "enforcement_witness_signatures", "witness_generation",
+                    "witness_digest", "minimum_generation", "minimum_digest",
+                    "witness_keys", "witness_signatures", "roster_initial_epoch",
+                    "roster_initial_pins", "roster_initial_digest", "roster_transitions",
+                    "roster_minimum_epoch", "roster_minimum_digest", "roster_final_epoch",
+                    "roster_final_digest", "decuple_catalog_digest",
+                    "migration_generation_v272", "migration_digest_v272",
+                    "migration_roster_epoch"):
+            args[key] = self.fixture.args[key]
+        args.update(changes)
+        return self.runner.advance_v274_decuple_checkpoint(**args)
+
+    def state(self):
+        return (self.writer.state(), self.store.sql(
+            "SELECT * FROM pp_succession_receipt_v272"))
+
+    def assert_preserved(self, generation):
+        import sqlite3
+        from contextlib import closing
+        self.writer.assert_preserved(generation)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            self.assertEqual(self.runner._v274_all_receipt_rows_locked(db),
+                             self.migration.rows + (self.migration.receipt,))
+
+    def next_transition(self):
+        self.writer.next_transition()
+        self.fixture.args.update(final_generation=self.writer.fixture.args["final_generation"],
+                                 final_digest=self.writer.fixture.args["final_digest"])
+
+    def refresh_witness(self):
+        self.fixture.args.update(self.ledger.witness(self.ledger.new,
+            self.fixture.args["final_generation"], self.fixture.args["final_digest"]))
+
+    def test_three_successive_decuple_transactions(self):
+        for generation in (4, 5, 6):
+            self.assertIs(self.advance(), True)
+            self.assert_preserved(generation)
+            self.next_transition()
+            self.assertIs(self.fixture.verify(), True)
+            self.refresh_witness()
+            self.assertIs(self.fixture.verify(), True)
+
+    def test_stale_witness_and_replay_denied(self):
+        self.assertIs(self.advance(), True)
+        before = self.state()
+        self.assertIs(self.advance(), False)
+        self.next_transition()
+        self.assertIs(self.fixture.verify(), True)
+        self.assertIs(self.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.refresh_witness()
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(5)
+
+    def test_concurrent_writers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2)
+        def attempt(_):
+            barrier.wait(timeout=5)
+            return self.advance()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(attempt, range(2)))
+        self.assertEqual(sorted(outcomes), [False, True])
+        self.assert_preserved(4)
+
+    def test_postverification_rollback(self):
+        before = self.state()
+        original = self.runner._v273_decuple_locked
+        calls = []
+        def check(connection, *args, **kwargs):
+            calls.append((connection, kwargs["final_generation"], connection.in_transaction))
+            if len(calls) == 1:
+                return original(connection, *args, **kwargs)
+            self.assertEqual(connection.execute(
+                "SELECT generation FROM pp_governance_checkpoint_v218").fetchone(), (4,))
+            return False
+        with patch.object(self.runner, "_v273_decuple_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual([(g, active) for _, g, active in calls], [(3, True), (4, True)])
+        self.assertIs(calls[0][0], calls[1][0])
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.fixture.verify(), True)
+
+    def test_tenth_receipt_snapshot_mismatch_rolls_back(self):
+        before = self.state()
+        original = self.runner._v274_all_receipt_rows_locked
+        calls = []
+        def check(connection):
+            rows = original(connection)
+            calls.append(connection)
+            if len(calls) == 2:
+                return rows[:-1] + (rows[-1][:-1] + (bytes(64),),)
+            return rows
+        with patch.object(self.runner, "_v274_all_receipt_rows_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0], calls[1])
+        self.assertEqual(self.state(), before)
+
+    def test_catalog_snapshot_mismatch_rolls_back(self):
+        before = self.state()
+        original = self.runner._v272_catalog_locked
+        calls = []
+        def check(connection):
+            catalog = original(connection)
+            calls.append(connection)
+            if len(calls) == 4:
+                return catalog[0], catalog[1] + b"mismatch"
+            return catalog
+        with patch.object(self.runner, "_v272_catalog_locked", side_effect=check):
+            self.assertIs(self.advance(), False)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c is calls[0] for c in calls))
+        self.assertEqual(self.state(), before)
+
+    def test_invalid_migration_anchors_and_legacy_writers(self):
+        before = self.state()
+        for key in ("decuple_catalog_digest", "migration_digest_v272", "roster_final_digest"):
+            with self.subTest(key=key):
+                self.assertIs(self.advance(**{key: bytes(32)}), False)
+                self.assertEqual(self.state(), before)
+        self.assertIs(self.advance(migration_roster_epoch=True), False)
+        self.assertIs(self.writer.advance(), False)
+        self.assertIs(self.migration.fixture.advance(), False)
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.advance(), True)
+        self.assert_preserved(4)
+
+    def test_triple_capability_lifecycle(self):
+        import sqlite3
+        from contextlib import closing
+        original_connect = sqlite3.connect
+        events = []
+        names = ("pp_v254_writer", "pp_v266_writer", "pp_v272_writer")
+        class ObservedConnection(sqlite3.Connection):
+            def create_function(self, name, count, function, **kwargs):
+                if name in names:
+                    events.append((name, function is not None, self.in_transaction))
+                return super().create_function(name, count, function, **kwargs)
+            def commit(self):
+                events.append(("commit", False, self.in_transaction))
+                return super().commit()
+        def connect(*args, **kwargs):
+            return original_connect(*args, factory=ObservedConnection, **kwargs)
+        original_verify = self.runner._v273_decuple_locked
+        def verify(connection, *args, **kwargs):
+            generation = kwargs["final_generation"]
+            events.append(("verify", generation, connection.in_transaction))
+            for name in names:
+                if generation == 3:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        connection.execute("SELECT " + name + "()")
+                else:
+                    self.assertEqual(connection.execute("SELECT " + name + "()").fetchone(), (1,))
+            return original_verify(connection, *args, **kwargs)
+        with patch.object(self.runner.sqlite3, "connect", side_effect=connect):
+            with patch.object(self.runner, "_v273_decuple_locked", side_effect=verify):
+                self.assertIs(self.advance(), True)
+        self.assertEqual(events, [
+            ("verify", 3, True),
+            ("pp_v254_writer", True, True),
+            ("pp_v266_writer", True, True),
+            ("pp_v272_writer", True, True),
+            ("verify", 4, True),
+            ("pp_v272_writer", False, True),
+            ("pp_v266_writer", False, True),
+            ("pp_v254_writer", False, True),
+            ("commit", False, True)])
+        with closing(original_connect(self.store.database)) as db:
+            for name in names:
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.execute("SELECT " + name + "()")
+        self.assert_preserved(4)
+
+
+class PublicationV275Tests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        self.fixture = DecupleWriterV274Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.ledger = self.fixture.ledger
+        self.store = self.fixture.store
+        self.previous_generation = self.fixture.fixture.args["final_generation"]
+        self.previous_checkpoint = self.fixture.fixture.args["final_digest"]
+        self.previous_publication = hashlib.sha256(b"synthetic external publication root").digest()
+        self.advance_checkpoint()
+
+    def advance_checkpoint(self):
+        self.assertIs(self.fixture.advance(), True)
+        self.fixture.next_transition()
+        self.fixture.refresh_witness()
+        self.assertIs(self.fixture.fixture.verify(), True)
+        self.args = dict(self.fixture.fixture.args)
+        self.publication = self.signed_publication()
+
+    def signed_publication(self, *, keys=None, previous=None, hashes=None, activation=None):
+        import sqlite3
+        from contextlib import closing
+        keys = self.ledger.new if keys is None else keys
+        previous = self.previous_publication if previous is None else previous
+        pins = tuple(self.ledger.pin(key) for key in keys)
+        public = tuple(self.ledger.raw(key) for key in keys)
+        history = self.runner.verify_v269_witness_succession(
+            registry_id=self.args["expected_registry_id"], initial_epoch=self.args["roster_initial_epoch"],
+            initial_pins=self.args["roster_initial_pins"],
+            expected_initial_roster_digest=self.args["roster_initial_digest"],
+            transitions=self.args["roster_transitions"], governance_pins=self.args["governance_pins"],
+            minimum_epoch=self.args["roster_minimum_epoch"],
+            minimum_roster_digest=self.args["roster_minimum_digest"],
+            expected_final_epoch=self.args["roster_final_epoch"],
+            expected_final_roster_digest=self.args["roster_final_digest"])
+        self.assertIsNotNone(history)
+        if hashes is None:
+            with closing(sqlite3.connect(self.store.database)) as db:
+                rows = self.runner._v274_all_receipt_rows_locked(db)
+            hashes = tuple(self.runner._v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+        activation = self.runner._v272_activation_digest(history) if activation is None else activation
+        message = self.runner.v275_publication_message(
+            self.args["expected_registry_id"], self.args["final_generation"], self.args["final_digest"],
+            self.args["decuple_catalog_digest"], history[-1][0], history[-1][2],
+            activation, hashes, pins, previous)
+        signatures = tuple(key.sign(message) for key in keys)
+        return dict(publication_keys=public, publication_signatures=signatures,
+            previous_publication_digest=previous,
+            expected_publication_digest=self.runner.v275_publication_receipt_digest(
+                message, public, signatures),
+            external_previous_generation=self.previous_generation,
+            external_previous_checkpoint_digest=self.previous_checkpoint)
+
+    def verify(self, **changes):
+        args = dict(self.args, **self.publication)
+        args.update(changes)
+        return self.runner.verify_v275_checkpoint_publication(**args)
+
+    def test_three_successive_publications(self):
+        for generation in (4, 5, 6):
+            self.assertEqual(self.args["final_generation"], generation)
+            before = self.fixture.state()
+            self.assertIs(self.verify(), True)
+            self.assertEqual(self.fixture.state(), before)
+            self.fixture.assert_preserved(generation)
+            if generation < 6:
+                self.previous_generation = generation
+                self.previous_checkpoint = self.args["final_digest"]
+                self.previous_publication = self.publication["expected_publication_digest"]
+                self.advance_checkpoint()
+
+    def test_each_publication_signature_and_key_required(self):
+        self.assertIs(self.verify(), True)
+        for field in ("publication_signatures", "publication_keys"):
+            for index in range(2):
+                bad = list(self.publication[field])
+                bad[index] = bytes(len(bad[index]))
+                with self.subTest(field=field, index=index):
+                    self.assertIs(self.verify(**{field: tuple(bad)}), False)
+
+    def test_external_anchor_and_generation_binding(self):
+        self.assertIs(self.verify(), True)
+        for field in ("previous_publication_digest", "expected_publication_digest",
+                      "external_previous_checkpoint_digest", "decuple_catalog_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.verify(**{field: bytes(32)}), False)
+        for generation in (True, 2, 4, 5):
+            self.assertIs(self.verify(external_previous_generation=generation), False)
+
+    def test_signed_conflicting_publication_against_independent_anchor(self):
+        import hashlib
+        alternate = self.signed_publication(previous=hashlib.sha256(b"alternate").digest())
+        self.assertIs(self.verify(**alternate), True)
+        alternate["previous_publication_digest"] = self.previous_publication
+        self.assertIs(self.verify(**alternate), False)
+        self.assertIs(self.verify(), True)
+
+    def test_retired_publication_keys_denied(self):
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(**self.signed_publication(keys=self.ledger.old)), False)
+
+    def test_all_ten_receipt_hashes_and_activation_bound(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.verify(), True)
+        with closing(sqlite3.connect(self.store.database)) as db:
+            rows = self.runner._v274_all_receipt_rows_locked(db)
+        hashes = tuple(self.runner._v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+        for index in range(10):
+            bad = list(hashes)
+            bad[index] = bytes(32)
+            with self.subTest(receipt=index):
+                self.assertIs(self.verify(**self.signed_publication(hashes=tuple(bad))), False)
+        self.assertIs(self.verify(**self.signed_publication(activation=bytes(32))), False)
+
+    def test_replay_and_restored_database_against_new_external_floor(self):
+        import sqlite3
+        from pathlib import Path
+        from contextlib import closing
+        old_args, old_publication = dict(self.args), dict(self.publication)
+        restored = Path(self.store.database).with_name("v275-old-publication.sqlite")
+        with closing(sqlite3.connect(self.store.database)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.previous_generation = self.args["final_generation"]
+        self.previous_checkpoint = self.args["final_digest"]
+        self.previous_publication = self.publication["expected_publication_digest"]
+        self.advance_checkpoint()
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(database=str(restored)), False)
+        self.assertIs(self.verify(**old_publication), False)
+        self.assertIs(self.runner.verify_v275_checkpoint_publication(
+            **dict(old_args, **old_publication, database=str(restored))), True)
+        self.assertIs(self.verify(database=str(restored), **old_publication), False)
+
+    def test_read_only_snapshot_transaction(self):
+        import sqlite3
+        original = self.runner._v273_decuple_locked
+        observed = []
+        def check(connection, *args, **kwargs):
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(connection.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("CREATE TABLE forbidden_v275 (x INTEGER)")
+            observed.append(True)
+            return original(connection, *args, **kwargs)
+        with patch.object(self.runner, "_v273_decuple_locked", side_effect=check):
+            self.assertIs(self.verify(), True)
+        self.assertEqual(observed, [True])
+
+
+
+class PublicationLedgerV276Tests(unittest.TestCase):
+    """Synthetic custody regressions using real signed decuple publications."""
+
+    def setUp(self):
+        self.fixture = PublicationV275Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.path = str(Path(self.fixture.store.database).with_name("v276-custody.sqlite"))
+        self.registry = self.fixture.args["expected_registry_id"]
+        self.root = (self.fixture.previous_generation, self.fixture.previous_checkpoint,
+                     self.fixture.previous_publication)
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            self.path, registry=self.registry, generation=self.root[0],
+            checkpoint=self.root[1], publication=self.root[2]), True)
+        self.assertIs(self.audit(self.root), True)
+
+    def audit(self, head, path=None):
+        return self.runner.verify_v276_publication_ledger(
+            self.path if path is None else path, registry=self.registry,
+            trusted_root=self.root, expected_head=head)
+
+    def current(self):
+        return (self.fixture.args["final_generation"], self.fixture.args["final_digest"],
+                self.fixture.publication["expected_publication_digest"])
+
+    def arguments(self, **changes):
+        args = dict(self.fixture.args, **self.fixture.publication)
+        args.update(ledger=self.path, trusted_root=self.root)
+        args.update(changes)
+        return args
+
+    def append(self, **changes):
+        return self.runner.append_v276_publication(**self.arguments(**changes))
+
+    def advance(self):
+        (self.fixture.previous_generation, self.fixture.previous_checkpoint,
+         self.fixture.previous_publication) = self.current()
+        self.fixture.advance_checkpoint()
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("publication_root", "publication_head", "publication_history"))
+
+    def test_three_publications_reopen_and_preserve_history(self):
+        for index in range(3):
+            previous = self.snapshot()
+            head = self.current()
+            self.assertIs(self.append(), True)
+            self.assertIs(self.audit(head), True)
+            self.assertEqual(self.snapshot()[0], previous[0])
+            self.assertEqual(self.snapshot()[2][:-1], previous[2])
+            self.assertEqual(len(self.snapshot()[2]), index + 1)
+            if index < 2:
+                self.advance()
+
+    def test_replay_conflict_and_reinitialization_leave_state_unchanged(self):
+        self.assertIs(self.append(), True)
+        state = self.snapshot()
+        self.assertIs(self.append(), False)
+        alternate = self.fixture.signed_publication(previous=hashlib.sha256(b"fork").digest())
+        self.assertIs(self.append(**alternate), False)
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            self.path, registry=self.registry, generation=self.root[0],
+            checkpoint=self.root[1], publication=self.root[2]), False)
+        self.assertEqual(self.snapshot(), state)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_concurrent_replay_only_one_writer_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        args = self.arguments()
+        def submit():
+            barrier.wait()
+            return self.runner.append_v276_publication(**args)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(submit), pool.submit(submit)
+            results = (first.result(timeout=30), second.result(timeout=30))
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(len(self.snapshot()[2]), 1)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_failed_post_write_audit_rolls_back_both_rows(self):
+        before = self.snapshot()
+        original = self.runner._v276_audit_locked
+        calls = []
+        def reject_successor(db, registry, root, head):
+            calls.append(head)
+            if head == self.current():
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM publication_history").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT generation FROM publication_head").fetchone(), (head[0],))
+                return False
+            return original(db, registry, root, head)
+        with patch.object(self.runner, "_v276_audit_locked", side_effect=reject_successor):
+            self.assertIs(self.append(), False)
+        self.assertEqual(calls, [self.root, self.current()])
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.audit(self.root), True)
+        self.assertIs(self.append(), True)
+
+    def test_immutable_root_and_history_reject_update_delete_replace(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.path)) as db:
+            for table, field in (("publication_root", "generation"),
+                                 ("publication_history", "generation")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_restored_ledger_rejected_against_new_external_head(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        old = self.current()
+        restored = str(Path(self.path).with_name("v276-restored.sqlite"))
+        with closing(sqlite3.connect(self.path)) as source:
+            with closing(sqlite3.connect(restored)) as target:
+                source.backup(target)
+        self.advance()
+        self.assertIs(self.append(), True)
+        self.assertIs(self.audit(self.current(), restored), False)
+        self.assertIs(self.audit(old, restored), True)
+        self.assertIs(self.audit(self.current()), True)
+
+    def test_same_database_and_invalid_signature_are_rejected(self):
+        before = self.snapshot()
+        self.assertIs(self.append(ledger=self.fixture.store.database), False)
+        keys = self.fixture.publication["publication_signatures"]
+        self.assertIs(self.append(publication_signatures=(bytes(64), keys[1])), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.audit(self.root), True)
+
+    def test_interrupted_sqlite_writer_recovers_uncommitted_head_and_history(self):
+        import subprocess
+        import sys
+        before = self.snapshot()
+        self.assertIs(self.append(), True)
+        row = self.snapshot()[2][0]
+        # Use a second ledger at the original root, and kill a real SQLite
+        # transaction after inserting the authentic receipt and updating its head.
+        crash_path = str(Path(self.path).with_name("v276-crash.sqlite"))
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            crash_path, registry=self.registry, generation=self.root[0],
+            checkpoint=self.root[1], publication=self.root[2]), True)
+        program = ("import os, sqlite3, sys, ast\n"
+                   "db=sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                   "row=ast.literal_eval(sys.argv[2])\n"
+                   "db.execute('PRAGMA synchronous=FULL')\n"
+                   "db.execute('BEGIN IMMEDIATE')\n"
+                   "db.execute('INSERT INTO publication_history VALUES (?,?,?,?,?,?,?,?,?)', row)\n"
+                   "db.execute('UPDATE publication_head SET generation=?,checkpoint=?,publication=?', (row[0],row[1],row[3]))\n"
+                   "os._exit(73)\n")
+        result = subprocess.run([sys.executable, "-c", program, crash_path, repr(row)],
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIs(self.audit(self.root, crash_path), True)
+        self.assertIs(self.audit(self.current(), crash_path), False)
+        self.assertIs(self.append(ledger=crash_path), True)
+        self.assertIs(self.audit(self.current(), crash_path), True)
+        self.assertEqual(before[2], ())
+
+
+
+class PublicationAuthorityV277Tests(unittest.TestCase):
+    def setUp(self):
+        self.custody = PublicationLedgerV276Tests()
+        self.custody.setUp()
+        self.addCleanup(self.custody.doCleanups)
+        self.runner = self.custody.runner
+        a = self.custody.fixture.args
+        self.roster = dict(initial_epoch=a["roster_initial_epoch"],
+                           initial_pins=a["roster_initial_pins"],
+                           initial_roster_digest=a["roster_initial_digest"],
+                           transitions=a["roster_transitions"],
+                           governance_pins=a["governance_pins"],
+                           minimum_epoch=a["roster_minimum_epoch"],
+                           minimum_roster_digest=a["roster_minimum_digest"],
+                           final_epoch=a["roster_final_epoch"],
+                           final_roster_digest=a["roster_final_digest"])
+        history = self.runner.verify_v269_witness_succession(
+            registry_id=self.custody.registry,
+            initial_epoch=self.roster["initial_epoch"],
+            initial_pins=self.roster["initial_pins"],
+            expected_initial_roster_digest=self.roster["initial_roster_digest"],
+            transitions=self.roster["transitions"],
+            governance_pins=self.roster["governance_pins"],
+            minimum_epoch=self.roster["minimum_epoch"],
+            minimum_roster_digest=self.roster["minimum_roster_digest"],
+            expected_final_epoch=self.roster["final_epoch"],
+            expected_final_roster_digest=self.roster["final_roster_digest"])
+        self.assertIsNotNone(history)
+        self.root_activation = self.runner._v272_activation_digest(
+            tuple(e for e in history if e[3] <= self.custody.root[0]))
+        self.final_activation = self.runner._v272_activation_digest(history)
+
+    def verify(self, head, **changes):
+        args = dict(self.roster, ledger=self.custody.path,
+                    registry=self.custody.registry, trusted_root=self.custody.root,
+                    expected_head=head, root_activation_digest=self.root_activation,
+                    expected_activation_digest=self.final_activation)
+        args.update(changes)
+        return self.runner.verify_v277_publication_authority(**args)
+
+    def test_authentic_three_publications_and_read_only_audit(self):
+        for i in range(3):
+            self.assertIs(self.custody.append(), True)
+            before = self.custody.snapshot()
+            self.assertIs(self.verify(self.custody.current()), True)
+            self.assertEqual(self.custody.snapshot(), before)
+            if i < 2:
+                self.custody.advance()
+
+    def test_independent_activation_and_roster_anchors_required(self):
+        self.assertIs(self.custody.append(), True)
+        head = self.custody.current()
+        self.assertIs(self.verify(head), True)
+        for field in ("root_activation_digest", "expected_activation_digest",
+                      "initial_roster_digest", "minimum_roster_digest", "final_roster_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.verify(head, **{field: bytes(32)}), False)
+        self.assertIs(self.verify(head, final_epoch=True), False)
+
+    def test_truncated_or_modified_succession_denied(self):
+        self.assertIs(self.custody.append(), True)
+        head = self.custody.current()
+        transitions = self.roster["transitions"]
+        self.assertTrue(transitions)
+        self.assertIs(self.verify(head, transitions=transitions[:-1]), False)
+        transition = list(transitions[0])
+        transition[4] = (bytes(64), transition[4][1])
+        self.assertIs(self.verify(head, transitions=(tuple(transition),) + transitions[1:]), False)
+
+    def forged_receipt(self, *, retired=False, alter_activation=False, alter_epoch=False):
+        import json
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.custody.append(), True)
+        row = self.custody.snapshot()[2][0]
+        domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+        value = json.loads(row[4][len(domain):])
+        fixture = self.custody.fixture
+        keys = fixture.ledger.old if retired else fixture.ledger.new
+        public = tuple(fixture.ledger.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in public)
+        digests = tuple(bytes.fromhex(d) for d in value[3])
+        message = self.runner.v275_publication_message(
+            value[0], row[0], row[1], digests[1],
+            value[2] + 1 if alter_epoch else value[2], digests[2],
+            bytes(32) if alter_activation else digests[3],
+            digests[5:15], pins, row[2])
+        signatures = tuple(k.sign(message) for k in keys)
+        digest = self.runner.v275_publication_receipt_digest(message, public, signatures)
+        forged = str(Path(self.custody.path).with_name("v277-forged.sqlite"))
+        root = self.custody.root
+        self.assertIs(self.runner.initialize_v276_publication_ledger(
+            forged, registry=self.custody.registry, generation=root[0],
+            checkpoint=root[1], publication=root[2]), True)
+        # Model storage replacement with an externally supplied forged head.
+        # This deliberately bypasses v276 admission, not its read-only audit.
+        with closing(sqlite3.connect(forged)) as db:
+            with db:
+                db.execute("INSERT INTO publication_history VALUES (?,?,?,?,?,?,?,?,?)",
+                           (*row[:3], digest, message, *public, *signatures))
+                db.execute("UPDATE publication_head SET generation=?,checkpoint=?,publication=?",
+                           (row[0], row[1], digest))
+        return forged, (row[0], row[1], digest)
+
+    def test_retired_keys_valid_signatures_not_historical_authority(self):
+        forged, head = self.forged_receipt(retired=True)
+        self.assertIs(self.custody.audit(head, forged), True)
+        self.assertIs(self.verify(head, ledger=forged), False)
+
+    def test_signed_false_activation_digest_denied(self):
+        forged, head = self.forged_receipt(alter_activation=True)
+        self.assertIs(self.custody.audit(head, forged), True)
+        self.assertIs(self.verify(head, ledger=forged), False)
+
+    def test_signed_false_epoch_denied(self):
+        forged, head = self.forged_receipt(alter_epoch=True)
+        self.assertIs(self.custody.audit(head, forged), True)
+        self.assertIs(self.verify(head, ledger=forged), False)
+
+    def test_stale_head_and_wrong_registry_denied(self):
+        self.assertIs(self.custody.append(), True)
+        head = self.custody.current()
+        self.assertIs(self.verify(head), True)
+        self.assertIs(self.verify(self.custody.root), False)
+        self.assertIs(self.verify(head, registry="wrong-registry"), False)
+
+
+
+class MandatoryPublicationAuthorityV278Tests(unittest.TestCase):
+    def setUp(self):
+        self.authority = PublicationAuthorityV277Tests()
+        self.authority.setUp()
+        self.addCleanup(self.authority.doCleanups)
+        self.custody = self.authority.custody
+        self.runner = self.custody.runner
+        self.assertIs(self.custody.append(), True)
+        self.head = self.custody.current()
+
+    def audit_args(self, **changes):
+        args = dict(self.custody.fixture.args)
+        args.update(ledger=self.custody.path, registry=self.custody.registry,
+                    trusted_root=self.custody.root, expected_head=self.head,
+                    root_activation_digest=self.authority.root_activation,
+                    expected_activation_digest=self.authority.final_activation)
+        args.update(changes)
+        return args
+
+    def seal(self, **changes):
+        return self.runner.seal_v278_publication_ledger(**self.audit_args(**changes))
+
+    def verify(self, **changes):
+        return self.runner.verify_v278_publication_ledger(**self.audit_args(**changes))
+
+    def append(self, **changes):
+        args = self.custody.arguments(
+            root_activation_digest=self.authority.root_activation,
+            previous_activation_digest=self.authority.final_activation,
+            expected_activation_digest=self.authority.final_activation)
+        args.update(changes)
+        return self.runner.append_v278_publication(**args)
+
+    def test_seal_preserves_history_and_disables_legacy_admission(self):
+        before = self.custody.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.custody.advance()
+        self.assertIs(self.custody.append(), False)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.head = self.custody.current()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.custody.snapshot()[2][:-1], before[2])
+
+    def test_unsealed_ledger_cannot_use_new_writer(self):
+        before = self.custody.snapshot()
+        self.custody.advance()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.custody.snapshot(), before)
+
+    def test_invalid_activation_anchors_reject_and_roll_back(self):
+        self.assertIs(self.seal(root_activation_digest=bytes(32)), False)
+        self.assertIs(self.seal(), True)
+        self.custody.advance()
+        before = self.custody.snapshot()
+        for field in ("root_activation_digest", "previous_activation_digest",
+                      "expected_activation_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.append(**{field: bytes(32)}), False)
+                self.assertEqual(self.custody.snapshot(), before)
+                self.assertIs(self.verify(), True)
+        self.assertIs(self.append(), True)
+
+    def test_migration_postcheck_failure_rolls_back_catalog(self):
+        original = self.runner._v278_audit_locked
+        def reject(*args, **kwargs):
+            if kwargs["sealed"]:
+                return False
+            return original(*args, **kwargs)
+        before = self.custody.snapshot()
+        with patch.object(self.runner, "_v278_audit_locked", side_effect=reject):
+            self.assertIs(self.seal(), False)
+        self.assertIs(self.custody.audit(self.head), True)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.seal(), True)
+
+    def test_authority_policy_is_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        with closing(sqlite3.connect(self.custody.path)) as db:
+            for sql in ("UPDATE publication_authority SET policy=zeroblob(32)",
+                        "DELETE FROM publication_authority",
+                        "INSERT OR REPLACE INTO publication_authority VALUES (1,zeroblob(32))"):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                    db.rollback()
+        self.assertIs(self.verify(), True)
+
+    def test_competing_new_writers_commit_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.assertIs(self.seal(), True)
+        self.custody.advance()
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one, two = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((one.result(timeout=30), two.result(timeout=30))), [False, True])
+        self.head = self.custody.current()
+        self.assertEqual(len(self.custody.snapshot()[2]), 2)
+        self.assertIs(self.verify(), True)
+
+    def test_preseal_copy_rejected_by_new_audit(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.custody.path).with_name("v278-preseal.sqlite"))
+        with closing(sqlite3.connect(self.custody.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(ledger=restored), False)
+        self.assertIs(self.verify(), True)
+
+
+
+class ExternalAuthoritySealV279Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        self.fixture = MandatoryPublicationAuthorityV278Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.assertIs(self.fixture.seal(), True)
+        self.raw = lambda key: key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.previous = hashlib.sha256(b"synthetic external seal predecessor").digest()
+        self.seal = self.signed_seal()
+
+    def signed_seal(self, *, keys=None, sequence=1, previous=None):
+        keys = self.keys if keys is None else keys
+        keys = tuple(sorted(keys, key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        public = tuple(self.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in public)
+        a = self.fixture.audit_args()
+        policy = self.runner._v278_policy_digest(
+            a["registry"], a["trusted_root"], a["root_activation_digest"],
+            a["roster_initial_digest"], a["governance_pins"])
+        previous = self.previous if previous is None else previous
+        message = self.runner.v279_authority_seal_message(
+            registry=a["registry"], trusted_root=a["trusted_root"],
+            expected_head=a["expected_head"], policy_digest=policy,
+            activation_digest=a["expected_activation_digest"], protocol_version=279,
+            sequence=sequence, previous_seal_digest=previous, signer_pins=pins)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(protocol_version=279, minimum_protocol_version=279,
+                    seal_sequence=sequence, minimum_seal_sequence=sequence,
+                    previous_seal_digest=previous, external_signer_pins=pins,
+                    seal_keys=public, seal_signatures=signatures,
+                    expected_seal_digest=self.runner.v279_authority_seal_digest(
+                        message, public, signatures))
+
+    def verify(self, **changes):
+        args = self.fixture.audit_args()
+        args.update(self.seal)
+        args.update(changes)
+        return self.runner.verify_v279_external_authority_seal(**args)
+
+    def test_exact_external_seal_and_read_only_snapshot(self):
+        before = self.fixture.custody.snapshot()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.custody.snapshot(), before)
+
+    def test_protocol_and_sequence_downgrade_denied(self):
+        self.assertIs(self.verify(), True)
+        for field, value in (("protocol_version", 278), ("minimum_protocol_version", 278),
+                             ("minimum_protocol_version", 280), ("minimum_seal_sequence", 2),
+                             ("seal_sequence", True), ("minimum_seal_sequence", True)):
+            with self.subTest(field=field, value=value):
+                self.assertIs(self.verify(**{field: value}), False)
+
+    def test_both_signatures_pins_and_exact_digest_required(self):
+        self.assertIs(self.verify(), True)
+        for field in ("seal_keys", "seal_signatures", "external_signer_pins"):
+            for index in range(2):
+                bad = list(self.seal[field])
+                bad[index] = bytes(len(bad[index]))
+                with self.subTest(field=field, index=index):
+                    self.assertIs(self.verify(**{field: tuple(bad)}), False)
+        for field in ("expected_seal_digest", "previous_seal_digest",
+                      "expected_activation_digest", "root_activation_digest"):
+            with self.subTest(field=field):
+                self.assertIs(self.verify(**{field: bytes(32)}), False)
+
+    def test_internal_historical_witnesses_cannot_be_external_witnesses(self):
+        for keys in (self.fixture.custody.fixture.ledger.old,
+                     self.fixture.custody.fixture.ledger.new):
+            with self.subTest(keys=keys):
+                self.assertIs(self.verify(**self.signed_seal(keys=keys)), False)
+
+    def test_conflicting_signed_seal_not_equal_to_external_anchor(self):
+        conflicting = self.signed_seal(previous=hashlib.sha256(b"fork").digest())
+        self.assertIs(self.verify(**conflicting), True)
+        conflicting["expected_seal_digest"] = self.seal["expected_seal_digest"]
+        self.assertIs(self.verify(**conflicting), False)
+        self.assertIs(self.verify(), True)
+
+    def test_old_ledger_and_receipt_rejected_against_new_external_anchor(self):
+        import sqlite3
+        from contextlib import closing
+        old = dict(self.seal)
+        old_head = self.fixture.head
+        restored = str(Path(self.fixture.custody.path).with_name("v279-old.sqlite"))
+        with closing(sqlite3.connect(self.fixture.custody.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.fixture.custody.advance()
+        self.assertIs(self.fixture.append(), True)
+        self.fixture.head = self.fixture.custody.current()
+        self.seal = self.signed_seal(sequence=2, previous=old["expected_seal_digest"])
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(ledger=restored), False)
+        old["minimum_seal_sequence"] = 2
+        old["expected_seal_digest"] = self.seal["expected_seal_digest"]
+        self.assertIs(self.verify(ledger=restored, expected_head=old_head, **old), False)
+
+
+
+class DurableExternalSealJournalV280Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = ExternalAuthoritySealV279Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.authority = self.fixture.fixture
+        self.ledger = self.authority.custody.path
+        self.journal = str(Path(self.ledger).with_name("v280-seals.sqlite"))
+        self.root = (0, *self.authority.custody.root, self.fixture.previous)
+        self.previous = self.root
+        a = self.authority.audit_args()
+        self.policy = self.runner._v278_policy_digest(
+            a["registry"], a["trusted_root"], a["root_activation_digest"],
+            a["roster_initial_digest"], a["governance_pins"])
+        self.assertIs(self.runner.initialize_v280_seal_journal(
+            self.journal, registry=a["registry"], trusted_root=a["trusted_root"],
+            policy_digest=self.policy, external_signer_pins=self.fixture.seal["external_signer_pins"],
+            seal_root=self.root), True)
+
+    def head(self):
+        seal = self.fixture.seal
+        return (seal["seal_sequence"], *self.authority.head, seal["expected_seal_digest"])
+
+    def common(self):
+        a = self.authority.audit_args()
+        a.pop("ledger")
+        a.pop("expected_head")
+        a.pop("expected_activation_digest")
+        a.update(journal=self.journal, ledger=self.ledger, seal_root=self.root,
+                 expected_seal_head=self.head(), minimum_protocol_version=279,
+                 minimum_seal_sequence=self.head()[0],
+                 external_signer_pins=self.fixture.seal["external_signer_pins"])
+        return a
+
+    def append(self, **changes):
+        a = self.common()
+        a.update(previous_seal_head=self.previous,
+                 seal_keys=self.fixture.seal["seal_keys"],
+                 seal_signatures=self.fixture.seal["seal_signatures"])
+        a.update(changes)
+        return self.runner.append_v280_seal(**a)
+
+    def verify(self, **changes):
+        a = self.common()
+        a.update(changes)
+        return self.runner.verify_v280_seal_journal(**a)
+
+    def advance(self):
+        self.previous = self.head()
+        self.authority.custody.advance()
+        self.assertIs(self.authority.append(), True)
+        self.authority.head = self.authority.custody.current()
+        self.fixture.seal = self.fixture.signed_seal(
+            sequence=self.previous[0]+1, previous=self.previous[4])
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.journal)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("seal_root", "seal_head", "seal_history"))
+
+    def test_three_seals_and_independent_reopen(self):
+        for i in range(3):
+            before = self.snapshot()
+            self.assertIs(self.append(), True)
+            self.assertIs(self.verify(), True)
+            after = self.snapshot()
+            self.assertEqual(after[0], before[0])
+            self.assertEqual(after[2][:-1], before[2])
+            self.assertEqual(len(after[2]), i+1)
+            if i < 2:
+                self.advance()
+
+    def test_replay_and_wrong_predecessor_fail_closed(self):
+        self.assertIs(self.append(), True)
+        state = self.snapshot()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), state)
+        self.advance()
+        valid = self.fixture.seal
+        self.fixture.seal = self.fixture.signed_seal(
+            sequence=2, previous=hashlib.sha256(b"conflicting predecessor").digest())
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), state)
+        self.fixture.seal = valid
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_invalid_signature_and_cross_audit_failure_roll_back(self):
+        before = self.snapshot()
+        signatures = self.fixture.seal["seal_signatures"]
+        self.assertIs(self.append(seal_signatures=(bytes(64), signatures[1])), False)
+        self.assertEqual(self.snapshot(), before)
+        original = self.runner._v280_publications_locked
+        def reject(source, db, **kwargs):
+            self.assertTrue(source.in_transaction)
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seal_history").fetchone(), (1,))
+            self.assertIs(original(source, db, **kwargs), True)
+            return False
+        with patch.object(self.runner, "_v280_publications_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_concurrent_append_only_one_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertIs(self.verify(), True)
+        self.assertEqual(len(self.snapshot()[2]), 1)
+
+    def test_old_journal_and_version_floors_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        restored = str(Path(self.journal).with_name("v280-restored.sqlite"))
+        with closing(sqlite3.connect(self.journal)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.advance()
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(journal=restored), False)
+        self.assertIs(self.verify(minimum_protocol_version=278), False)
+        self.assertIs(self.verify(minimum_seal_sequence=3), False)
+        self.assertIs(self.verify(journal=self.ledger), False)
+
+    def test_immutable_root_and_history(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.journal)) as db:
+            for table in ("seal_root", "seal_history"):
+                for sql in ("UPDATE " + table + " SET seal=seal",
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+
+
+class ExternalWitnessSuccessionV281Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.custody = DurableExternalSealJournalV280Tests()
+        self.custody.setUp()
+        self.addCleanup(self.custody.doCleanups)
+        self.runner = self.custody.runner
+        self.fixture = self.custody.fixture
+        self.old = self.fixture.keys
+        self.new = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                key=lambda k: hashlib.sha256(self.fixture.raw(k)).digest()))
+        self.initial_pins = self.pins(self.old)
+        a = self.custody.common()
+        self.context = self.runner._v280_context(
+            a["registry"], a["trusted_root"], self.custody.policy, self.initial_pins)
+        self.initial_digest = self.runner.v281_external_roster_digest(
+            self.context, 1, self.initial_pins, bytes(32),
+            self.custody.root[0]+1, self.custody.root[4])
+        self.assertIs(self.custody.append(), True)
+        self.first = self.custody.head()
+        self.transitions = ()
+        self.final_digest = self.initial_digest
+
+    def pins(self, keys):
+        return tuple(hashlib.sha256(self.fixture.raw(k)).digest() for k in keys)
+
+    def transition(self, old, new, epoch, previous_digest, sequence, predecessor):
+        digest = self.runner.v281_external_roster_digest(
+            self.context, epoch, self.pins(new), previous_digest, sequence, predecessor)
+        message = self.runner.v281_external_succession_message(
+            self.context, epoch-1, previous_digest, digest)
+        return (self.pins(new), sequence, predecessor,
+                tuple(self.fixture.raw(k) for k in old), tuple(k.sign(message) for k in old),
+                tuple(self.fixture.raw(k) for k in new), tuple(k.sign(message) for k in new)), digest
+
+    def roster(self, **changes):
+        a = dict(context=self.context, seal_root=self.custody.root,
+                 initial_pins=self.initial_pins, initial_roster_digest=self.initial_digest,
+                 transitions=self.transitions, forbidden_pins=(),
+                 minimum_epoch=1, minimum_roster_digest=self.initial_digest,
+                 final_epoch=len(self.transitions)+1, final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v281_external_witness_succession(**a)
+
+    def verify(self, **changes):
+        a = self.custody.common()
+        a.pop("external_signer_pins")
+        a.update(external_initial_pins=self.initial_pins,
+                 external_initial_roster_digest=self.initial_digest,
+                 external_transitions=self.transitions,
+                 external_minimum_epoch=len(self.transitions)+1,
+                 external_minimum_roster_digest=self.final_digest,
+                 external_final_epoch=len(self.transitions)+1,
+                 external_final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v281_external_seal_history(**a)
+
+    def rotate(self, *, signer=None, predecessor=None, effective_sequence=2):
+        import sqlite3
+        from contextlib import closing
+        predecessor = self.first[4] if predecessor is None else predecessor
+        transition, self.final_digest = self.transition(
+            self.old, self.new, 2, self.initial_digest, effective_sequence, predecessor)
+        self.transitions = (transition,)
+        self.custody.advance()
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=self.new if signer is None else signer, sequence=2, previous=self.first[4])
+        head = self.custody.head()
+        # Synthetic evidence import only: no rotation-aware production writer exists.
+        with closing(sqlite3.connect(self.custody.journal)) as db:
+            with db:
+                db.execute("INSERT INTO seal_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (*head, self.fixture.fixture.authority.final_activation,
+                            *self.fixture.seal["seal_keys"], *self.fixture.seal["seal_signatures"]))
+                db.execute("UPDATE seal_head SET sequence=?,generation=?,checkpoint=?,publication=?,seal=?", head)
+
+    def test_initial_pair_and_independent_anchor(self):
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(external_initial_roster_digest=bytes(32)), False)
+        self.assertIs(self.verify(external_final_roster_digest=bytes(32)), False)
+
+    def test_valid_rotation_preserves_historical_seals(self):
+        before = self.custody.snapshot()
+        self.rotate()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.custody.snapshot()[2][0], before[2][0])
+        self.assertIs(self.custody.verify(), False)
+
+    def test_retired_signers_cannot_sign_after_rotation(self):
+        self.rotate(signer=self.old)
+        self.assertIs(self.verify(), False)
+
+    def test_signed_wrong_predecessor_and_future_activation_rejected(self):
+        self.rotate(predecessor=bytes(32))
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+        transition, digest = self.transition(self.old, self.new, 2,
+                                            self.initial_digest, 3, self.first[4])
+        self.assertIs(self.verify(external_transitions=(transition,),
+                                  external_minimum_roster_digest=digest,
+                                  external_final_roster_digest=digest), False)
+
+    def test_four_signatures_and_minimum_epoch_required(self):
+        transition, digest = self.transition(self.old, self.new, 2,
+                                            self.initial_digest, 2, self.first[4])
+        self.transitions, self.final_digest = (transition,), digest
+        self.assertIsNotNone(self.roster())
+        for field in (4, 6):
+            for index in range(2):
+                bad = list(transition)
+                signatures = list(bad[field])
+                signatures[index] = bytes(64)
+                bad[field] = tuple(signatures)
+                with self.subTest(field=field, index=index):
+                    self.assertIsNone(self.roster(transitions=(tuple(bad),)))
+        self.assertIsNone(self.roster(minimum_epoch=2))
+        self.assertIsNone(self.roster(minimum_epoch=3))
+        self.assertIsNone(self.roster(forbidden_pins=(self.pins(self.new)[0],)))
+
+    def test_permanent_revocation_prevents_return(self):
+        transition, digest = self.transition(self.old, self.new, 2,
+                                            self.initial_digest, 2, self.first[4])
+        reverse, final = self.transition(self.new, self.old, 3,
+                                         digest, 3, hashlib.sha256(b"next").digest())
+        self.transitions, self.final_digest = (transition, reverse), final
+        self.assertIsNone(self.roster())
+
+
+
+class AtomicExternalWitnessRotationV282Tests(unittest.TestCase):
+    def setUp(self):
+        self.rotation = ExternalWitnessSuccessionV281Tests()
+        self.rotation.setUp()
+        self.addCleanup(self.rotation.doCleanups)
+        self.runner = self.rotation.runner
+        self.custody = self.rotation.custody
+        self.fixture = self.rotation.fixture
+
+    def common(self):
+        r = self.rotation
+        args = self.custody.common()
+        args.pop("external_signer_pins")
+        args.update(external_initial_pins=r.initial_pins,
+                    external_initial_roster_digest=r.initial_digest,
+                    external_transitions=r.transitions,
+                    external_minimum_epoch=len(r.transitions)+1,
+                    external_minimum_roster_digest=r.final_digest,
+                    external_final_epoch=len(r.transitions)+1,
+                    external_final_roster_digest=r.final_digest)
+        return args
+
+    def seal(self, **changes):
+        args = self.common()
+        args.update(changes)
+        return self.runner.seal_v282_succession_journal(**args)
+
+    def verify(self, **changes):
+        args = self.common()
+        args.update(changes)
+        return self.runner.verify_v282_succession_journal(**args)
+
+    def append(self, **changes):
+        args = self.common()
+        args.update(previous_seal_head=self.custody.previous,
+                    previous_roster_digest=self.prior_roster,
+                    seal_keys=self.fixture.seal["seal_keys"],
+                    seal_signatures=self.fixture.seal["seal_signatures"])
+        args.update(changes)
+        return self.runner.append_v282_external_seal(**args)
+
+    def prepare_rotation(self, *, retired=False):
+        r = self.rotation
+        self.prior_roster = r.final_digest
+        transition, digest = r.transition(r.old, r.new, 2, r.initial_digest,
+                                          2, r.first[4])
+        r.transitions, r.final_digest = (transition,), digest
+        self.custody.advance()
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=r.old if retired else r.new, sequence=2, previous=r.first[4])
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.custody.journal)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("seal_root", "seal_head", "seal_history",
+                                       "seal_succession_root", "seal_succession"))
+
+    def test_migration_and_atomic_rotation_then_successor_append(self):
+        before = self.custody.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.prepare_rotation()
+        self.assertIs(self.custody.append(), False)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        rotated = self.snapshot()
+        self.assertEqual(rotated[2][0], before[2][0])
+        self.assertEqual(len(rotated[4]), 1)
+        self.prior_roster = self.rotation.final_digest
+        self.custody.advance()
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=self.rotation.new, sequence=3, previous=self.custody.previous[4])
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.snapshot()[4], rotated[4])
+
+    def test_invalid_prior_anchor_and_retired_signers_roll_back(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation(retired=True)
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=self.rotation.new, sequence=2, previous=self.rotation.first[4])
+        self.assertIs(self.append(previous_roster_digest=bytes(32)), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_cross_ledger_failure_rolls_back_rotation_and_seal(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation()
+        original = self.runner._v280_publications_locked
+        def reject(source, db, **kwargs):
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seal_succession").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seal_history").fetchone(), (2,))
+            self.assertIs(original(source, db, **kwargs), True)
+            return False
+        with patch.object(self.runner, "_v280_publications_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_competing_rotations_commit_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.assertIs(self.seal(), True)
+        self.prepare_rotation()
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertEqual(len(self.snapshot()[4]), 1)
+        self.assertIs(self.verify(), True)
+
+    def test_succession_evidence_immutable_and_old_copy_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.custody.journal).with_name("v282-preseal.sqlite"))
+        with closing(sqlite3.connect(self.custody.journal)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(journal=restored), False)
+        self.prepare_rotation()
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.custody.journal)) as db:
+            for table, field in (("seal_succession_root", "digest"),
+                                 ("seal_succession", "evidence")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+    def test_migration_postcheck_failure_rolls_back_catalog(self):
+        before = self.custody.snapshot()
+        with patch.object(self.runner, "_v280_publications_locked", return_value=False):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.custody.verify(), True)
+        self.assertIs(self.seal(), True)
+
+
+
+class IndependentSuccessionCheckpointV283Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.atomic = AtomicExternalWitnessRotationV282Tests()
+        self.atomic.setUp()
+        self.addCleanup(self.atomic.doCleanups)
+        self.runner = self.atomic.runner
+        self.rotation = self.atomic.rotation
+        self.raw = self.atomic.fixture.raw
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.pins = self.rotation.pins(self.keys)
+        self.origin = hashlib.sha256(b"synthetic independent checkpoint origin").digest()
+        self.context = self.runner.v283_attestation_context(
+            self.rotation.context, self.atomic.custody.root,
+            self.rotation.initial_digest, self.pins)
+        self.assertIs(self.atomic.seal(), True)
+        self.first = self.record(self.atomic.custody.head(), 1,
+                                 self.rotation.initial_digest, (), self.origin)
+        self.primary = (self.first,)
+        self.tip = self.digest(self.first)
+
+    def record(self, head, epoch, roster, transitions, predecessor, evidence=None):
+        if evidence is None:
+            evidence = self.runner.v283_evidence_digest(self.rotation.initial_digest, transitions)
+        message = self.runner.v283_checkpoint_message(
+            self.context, head, epoch, roster, evidence, predecessor)
+        return (head, epoch, roster, evidence, predecessor,
+                tuple(self.raw(k) for k in self.keys), tuple(k.sign(message) for k in self.keys))
+
+    def digest(self, record):
+        return self.runner.v283_checkpoint_digest(
+            self.runner.v283_checkpoint_message(self.context, *record[:5]),
+            record[5], record[6])
+
+    def audit(self, **changes):
+        args = self.atomic.common()
+        args.update(attestation_pins=self.pins, attestation_origin=self.origin,
+                    expected_attestation_digest=self.tip, primary_view=self.primary,
+                    observed_view=self.primary)
+        args.update(changes)
+        return self.runner.audit_v283_succession_checkpoints(**args)
+
+    def rotate(self):
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), True)
+        second = self.record(self.atomic.custody.head(), 2, self.rotation.final_digest,
+                             self.rotation.transitions, self.tip)
+        self.primary += (second,)
+        self.tip = self.digest(second)
+
+    def test_exact_checkpoint_history_before_and_after_rotation(self):
+        before = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.rotate()
+        before = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), before)
+
+    def test_authentic_historical_split_view_is_quarantined(self):
+        self.rotate()
+        first = self.primary[0]
+        head = first[0][:4] + (hashlib.sha256(b"conflicting seal").digest(),)
+        alternate = self.record(head, 1, self.rotation.initial_digest, (), self.origin)
+        second = self.record(self.primary[1][0], 2, self.rotation.final_digest,
+                             self.rotation.transitions, self.digest(alternate))
+        self.assertEqual(self.audit(observed_view=(alternate, second)), "QUARANTINE")
+        self.assertEqual(self.audit(), "VERIFIED")
+
+    def test_bad_signature_or_missing_view_is_denied_not_quarantined(self):
+        bad = self.first[:6] + ((bytes(64), self.first[6][1]),)
+        self.assertEqual(self.audit(observed_view=(bad,)), "DENY")
+        self.assertEqual(self.audit(observed_view=()), "DENY")
+        self.assertEqual(self.audit(expected_attestation_digest=bytes(32)), "DENY")
+        self.assertEqual(self.audit(attestation_origin=bytes(32)), "DENY")
+
+    def test_signed_false_succession_evidence_is_denied_against_storage(self):
+        self.rotate()
+        second = self.record(self.primary[1][0], 2, self.rotation.final_digest,
+                             self.rotation.transitions, self.digest(self.first),
+                             evidence=bytes(32))
+        false_view = (self.first, second)
+        self.assertEqual(self.audit(primary_view=false_view, observed_view=false_view,
+                                    expected_attestation_digest=self.digest(second)), "DENY")
+
+    def test_stale_prefix_and_downgrade_denied(self):
+        self.rotate()
+        self.assertEqual(self.audit(observed_view=(self.first,)), "DENY")
+        self.assertEqual(self.audit(minimum_protocol_version=278), "DENY")
+        self.assertEqual(self.audit(minimum_seal_sequence=3), "DENY")
+        self.assertEqual(self.audit(), "VERIFIED")
+
+    def test_external_checkpoint_keys_must_be_separate(self):
+        self.keys = self.rotation.old
+        self.pins = self.rotation.pins(self.keys)
+        self.context = self.runner.v283_attestation_context(
+            self.rotation.context, self.atomic.custody.root,
+            self.rotation.initial_digest, self.pins)
+        first = self.record(self.atomic.custody.head(), 1, self.rotation.initial_digest,
+                            (), self.origin)
+        self.assertEqual(self.audit(attestation_pins=self.pins, primary_view=(first,),
+                                    observed_view=(first,),
+                                    expected_attestation_digest=self.digest(first)), "DENY")
+
+
+
+class DurableConstitutionalQuarantineV284Tests(unittest.TestCase):
+    def setUp(self):
+        self.attest = IndependentSuccessionCheckpointV283Tests()
+        self.attest.setUp()
+        self.addCleanup(self.attest.doCleanups)
+        self.atomic = self.attest.atomic
+        self.runner = self.attest.runner
+        self.journal = self.atomic.custody.journal
+
+    def common(self, **changes):
+        args = self.atomic.common()
+        args.update(quarantine_pins=self.attest.pins,
+                    quarantine_origin=self.attest.origin)
+        args.update(changes)
+        return args
+
+    def seal(self, **changes):
+        return self.runner.seal_v284_quarantine_journal(**self.common(**changes))
+
+    def verify(self, **changes):
+        return self.runner.verify_v284_clear_journal(**self.common(**changes))
+
+    def append(self, **changes):
+        args = self.common(previous_seal_head=self.atomic.custody.previous,
+                    previous_roster_digest=self.atomic.prior_roster,
+                    seal_keys=self.atomic.fixture.seal["seal_keys"],
+                    seal_signatures=self.atomic.fixture.seal["seal_signatures"])
+        args.update(changes)
+        return self.runner.append_v284_external_seal(**args)
+
+    def evidence_args(self, **changes):
+        args = dict(journal=self.journal, context=self.attest.context,
+                    seal_root=self.atomic.custody.root,
+                    attestation_origin=self.attest.origin, attestation_pins=self.attest.pins)
+        args.update(changes)
+        return args
+
+    def alternate(self):
+        first = self.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"v284 conflicting seal").digest(),)
+        return self.attest.record(head, 1, self.attest.rotation.initial_digest,
+                                  (), self.attest.origin)
+
+    def record(self, **changes):
+        args = self.evidence_args(primary_view=(self.attest.first,),
+                                  observed_view=(self.alternate(),))
+        args.update(changes)
+        return self.runner.record_v284_signed_conflict(**args)
+
+    def audit(self, **changes):
+        return self.runner.audit_v284_conflict_register(**self.evidence_args(**changes))
+
+    def test_migration_clear_and_legacy_writer_denied(self):
+        before = self.atomic.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.audit(), ())
+        self.assertIs(self.seal(), False)
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), False)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.audit(), ())
+
+    def test_signed_conflict_is_durable_and_blocks_rotation(self):
+        self.assertIs(self.seal(), True)
+        before = self.atomic.snapshot()
+        digests = self.record()
+        self.assertIsInstance(digests, tuple)
+        self.assertEqual(len(digests), 1)
+        self.assertEqual(self.audit(), digests)
+        self.assertIs(self.verify(), False)
+        self.atomic.prepare_rotation()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertEqual(self.audit(), digests)
+
+    def test_reversed_observation_is_idempotent(self):
+        self.assertIs(self.seal(), True)
+        first = self.record()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(self.record(primary_view=(self.alternate(),),
+                                     observed_view=(self.attest.first,)), first)
+        self.assertEqual(self.audit(), first)
+
+    def test_invalid_or_nonconflicting_evidence_does_not_latch(self):
+        self.assertIs(self.seal(), True)
+        bad = self.alternate()
+        bad = bad[:6] + ((bytes(64), bad[6][1]),)
+        self.assertIsNone(self.record(observed_view=(bad,)))
+        self.assertIsNone(self.record(observed_view=(self.attest.first,)))
+        self.assertIsNone(self.record(context=bytes(32)))
+        self.assertEqual(self.audit(), ())
+        self.assertIs(self.verify(), True)
+
+    def test_conflict_and_policy_cannot_be_updated_or_deleted(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        digests = self.record()
+        with closing(sqlite3.connect(self.journal)) as db:
+            for table, field in (("seal_conflict", "evidence"),
+                                 ("seal_quarantine_root", "origin")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE seal_head SET sequence=sequence")
+            db.rollback()
+        self.assertEqual(self.audit(), digests)
+
+    def test_migration_failure_leaves_original_catalog(self):
+        before = self.atomic.snapshot()
+        with patch.object(self.runner, "_v280_publications_locked", return_value=False):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertIs(self.atomic.verify(), True)
+        self.assertIsNone(self.audit())
+        self.assertIs(self.seal(), True)
+
+    def test_quarantine_policy_requires_independent_pins_and_exact_origin(self):
+        self.assertIs(self.seal(quarantine_pins=self.attest.rotation.initial_pins), False)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(quarantine_origin=bytes(32)), False)
+        self.assertIsNone(self.audit(attestation_origin=bytes(32)))
+        self.assertIs(self.verify(), True)
+
+
+
+class ConstitutionalRecoveryTribunalV285Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.quarantine = DurableConstitutionalQuarantineV284Tests()
+        self.quarantine.setUp()
+        self.addCleanup(self.quarantine.doCleanups)
+        self.runner = self.quarantine.runner
+        self.raw = self.quarantine.attest.raw
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.context = hashlib.sha256(b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" +
+            self.quarantine.attest.context + self.quarantine.attest.origin).digest()
+        self.predecessor = hashlib.sha256(b"synthetic recovery origin").digest()
+        self.plan = hashlib.sha256(b"synthetic recovery plan").digest()
+        self.assertIs(self.quarantine.seal(), True)
+        self.conflicts = self.quarantine.record()
+        self.assertEqual(len(self.conflicts), 1)
+        self.receipt = self.signed_decision()
+
+    def signed_decision(self, *, keys=None, conflicts=None, decision="RECOMMEND_RECOVERY",
+                        plan=None, sequence=1, predecessor=None, head=None, roster=None):
+        keys = self.keys if keys is None else keys
+        keys = tuple(sorted(keys, key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        public = tuple(self.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in public)
+        conflicts = self.conflicts if conflicts is None else conflicts
+        plan = self.plan if plan is None else plan
+        predecessor = self.predecessor if predecessor is None else predecessor
+        a = self.quarantine.common()
+        head = a["expected_seal_head"] if head is None else head
+        roster = a["external_final_roster_digest"] if roster is None else roster
+        message = self.runner.v285_recovery_message(
+            self.context, head, roster, conflicts, decision, plan, sequence, predecessor, pins)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(tribunal_pins=pins, tribunal_keys=public, tribunal_signatures=signatures,
+                    conflict_digests=conflicts, decision=decision, plan_digest=plan,
+                    decision_sequence=sequence, minimum_decision_sequence=sequence,
+                    previous_decision_digest=predecessor,
+                    expected_decision_digest=self.runner.v285_recovery_digest(
+                        message, public, signatures))
+
+    def verify(self, **changes):
+        args = self.quarantine.common()
+        args.update(self.receipt)
+        args.update(changes)
+        return self.runner.verify_v285_recovery_decision(**args)
+
+    def test_signed_recommendation_is_read_only_and_never_releases_quarantine(self):
+        before = self.quarantine.atomic.snapshot()
+        self.assertEqual(self.verify(), "RECOMMEND_RECOVERY")
+        self.assertEqual(self.quarantine.audit(), self.conflicts)
+        self.assertEqual(self.quarantine.atomic.snapshot(), before)
+        self.assertIs(self.quarantine.verify(), False)
+        self.quarantine.atomic.prepare_rotation()
+        self.assertIs(self.quarantine.append(), False)
+        self.assertEqual(self.quarantine.atomic.snapshot(), before)
+
+    def test_signed_keep_quarantine_decision(self):
+        self.assertEqual(self.verify(**self.signed_decision(decision="KEEP_QUARANTINE")),
+                         "KEEP_QUARANTINE")
+        self.assertIs(self.quarantine.verify(), False)
+
+    def test_both_signatures_and_external_digest_required(self):
+        for index in range(2):
+            bad = list(self.receipt["tribunal_signatures"])
+            bad[index] = bytes(64)
+            with self.subTest(index=index):
+                self.assertEqual(self.verify(tribunal_signatures=tuple(bad)), "DENY")
+        for field in ("expected_decision_digest", "previous_decision_digest",
+                      "plan_digest", "quarantine_origin"):
+            with self.subTest(field=field):
+                self.assertEqual(self.verify(**{field: bytes(32)}), "DENY")
+
+    def test_historical_and_attestation_keys_cannot_act_as_tribunal(self):
+        for keys in (self.quarantine.attest.rotation.old, self.quarantine.attest.keys):
+            with self.subTest(keys=keys):
+                self.assertEqual(self.verify(**self.signed_decision(keys=keys)), "DENY")
+
+    def test_incomplete_or_wrong_conflict_set_rejected_even_when_signed(self):
+        self.assertEqual(self.verify(**self.signed_decision(conflicts=(bytes(32),))), "DENY")
+        first = self.quarantine.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"second v285 conflict").digest(),)
+        alternate = self.quarantine.attest.record(
+            head, 1, self.quarantine.attest.rotation.initial_digest, (),
+            self.quarantine.attest.origin)
+        current = self.quarantine.record(observed_view=(alternate,))
+        self.assertEqual(len(current), 2)
+        self.assertEqual(self.verify(), "DENY")
+        self.assertEqual(self.verify(**self.signed_decision(conflicts=current)),
+                         "RECOMMEND_RECOVERY")
+
+    def test_decision_sequence_and_conflicting_signed_recommendation(self):
+        self.assertEqual(self.verify(minimum_decision_sequence=2), "DENY")
+        self.assertEqual(self.verify(decision_sequence=True), "DENY")
+        alternate = self.signed_decision(plan=hashlib.sha256(b"alternate plan").digest())
+        self.assertEqual(self.verify(**alternate), "RECOMMEND_RECOVERY")
+        alternate["expected_decision_digest"] = self.receipt["expected_decision_digest"]
+        self.assertEqual(self.verify(**alternate), "DENY")
+
+    def test_signed_wrong_head_or_roster_is_denied(self):
+        a = self.quarantine.common()
+        head = a["expected_seal_head"][:4] + (bytes(32),)
+        receipt = self.signed_decision(head=head)
+        self.assertEqual(self.verify(expected_seal_head=head, **receipt), "DENY")
+        self.assertEqual(self.verify(**self.signed_decision(roster=bytes(32))), "DENY")
+
+
+
+class DurableRecoveryDecisionLedgerV286Tests(unittest.TestCase):
+    def setUp(self):
+        self.tribunal = ConstitutionalRecoveryTribunalV285Tests()
+        self.tribunal.setUp()
+        self.addCleanup(self.tribunal.doCleanups)
+        self.runner = self.tribunal.runner
+        self.path = str(Path(self.tribunal.quarantine.journal).with_name("v286-recovery.sqlite"))
+        self.origin = self.tribunal.predecessor
+        self.previous = (0, self.origin)
+        self.assertIs(self.initialize(), True)
+
+    def initialize(self):
+        a = self.tribunal.quarantine.common()
+        return self.runner.initialize_v286_recovery_journal(
+            self.path, recovery_context=self.tribunal.context,
+            seal_head=a["expected_seal_head"], roster_digest=a["external_final_roster_digest"],
+            tribunal_pins=self.tribunal.receipt["tribunal_pins"], decision_origin=self.origin)
+
+    def head(self):
+        r = self.tribunal.receipt
+        return (r["decision_sequence"], r["expected_decision_digest"])
+
+    def common(self, **changes):
+        a = self.tribunal.quarantine.common()
+        a.update(self.tribunal.receipt)
+        a.update(recovery=self.path, decision_origin=self.origin)
+        a.update(changes)
+        return a
+
+    def append(self, **changes):
+        a = self.common(previous_recovery_head=self.previous)
+        a.update(changes)
+        return self.runner.append_v286_recovery_decision(**a)
+
+    def verify(self, **changes):
+        return self.runner.verify_v286_recovery_journal(**self.common(**changes))
+
+    def advance(self, **changes):
+        self.previous = self.head()
+        self.tribunal.receipt = self.tribunal.signed_decision(
+            sequence=self.previous[0]+1, predecessor=self.previous[1], **changes)
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("recovery_root", "recovery_head", "recovery_history"))
+
+    def test_three_decisions_preserve_history_and_quarantine(self):
+        self.assertIs(self.verify(), False)
+        for i in range(3):
+            before = self.snapshot()
+            self.assertIs(self.append(), True)
+            self.assertIs(self.verify(), True)
+            after = self.snapshot()
+            self.assertEqual(after[0], before[0])
+            self.assertEqual(after[2][:-1], before[2])
+            self.assertEqual(len(after[2]), i+1)
+            self.assertIs(self.tribunal.quarantine.verify(), False)
+            if i < 2:
+                self.advance(decision="KEEP_QUARANTINE")
+        self.assertIs(self.initialize(), False)
+
+    def test_replay_conflicting_predecessor_and_signature_denied(self):
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        self.assertIs(self.append(), False)
+        self.advance()
+        valid = self.tribunal.receipt
+        self.tribunal.receipt = self.tribunal.signed_decision(sequence=2, predecessor=bytes(32))
+        self.assertIs(self.append(), False)
+        self.tribunal.receipt = valid
+        signatures = valid["tribunal_signatures"]
+        self.assertIs(self.append(tribunal_signatures=(bytes(64), signatures[1])), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_new_conflict_invalidates_old_advice_until_new_decision(self):
+        self.assertIs(self.append(), True)
+        q = self.tribunal.quarantine
+        first = q.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"v286 second conflict").digest(),)
+        alternate = q.attest.record(head, 1, q.attest.rotation.initial_digest, (), q.attest.origin)
+        current = q.record(observed_view=(alternate,))
+        self.assertEqual(len(current), 2)
+        self.assertIs(self.verify(), False)
+        self.advance(conflicts=current)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(q.audit(), current)
+
+    def test_failed_post_audit_rolls_back_history_and_head(self):
+        original = self.runner._v286_audit_locked
+        before = self.snapshot()
+        def reject(db, **kwargs):
+            if kwargs["exact"]:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM recovery_history").fetchone(), (1,))
+                self.assertIs(original(db, **kwargs), True)
+                return False
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v286_audit_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_concurrent_append_only_one_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertIs(self.verify(), True)
+
+    def test_old_copy_and_same_database_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        restored = str(Path(self.path).with_name("v286-restored.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.advance()
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(recovery=restored), False)
+        self.assertIs(self.verify(recovery=self.tribunal.quarantine.journal), False)
+        self.assertIs(self.verify(minimum_decision_sequence=3), False)
+        self.assertIs(self.verify(), True)
+
+    def test_immutable_recovery_evidence(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.path)) as db:
+            for table, field in (("recovery_root", "origin"), ("recovery_history", "digest")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+
+
+class CrossLedgerRecoveryBarrierV287Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = DurableRecoveryDecisionLedgerV286Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.assertIs(self.fixture.append(), True)
+
+    def seal(self, **changes):
+        return self.runner.seal_v287_recovery_barrier(**self.fixture.common(**changes))
+
+    def verify(self, **changes):
+        return self.runner.verify_v287_recovery_barrier(**self.fixture.common(**changes))
+
+    def append(self, **changes):
+        a = self.fixture.common(previous_recovery_head=self.fixture.previous)
+        a.update(changes)
+        return self.runner.append_v287_recovery_decision(**a)
+
+    def test_seal_preserves_history_and_rejects_legacy_writer(self):
+        before = self.fixture.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.fixture.advance()
+        self.assertIs(self.fixture.append(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_both_source_writers_blocked_through_post_audit(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        self.fixture.advance()
+        a = self.fixture.common()
+        paths = (a["journal"], a["ledger"])
+        original = self.runner._v286_audit_locked
+        checks = []
+        def check(db, **kwargs):
+            if kwargs["exact"]:
+                self.assertTrue(db.in_transaction)
+                for path in paths:
+                    with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            other.execute("BEGIN IMMEDIATE")
+                    checks.append(path)
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v286_audit_locked", side_effect=check):
+            self.assertIs(self.append(), True)
+        self.assertEqual(checks, list(paths))
+        for path in paths:
+            with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+        self.assertIs(self.verify(), True)
+
+    def test_source_lock_failure_cannot_append_and_releases_first_lock(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        self.fixture.advance()
+        before = self.fixture.snapshot()
+        a = self.fixture.common()
+        with closing(sqlite3.connect(a["ledger"], isolation_level=None)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            self.assertIs(self.append(), False)
+            self.assertEqual(self.fixture.snapshot(), before)
+            with closing(sqlite3.connect(a["journal"], timeout=0, isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            blocker.rollback()
+        self.assertIs(self.append(), True)
+
+    def test_new_conflict_requires_updated_recovery_decision(self):
+        self.assertIs(self.seal(), True)
+        self.fixture.advance()
+        q = self.fixture.tribunal.quarantine
+        first = q.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"v287 conflict").digest(),)
+        alternate = q.attest.record(head, 1, q.attest.rotation.initial_digest, (), q.attest.origin)
+        current = q.record(observed_view=(alternate,))
+        self.assertEqual(len(current), 2)
+        before = self.fixture.snapshot()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.fixture.tribunal.receipt = self.fixture.tribunal.signed_decision(
+            sequence=self.fixture.previous[0]+1, predecessor=self.fixture.previous[1],
+            conflicts=current)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertIs(q.verify(), False)
+
+    def test_migration_postcheck_failure_rolls_back_schema(self):
+        before = self.fixture.snapshot()
+        original = self.runner._v286_audit_locked
+        def reject(db, **kwargs):
+            if kwargs.get("barrier"):
+                self.assertTrue(db.in_transaction)
+                return False
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v286_audit_locked", side_effect=reject):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.fixture.verify(), True)
+        self.assertIs(self.seal(), True)
+
+    def test_barrier_marker_immutable_and_old_copy_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.fixture.path).with_name("v287-preseal.sqlite"))
+        with closing(sqlite3.connect(self.fixture.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(recovery=restored), False)
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            for sql in ("UPDATE recovery_barrier SET digest=digest",
+                        "DELETE FROM recovery_barrier",
+                        "INSERT OR REPLACE INTO recovery_barrier SELECT * FROM recovery_barrier"):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                    db.rollback()
+        self.assertIs(self.verify(), True)
+
+
+
+class IndependentTribunalSuccessionV288Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.barrier = CrossLedgerRecoveryBarrierV287Tests()
+        self.barrier.setUp()
+        self.addCleanup(self.barrier.doCleanups)
+        self.fixture = self.barrier.fixture
+        self.tribunal = self.fixture.tribunal
+        self.runner = self.fixture.runner
+        self.raw = self.tribunal.raw
+        self.old = self.tribunal.keys
+        self.new = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.initial_pins = self.pins(self.old)
+        self.assertIs(self.barrier.seal(), True)
+        a = self.fixture.common()
+        self.context = self.runner.v288_tribunal_succession_context(
+            self.tribunal.context, a["expected_seal_head"], a["external_final_roster_digest"],
+            self.initial_pins, self.fixture.origin)
+        self.initial_digest = self.runner.v281_external_roster_digest(
+            self.context, 1, self.initial_pins, bytes(32), 1, self.fixture.origin)
+        self.transitions = ()
+        self.final_digest = self.initial_digest
+
+    def pins(self, keys):
+        return tuple(hashlib.sha256(self.raw(k)).digest() for k in keys)
+
+    def transition(self, old, new, epoch, previous, sequence, predecessor):
+        digest = self.runner.v281_external_roster_digest(
+            self.context, epoch, self.pins(new), previous, sequence, predecessor)
+        message = self.runner.v281_external_succession_message(
+            self.context, epoch-1, previous, digest)
+        return (self.pins(new), sequence, predecessor,
+                tuple(self.raw(k) for k in old), tuple(k.sign(message) for k in old),
+                tuple(self.raw(k) for k in new), tuple(k.sign(message) for k in new)), digest
+
+    def roster(self, **changes):
+        a = dict(context=self.context, seal_head=self.fixture.common()["expected_seal_head"],
+                 decision_origin=self.fixture.origin, initial_pins=self.initial_pins,
+                 initial_roster_digest=self.initial_digest, transitions=self.transitions,
+                 forbidden_pins=(), minimum_epoch=1, minimum_roster_digest=self.initial_digest,
+                 final_epoch=len(self.transitions)+1, final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v288_tribunal_succession(**a)
+
+    def verify(self, **changes):
+        a = self.fixture.common(
+            tribunal_initial_pins=self.initial_pins,
+            tribunal_initial_roster_digest=self.initial_digest,
+            tribunal_transitions=self.transitions,
+            tribunal_minimum_epoch=len(self.transitions)+1,
+            tribunal_minimum_roster_digest=self.final_digest,
+            tribunal_final_epoch=len(self.transitions)+1,
+            tribunal_final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v288_recovery_authority(**a)
+
+    def rotate(self, *, keys=None, predecessor=None, effective_sequence=2):
+        import sqlite3
+        from contextlib import closing
+        previous = self.fixture.head()
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+            effective_sequence, previous[1] if predecessor is None else predecessor)
+        self.transitions, self.final_digest = (t,), d
+        self.fixture.advance(keys=self.new if keys is None else keys)
+        r = self.tribunal.receipt
+        head = self.fixture.head()
+        # Synthetic historical evidence import; v288 has no rotating writer.
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            with db:
+                db.execute("INSERT INTO recovery_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*head, previous[1], b"".join(r["conflict_digests"]),
+                     r["decision"], r["plan_digest"], *r["tribunal_keys"],
+                     *r["tribunal_signatures"]))
+                db.execute("UPDATE recovery_head SET sequence=?,digest=? WHERE singleton=1", head)
+
+    def test_initial_authority_and_independent_anchors(self):
+        before = self.fixture.snapshot()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.verify(tribunal_initial_roster_digest=bytes(32)), False)
+        self.assertIs(self.verify(tribunal_final_roster_digest=bytes(32)), False)
+
+    def test_valid_rotation_preserves_history_and_quarantine(self):
+        before = self.fixture.snapshot()
+        self.rotate()
+        after = self.fixture.snapshot()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.snapshot(), after)
+        self.assertEqual(after[2][0], before[2][0])
+        self.assertIs(self.barrier.verify(), False)
+        self.assertIs(self.tribunal.quarantine.verify(), False)
+
+    def test_retired_keys_cannot_issue_new_recovery_decisions(self):
+        self.rotate(keys=self.old)
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+
+    def test_wrong_predecessor_and_future_activation_rejected(self):
+        self.rotate(predecessor=bytes(32))
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+                               3, self.fixture.previous[1])
+        self.assertIs(self.verify(tribunal_transitions=(t,),
+            tribunal_minimum_roster_digest=d, tribunal_final_roster_digest=d), False)
+
+    def test_four_signatures_minimum_epoch_and_context_binding(self):
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+                               2, self.fixture.head()[1])
+        self.transitions, self.final_digest = (t,), d
+        self.assertIsNotNone(self.roster())
+        for field in (4, 6):
+            for index in range(2):
+                bad = list(t)
+                signatures = list(bad[field])
+                signatures[index] = bytes(64)
+                bad[field] = tuple(signatures)
+                with self.subTest(field=field, index=index):
+                    self.assertIsNone(self.roster(transitions=(tuple(bad),)))
+        self.assertIsNone(self.roster(minimum_epoch=2))
+        self.assertIsNone(self.roster(context=bytes(32)))
+        self.assertIsNone(self.roster(forbidden_pins=(self.pins(self.new)[0],)))
+
+    def test_permanent_revocation_prevents_return(self):
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+                               2, self.fixture.head()[1])
+        reverse, final = self.transition(self.new, self.old, 3, d, 3,
+                                         hashlib.sha256(b"next recovery").digest())
+        self.transitions, self.final_digest = (t, reverse), final
+        self.assertIsNone(self.roster())
+
+    def test_historical_attestation_keys_cannot_become_tribunal(self):
+        self.new = self.tribunal.quarantine.attest.keys
+        self.rotate()
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+
+
+
+class AtomicTribunalRotationV289Tests(unittest.TestCase):
+    def setUp(self):
+        self.authority = IndependentTribunalSuccessionV288Tests()
+        self.authority.setUp()
+        self.addCleanup(self.authority.doCleanups)
+        self.fixture = self.authority.fixture
+        self.runner = self.authority.runner
+
+    def common(self):
+        a = self.authority
+        return self.fixture.common(
+            tribunal_initial_pins=a.initial_pins,
+            tribunal_initial_roster_digest=a.initial_digest,
+            tribunal_transitions=a.transitions,
+            tribunal_minimum_epoch=len(a.transitions)+1,
+            tribunal_minimum_roster_digest=a.final_digest,
+            tribunal_final_epoch=len(a.transitions)+1,
+            tribunal_final_roster_digest=a.final_digest)
+
+    def seal(self, **changes):
+        a = self.common()
+        a.update(changes)
+        return self.runner.seal_v289_tribunal_journal(**a)
+
+    def verify(self, **changes):
+        a = self.common()
+        a.update(changes)
+        return self.runner.verify_v289_tribunal_journal(**a)
+
+    def append(self, **changes):
+        a = self.common()
+        a.update(previous_recovery_head=self.fixture.previous,
+                 previous_tribunal_roster_digest=self.prior_roster)
+        a.update(changes)
+        return self.runner.append_v289_recovery_decision(**a)
+
+    def prepare_rotation(self, *, retired=False):
+        a = self.authority
+        self.prior_roster = a.final_digest
+        t, d = a.transition(a.old, a.new, 2, a.initial_digest, 2, self.fixture.head()[1])
+        a.transitions, a.final_digest = (t,), d
+        self.fixture.advance(keys=a.old if retired else a.new)
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("recovery_root", "recovery_head", "recovery_history",
+                                       "recovery_barrier", "tribunal_succession_root",
+                                       "tribunal_succession"))
+
+    def test_migration_rotation_and_following_decision(self):
+        before = self.fixture.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.prepare_rotation()
+        self.assertIs(self.authority.barrier.append(), False)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        rotated = self.snapshot()
+        self.assertEqual(rotated[2][0], before[2][0])
+        self.assertEqual(len(rotated[5]), 1)
+        self.prior_roster = self.authority.final_digest
+        self.fixture.advance(keys=self.authority.new, decision="KEEP_QUARANTINE")
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.snapshot()[5], rotated[5])
+        self.assertIs(self.fixture.tribunal.quarantine.verify(), False)
+
+    def test_retired_signers_and_wrong_prior_anchor_rejected(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation(retired=True)
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.fixture.tribunal.receipt = self.fixture.tribunal.signed_decision(
+            keys=self.authority.new, sequence=2, predecessor=self.fixture.previous[1])
+        self.assertIs(self.append(previous_tribunal_roster_digest=bytes(32)), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_post_audit_failure_rolls_back_both_evidence_and_decision(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation()
+        original = self.runner._v289_evidence_locked
+        def reject(db, initial_digest, transitions):
+            if transitions:
+                self.assertTrue(db.in_transaction)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM tribunal_succession").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM recovery_history").fetchone(), (2,))
+                self.assertIs(original(db, initial_digest, transitions), True)
+                return False
+            return original(db, initial_digest, transitions)
+        with patch.object(self.runner, "_v289_evidence_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_competing_rotations_commit_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.assertIs(self.seal(), True)
+        self.prepare_rotation()
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertEqual(len(self.snapshot()[5]), 1)
+        self.assertIs(self.verify(), True)
+
+    def test_source_writers_remain_reserved_during_rotation(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.seal(), True)
+        self.prepare_rotation()
+        original = self.runner._v289_evidence_locked
+        checked = []
+        def check(db, initial_digest, transitions):
+            if transitions:
+                for path in (self.common()["journal"], self.common()["ledger"]):
+                    with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            other.execute("BEGIN IMMEDIATE")
+                    checked.append(path)
+            return original(db, initial_digest, transitions)
+        with patch.object(self.runner, "_v289_evidence_locked", side_effect=check):
+            self.assertIs(self.append(), True)
+        self.assertEqual(len(checked), 2)
+        self.assertIs(self.verify(), True)
+
+    def test_immutable_successions_and_old_snapshot_denied(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.fixture.path).with_name("v289-preseal.sqlite"))
+        with closing(sqlite3.connect(self.fixture.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(recovery=restored), False)
+        self.prepare_rotation()
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            for table, field in (("tribunal_succession_root", "digest"),
+                                 ("tribunal_succession", "evidence")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+    def test_failed_migration_rolls_back_catalog(self):
+        before = self.fixture.snapshot()
+        with patch.object(self.runner, "_v289_evidence_locked", return_value=False):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.authority.verify(), True)
+        self.assertIs(self.seal(), True)
+
+
+
+class IndependentRecoveryAuthorityCheckpointV290Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.atomic = AtomicTribunalRotationV289Tests()
+        self.atomic.setUp()
+        self.addCleanup(self.atomic.doCleanups)
+        self.runner = self.atomic.runner
+        self.authority = self.atomic.authority
+        self.fixture = self.atomic.fixture
+        self.raw = self.authority.raw
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.pins = self.authority.pins(self.keys)
+        self.origin = hashlib.sha256(b"synthetic recovery authority checkpoint origin").digest()
+        self.context = self.runner.v290_checkpoint_context(
+            self.authority.context, self.pins, self.origin)
+        self.assertIs(self.atomic.seal(), True)
+        self.first = self.record(self.fixture.head(), 1, self.authority.initial_digest,
+                                 (), self.origin)
+        self.primary = (self.first,)
+        self.tip = self.digest(self.first)
+
+    def record(self, head, epoch, roster, transitions, predecessor, evidence=None):
+        if evidence is None:
+            evidence = self.runner.v290_evidence_digest(self.authority.initial_digest, transitions)
+        message = self.runner.v290_checkpoint_message(
+            self.context, head, epoch, roster, evidence, predecessor)
+        return (head, epoch, roster, evidence, predecessor,
+                tuple(self.raw(k) for k in self.keys), tuple(k.sign(message) for k in self.keys))
+
+    def digest(self, record):
+        return self.runner.v290_checkpoint_digest(
+            self.runner.v290_checkpoint_message(self.context, *record[:5]),
+            record[5], record[6])
+
+    def audit(self, **changes):
+        args = self.atomic.common()
+        args.update(checkpoint_pins=self.pins, checkpoint_origin=self.origin,
+                    expected_checkpoint_digest=self.tip, primary_checkpoints=self.primary,
+                    observed_checkpoints=self.primary)
+        args.update(changes)
+        return self.runner.audit_v290_recovery_checkpoints(**args)
+
+    def rotate(self):
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), True)
+        second = self.record(self.fixture.head(), 2, self.authority.final_digest,
+                             self.authority.transitions, self.tip)
+        self.primary += (second,)
+        self.tip = self.digest(second)
+
+    def test_verified_history_before_and_after_rotation_is_read_only(self):
+        before = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.rotate()
+        after = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), after)
+        self.assertIs(self.fixture.tribunal.quarantine.verify(), False)
+
+    def test_authenticated_historical_split_view(self):
+        self.rotate()
+        alternate = self.record((1, hashlib.sha256(b"conflicting recovery").digest()),
+                                1, self.authority.initial_digest, (), self.origin)
+        second = self.record(self.primary[1][0], 2, self.authority.final_digest,
+                             self.authority.transitions, self.digest(alternate))
+        self.assertEqual(self.audit(observed_checkpoints=(alternate, second)), "QUARANTINE")
+        self.assertEqual(self.audit(), "VERIFIED")
+
+    def test_invalid_signature_missing_or_stale_view_denied(self):
+        bad = self.first[:6] + ((bytes(64), self.first[6][1]),)
+        self.assertEqual(self.audit(observed_checkpoints=(bad,)), "DENY")
+        self.assertEqual(self.audit(observed_checkpoints=()), "DENY")
+        self.assertEqual(self.audit(expected_checkpoint_digest=bytes(32)), "DENY")
+        self.assertEqual(self.audit(checkpoint_origin=bytes(32)), "DENY")
+        self.rotate()
+        self.assertEqual(self.audit(observed_checkpoints=(self.first,)), "DENY")
+
+    def test_wrong_primary_even_when_signed_cannot_trigger_quarantine(self):
+        wrong = self.record((1, bytes(32)), 1, self.authority.initial_digest, (), self.origin)
+        self.assertEqual(self.audit(primary_checkpoints=(wrong,),
+                                    expected_checkpoint_digest=self.digest(wrong)), "DENY")
+
+    def test_signed_false_transition_evidence_denied(self):
+        self.rotate()
+        wrong = self.record(self.primary[1][0], 2, self.authority.final_digest,
+                            self.authority.transitions, self.digest(self.first),
+                            evidence=bytes(32))
+        self.assertEqual(self.audit(primary_checkpoints=(self.first, wrong),
+                                    observed_checkpoints=(self.first, wrong),
+                                    expected_checkpoint_digest=self.digest(wrong)), "DENY")
+
+    def test_checkpoint_keys_separate_from_historical_tribunal(self):
+        self.rotate()
+        self.keys = self.authority.old
+        self.pins = self.authority.pins(self.keys)
+        self.context = self.runner.v290_checkpoint_context(
+            self.authority.context, self.pins, self.origin)
+        first = self.record(self.primary[0][0], 1, self.authority.initial_digest, (), self.origin)
+        second = self.record(self.primary[1][0], 2, self.authority.final_digest,
+                             self.authority.transitions, self.digest(first))
+        self.assertEqual(self.audit(primary_checkpoints=(first, second),
+                                    observed_checkpoints=(first, second),
+                                    expected_checkpoint_digest=self.digest(second)), "DENY")
+
+    def test_all_three_writer_reservations_held_during_checkpoint_audit(self):
+        import sqlite3
+        from contextlib import closing
+        original = self.runner._v290_checkpoints_locked
+        paths = tuple(self.atomic.common()[k] for k in ("journal", "ledger", "recovery"))
+        checked = []
+        def check(db, **kwargs):
+            self.assertTrue(db.in_transaction)
+            for path in paths:
+                with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        other.execute("BEGIN IMMEDIATE")
+                checked.append(path)
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v290_checkpoints_locked", side_effect=check):
+            self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(checked, list(paths))
+
+
 if __name__ == "__main__":
     unittest.main()
