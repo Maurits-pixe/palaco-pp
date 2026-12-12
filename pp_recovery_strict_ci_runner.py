@@ -9607,6 +9607,198 @@ def verify_v285_recovery_decision(journal, ledger, *, registry, trusted_root,
         return "DENY"
 
 
+
+# v286: separate append-only recovery advice custody, not execution authority.
+_V286_SQL = (
+    "CREATE TABLE recovery_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, origin BLOB NOT NULL)",
+    "CREATE TABLE recovery_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), sequence INTEGER NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TABLE recovery_history (sequence INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, predecessor BLOB NOT NULL, conflicts BLOB NOT NULL, decision TEXT NOT NULL, plan BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, sig1 BLOB NOT NULL, sig2 BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable recovery'); END"
+    for table in ("recovery_root", "recovery_history") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable recovery'); END"
+    for table, predicate in (("recovery_root", "singleton=NEW.singleton"),
+                             ("recovery_history", "sequence=NEW.sequence OR digest=NEW.digest"))
+)
+
+
+def _v286_catalog(db):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V286_SQL]
+    expected.append(("index", "sqlite_autoindex_recovery_history_1", None))
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall())
+
+
+def _v286_anchor(anchor):
+    return (type(anchor) is tuple and len(anchor) == 2
+            and type(anchor[0]) is int and 0 <= anchor[0] <= 4096
+            and type(anchor[1]) is bytes and len(anchor[1]) == 32)
+
+
+def v286_recovery_context(context, seal_head, roster_digest, tribunal_pins):
+    # Reuse v285 canonical validation; never interpret this sentinel as advice.
+    message = v285_recovery_message(context, seal_head, roster_digest,
+        (bytes(32),), "KEEP_QUARANTINE", bytes(32), 1, bytes(32), tribunal_pins)
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-CUSTODY-CONTEXT:v286\x00" + message).digest()
+
+
+def initialize_v286_recovery_journal(recovery, *, recovery_context, seal_head,
+        roster_digest, tribunal_pins, decision_origin):
+    """Explicit local bootstrap from independent context and origin anchors."""
+    try:
+        if (type(recovery) is not str or not recovery or recovery == ":memory:"
+                or type(decision_origin) is not bytes or len(decision_origin) != 32):
+            return False
+        context = v286_recovery_context(recovery_context, seal_head, roster_digest,
+                                        tribunal_pins)
+        db = sqlite3.connect(Path(recovery).resolve().as_uri() + "?mode=rwc",
+                             uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V286_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.recovery_root VALUES (1,?,?)",
+                       (context, decision_origin))
+            db.execute("INSERT INTO main.recovery_head VALUES (1,0,?)", (decision_origin,))
+            if not _v286_catalog(db):
+                return False
+            db.commit()
+            return True
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def _v286_audit_locked(db, *, recovery_context, seal_head, roster_digest,
+        tribunal_pins, origin, head, current_conflicts, exact):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v286_anchor(head) or type(origin) is not bytes or len(origin) != 32
+            or not _v286_catalog(db)):
+        return False
+    context = v286_recovery_context(recovery_context, seal_head, roster_digest,
+                                    tribunal_pins)
+    if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
+            or db.execute("SELECT * FROM main.recovery_head LIMIT 2").fetchall() != [(1, *head)]):
+        return False
+    previous = (0, origin)
+    prior_conflicts = set()
+    for seq, digest, predecessor, packed, decision, plan, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.recovery_history ORDER BY sequence LIMIT 4097"):
+        if (not _v286_anchor((seq, digest)) or seq != previous[0]+1
+                or predecessor != previous[1] or type(packed) is not bytes
+                or not 32 <= len(packed) <= 512 or len(packed) % 32):
+            return False
+        conflicts = tuple(packed[i:i+32] for i in range(0, len(packed), 32))
+        if not prior_conflicts <= set(conflicts) <= set(current_conflicts):
+            return False
+        keys, signatures = (k1, k2), (s1, s2)
+        message = v285_recovery_message(recovery_context, seal_head, roster_digest,
+            conflicts, decision, plan, seq, predecessor, tribunal_pins)
+        if (v285_recovery_digest(message, keys, signatures) != digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != tribunal_pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        previous, prior_conflicts = (seq, digest), set(conflicts)
+    return previous == head and (not exact or prior_conflicts == set(current_conflicts))
+
+
+def _v286_run(recovery, journal, ledger, *, write, decision_origin,
+              previous_recovery_head=None, **anchors):
+    """Verify signed advice and append atomically in recovery custody only.
+
+    The quarantine and publication snapshots remain read-only. This is not a
+    distributed transaction: new conflicts can arrive after their verification.
+    A later audit requires the exact current conflict set and external tip.
+    """
+    try:
+        if type(recovery) is not str or not recovery or recovery == ":memory:":
+            return False
+        j, l = _v280_paths(journal, ledger)
+        path = Path(recovery).resolve(strict=True)
+        if path.samefile(j) or path.samefile(l):
+            return False
+        registry = anchors["registry"]
+        trusted_root = anchors["trusted_root"]
+        policy = _v278_policy_digest(registry, trusted_root, anchors["root_activation_digest"],
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        custody = _v280_context(registry, trusted_root, policy, anchors["external_initial_pins"])
+        qcontext = v283_attestation_context(custody, anchors["seal_root"],
+                    anchors["external_initial_roster_digest"], anchors["quarantine_pins"])
+        context = hashlib.sha256(
+                    b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" + qcontext +
+                    anchors["quarantine_origin"]).digest()
+        head = (anchors["decision_sequence"], anchors["expected_decision_digest"])
+        if not _v286_anchor(head) or head[0] < 1:
+            return False
+        common = dict(recovery_context=context, seal_head=anchors["expected_seal_head"],
+                      roster_digest=anchors["external_final_roster_digest"],
+                      tribunal_pins=anchors["tribunal_pins"], origin=decision_origin,
+                      current_conflicts=anchors["conflict_digests"])
+        mode = "rw" if write else "ro"
+        db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if write:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+                if (not _v286_anchor(previous_recovery_head)
+                        or head[0] != previous_recovery_head[0]+1
+                        or anchors["previous_decision_digest"] != previous_recovery_head[1]
+                        or not _v286_audit_locked(db, head=previous_recovery_head,
+                                                   exact=False, **common)):
+                    return False
+            else:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+            if verify_v285_recovery_decision(journal, ledger, **anchors) not in (
+                    "KEEP_QUARANTINE", "RECOMMEND_RECOVERY"):
+                return False
+            if write:
+                db.execute("INSERT INTO main.recovery_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*head, previous_recovery_head[1], b"".join(anchors["conflict_digests"]),
+                     anchors["decision"], anchors["plan_digest"],
+                     *anchors["tribunal_keys"], *anchors["tribunal_signatures"]))
+                result = db.execute("UPDATE main.recovery_head SET sequence=?,digest=? "
+                    "WHERE singleton=1 AND sequence=? AND digest=?", (*head, *previous_recovery_head))
+                if result.rowcount != 1:
+                    return False
+            if not _v286_audit_locked(db, head=head, exact=True, **common):
+                return False
+            if write:
+                db.commit()
+            return True
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def append_v286_recovery_decision(recovery, journal, ledger, **anchors):
+    """Durably append one signed recommendation; quarantine remains active."""
+    return _v286_run(recovery, journal, ledger, write=True, **anchors)
+
+
+def verify_v286_recovery_journal(recovery, journal, ledger, **anchors):
+    """Read-only replay against the independently supplied current advice receipt."""
+    return _v286_run(recovery, journal, ledger, write=False, **anchors)
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
