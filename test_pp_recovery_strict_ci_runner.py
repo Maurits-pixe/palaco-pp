@@ -19237,5 +19237,134 @@ class DurableExternalSealJournalV280Tests(unittest.TestCase):
         self.assertIs(self.verify(), True)
 
 
+
+class ExternalWitnessSuccessionV281Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.custody = DurableExternalSealJournalV280Tests()
+        self.custody.setUp()
+        self.addCleanup(self.custody.doCleanups)
+        self.runner = self.custody.runner
+        self.fixture = self.custody.fixture
+        self.old = self.fixture.keys
+        self.new = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                key=lambda k: hashlib.sha256(self.fixture.raw(k)).digest()))
+        self.initial_pins = self.pins(self.old)
+        a = self.custody.common()
+        self.context = self.runner._v280_context(
+            a["registry"], a["trusted_root"], self.custody.policy, self.initial_pins)
+        self.initial_digest = self.runner.v281_external_roster_digest(
+            self.context, 1, self.initial_pins, bytes(32),
+            self.custody.root[0]+1, self.custody.root[4])
+        self.assertIs(self.custody.append(), True)
+        self.first = self.custody.head()
+        self.transitions = ()
+        self.final_digest = self.initial_digest
+
+    def pins(self, keys):
+        return tuple(hashlib.sha256(self.fixture.raw(k)).digest() for k in keys)
+
+    def transition(self, old, new, epoch, previous_digest, sequence, predecessor):
+        digest = self.runner.v281_external_roster_digest(
+            self.context, epoch, self.pins(new), previous_digest, sequence, predecessor)
+        message = self.runner.v281_external_succession_message(
+            self.context, epoch-1, previous_digest, digest)
+        return (self.pins(new), sequence, predecessor,
+                tuple(self.fixture.raw(k) for k in old), tuple(k.sign(message) for k in old),
+                tuple(self.fixture.raw(k) for k in new), tuple(k.sign(message) for k in new)), digest
+
+    def roster(self, **changes):
+        a = dict(context=self.context, seal_root=self.custody.root,
+                 initial_pins=self.initial_pins, initial_roster_digest=self.initial_digest,
+                 transitions=self.transitions, forbidden_pins=(),
+                 minimum_epoch=1, minimum_roster_digest=self.initial_digest,
+                 final_epoch=len(self.transitions)+1, final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v281_external_witness_succession(**a)
+
+    def verify(self, **changes):
+        a = self.custody.common()
+        a.pop("external_signer_pins")
+        a.update(external_initial_pins=self.initial_pins,
+                 external_initial_roster_digest=self.initial_digest,
+                 external_transitions=self.transitions,
+                 external_minimum_epoch=len(self.transitions)+1,
+                 external_minimum_roster_digest=self.final_digest,
+                 external_final_epoch=len(self.transitions)+1,
+                 external_final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v281_external_seal_history(**a)
+
+    def rotate(self, *, signer=None, predecessor=None, effective_sequence=2):
+        import sqlite3
+        from contextlib import closing
+        predecessor = self.first[4] if predecessor is None else predecessor
+        transition, self.final_digest = self.transition(
+            self.old, self.new, 2, self.initial_digest, effective_sequence, predecessor)
+        self.transitions = (transition,)
+        self.custody.advance()
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=self.new if signer is None else signer, sequence=2, previous=self.first[4])
+        head = self.custody.head()
+        # Synthetic evidence import only: no rotation-aware production writer exists.
+        with closing(sqlite3.connect(self.custody.journal)) as db:
+            with db:
+                db.execute("INSERT INTO seal_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (*head, self.fixture.fixture.authority.final_activation,
+                            *self.fixture.seal["seal_keys"], *self.fixture.seal["seal_signatures"]))
+                db.execute("UPDATE seal_head SET sequence=?,generation=?,checkpoint=?,publication=?,seal=?", head)
+
+    def test_initial_pair_and_independent_anchor(self):
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(external_initial_roster_digest=bytes(32)), False)
+        self.assertIs(self.verify(external_final_roster_digest=bytes(32)), False)
+
+    def test_valid_rotation_preserves_historical_seals(self):
+        before = self.custody.snapshot()
+        self.rotate()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.custody.snapshot()[2][0], before[2][0])
+        self.assertIs(self.custody.verify(), False)
+
+    def test_retired_signers_cannot_sign_after_rotation(self):
+        self.rotate(signer=self.old)
+        self.assertIs(self.verify(), False)
+
+    def test_signed_wrong_predecessor_and_future_activation_rejected(self):
+        self.rotate(predecessor=bytes(32))
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+        transition, digest = self.transition(self.old, self.new, 2,
+                                            self.initial_digest, 3, self.first[4])
+        self.assertIs(self.verify(external_transitions=(transition,),
+                                  external_minimum_roster_digest=digest,
+                                  external_final_roster_digest=digest), False)
+
+    def test_four_signatures_and_minimum_epoch_required(self):
+        transition, digest = self.transition(self.old, self.new, 2,
+                                            self.initial_digest, 2, self.first[4])
+        self.transitions, self.final_digest = (transition,), digest
+        self.assertIsNotNone(self.roster())
+        for field in (4, 6):
+            for index in range(2):
+                bad = list(transition)
+                signatures = list(bad[field])
+                signatures[index] = bytes(64)
+                bad[field] = tuple(signatures)
+                with self.subTest(field=field, index=index):
+                    self.assertIsNone(self.roster(transitions=(tuple(bad),)))
+        self.assertIsNone(self.roster(minimum_epoch=2))
+        self.assertIsNone(self.roster(minimum_epoch=3))
+        self.assertIsNone(self.roster(forbidden_pins=(self.pins(self.new)[0],)))
+
+    def test_permanent_revocation_prevents_return(self):
+        transition, digest = self.transition(self.old, self.new, 2,
+                                            self.initial_digest, 2, self.first[4])
+        reverse, final = self.transition(self.new, self.old, 3,
+                                         digest, 3, hashlib.sha256(b"next").digest())
+        self.transitions, self.final_digest = (transition, reverse), final
+        self.assertIsNone(self.roster())
+
+
 if __name__ == "__main__":
     unittest.main()
