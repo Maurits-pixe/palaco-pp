@@ -21319,5 +21319,146 @@ class IndependentChallengePublicationV296Tests(unittest.TestCase):
         self.assertEqual(len(self.snapshot()), 1)
 
 
+
+class PublicationSplitViewV297Tests(unittest.TestCase):
+    def setUp(self):
+        self.pub = IndependentChallengePublicationV296Tests()
+        self.pub.setUp()
+        self.addCleanup(self.pub.doCleanups)
+        self.runner = self.pub.runner
+        self.first = self.pub.publish()
+        self.assertIs(type(self.first), tuple)
+        self.primary = self.pub.snapshot()
+
+    def alternate(self, seq=1, predecessor=None, consumption=None):
+        p = self.pub
+        predecessor = p.genesis[1] if predecessor is None else predecessor
+        consumption = hashlib.sha256(b"v297 independent conflicting consumption").digest() if consumption is None else consumption
+        message = self.runner.v296_publication_message(
+            p.context, p.local.origin, p.origin, p.pins, seq, consumption, predecessor)
+        sigs = tuple(k.sign(message) for k in p.keys)
+        digest = self.runner.v296_publication_digest(message, p.raw, sigs)
+        return (seq, consumption, predecessor, digest, *p.raw, *sigs)
+
+    def args(self, **changes):
+        args = self.pub.args(expected_publication_head=self.first,
+                             minimum_publication_head=self.first,
+                             observed_publications=self.primary,
+                             expected_observed_head=self.first)
+        args.update(changes)
+        return args
+
+    def review(self, **changes):
+        with self.pub.local.runtime.fence.default_runtime():
+            return self.runner.review_v297_publication_split(**self.args(**changes))
+
+    def audit(self, conflict, **changes):
+        with self.pub.local.runtime.fence.default_runtime():
+            return self.runner.audit_v297_publication_conflict(
+                **self.args(expected_publication_conflict=conflict, **changes))
+
+    def freeze(self):
+        alternate = self.alternate()
+        digest = self.review(observed_publications=(alternate,),
+                             expected_observed_head=(1, alternate[3]))
+        self.assertIs(type(digest), bytes)
+        self.assertEqual(len(digest), 32)
+        return digest
+
+    def test_complete_matching_views_verified_without_mutation(self):
+        self.assertEqual(self.review(), "VERIFIED")
+        self.assertEqual(self.pub.snapshot(), self.primary)
+        self.assertEqual(self.pub.audit(expected_publication_head=self.first), self.first)
+
+    def test_external_minimum_anchor_required_and_reconciled(self):
+        for minimum in (None, self.pub.genesis, (1, bytes(32)), (2, bytes(32))):
+            self.assertEqual(self.review(minimum_publication_head=minimum), "DENY")
+        self.assertEqual(self.review(), "VERIFIED")
+
+    def test_authentic_conflict_persisted_and_old_publication_routes_blocked(self):
+        digest = self.freeze()
+        self.assertEqual(self.audit(digest), "QUARANTINE")
+        self.assertEqual(self.review(), "DENY")
+        self.assertIsNone(self.pub.audit(expected_publication_head=self.first))
+        self.assertIsNone(self.pub.publish(expected_publication_head=self.first))
+        self.assertEqual(self.pub.snapshot(), self.primary)
+        self.assertEqual(self.audit(bytes(32)), "DENY")
+
+    def test_invalid_signature_or_wrong_observed_head_does_not_freeze(self):
+        a = self.alternate()
+        bad = a[:-1] + (bytes(64),)
+        self.assertEqual(self.review(observed_publications=(bad,),
+                                     expected_observed_head=(1, a[3])), "DENY")
+        self.assertEqual(self.review(observed_publications=(a,),
+                                     expected_observed_head=self.first), "DENY")
+        self.assertEqual(self.review(), "VERIFIED")
+
+    def test_unpublished_tail_or_shorter_consistent_view_denied_not_conflict(self):
+        p = self.pub
+        with p.local.runtime.fence.default_runtime():
+            second = p.local.consume(head=p.first, evidence=p.local.fresh())
+        self.assertIs(type(second), tuple)
+        self.assertEqual(self.review(expected_challenge_head=second), "DENY")
+        tip = p.publish(p.receipt(second, self.first), expected_challenge_head=second,
+                        expected_publication_head=self.first)
+        self.assertIs(type(tip), tuple)
+        self.assertEqual(self.review(expected_challenge_head=second,
+                                     expected_publication_head=tip), "DENY")
+        self.assertEqual(self.review(expected_challenge_head=second,
+                                     expected_publication_head=tip,
+                                     observed_publications=p.snapshot(),
+                                     expected_observed_head=tip), "VERIFIED")
+
+    def test_historical_conflict_detected_even_with_shorter_observed_view(self):
+        p = self.pub
+        with p.local.runtime.fence.default_runtime():
+            second = p.local.consume(head=p.first, evidence=p.local.fresh())
+        self.assertIs(type(second), tuple)
+        tip = p.publish(p.receipt(second, self.first), expected_challenge_head=second,
+                        expected_publication_head=self.first)
+        self.assertIs(type(tip), tuple)
+        a = self.alternate()
+        digest = self.review(expected_challenge_head=second,
+                             expected_publication_head=tip, minimum_publication_head=tip,
+                             observed_publications=(a,), expected_observed_head=(1, a[3]))
+        self.assertIs(type(digest), bytes)
+        self.assertEqual(self.audit(digest, expected_challenge_head=second,
+                                    expected_publication_head=tip,
+                                    minimum_publication_head=tip), "QUARANTINE")
+
+    def test_conflict_registry_immutable_and_catalog_tampering_denied(self):
+        import sqlite3
+        from contextlib import closing
+        digest = self.freeze()
+        with closing(sqlite3.connect(self.pub.path, isolation_level=None)) as db:
+            for sql in ("UPDATE challenge_publication_conflict SET digest=digest",
+                        "DELETE FROM challenge_publication_conflict",
+                        "INSERT OR REPLACE INTO challenge_publication_conflict SELECT * FROM challenge_publication_conflict",
+                        "INSERT OR REPLACE INTO challenge_publication_history SELECT * FROM challenge_publication_history"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+            db.execute("DROP TRIGGER challenge_publication_conflict_delete")
+        self.assertEqual(self.audit(digest), "DENY")
+
+    def test_rollback_copy_without_conflict_denied_against_external_digest(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.pub.path).with_name("v297-before-conflict.sqlite"))
+        with closing(sqlite3.connect(self.pub.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        digest = self.freeze()
+        self.assertEqual(self.audit(digest, publication_ledger=restored), "DENY")
+        self.assertEqual(self.audit(digest), "QUARANTINE")
+
+    def test_fixed_width_evidence_roundtrip_and_bounds(self):
+        alternate = (self.alternate(),)
+        payload = self.runner._v297_encode_views(self.primary, alternate)
+        self.assertEqual(self.runner._v297_decode_views(payload), (self.primary, alternate))
+        for bad in (payload[:-1], payload + b"x", bytes(8)):
+            with self.assertRaises(ValueError):
+                self.runner._v297_decode_views(bad)
+
+
 if __name__ == "__main__":
     unittest.main()
