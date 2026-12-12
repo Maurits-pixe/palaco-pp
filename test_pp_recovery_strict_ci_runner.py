@@ -20158,5 +20158,145 @@ class CrossLedgerRecoveryBarrierV287Tests(unittest.TestCase):
         self.assertIs(self.verify(), True)
 
 
+
+class IndependentTribunalSuccessionV288Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.barrier = CrossLedgerRecoveryBarrierV287Tests()
+        self.barrier.setUp()
+        self.addCleanup(self.barrier.doCleanups)
+        self.fixture = self.barrier.fixture
+        self.tribunal = self.fixture.tribunal
+        self.runner = self.fixture.runner
+        self.raw = self.tribunal.raw
+        self.old = self.tribunal.keys
+        self.new = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.initial_pins = self.pins(self.old)
+        self.assertIs(self.barrier.seal(), True)
+        a = self.fixture.common()
+        self.context = self.runner.v288_tribunal_succession_context(
+            self.tribunal.context, a["expected_seal_head"], a["external_final_roster_digest"],
+            self.initial_pins, self.fixture.origin)
+        self.initial_digest = self.runner.v281_external_roster_digest(
+            self.context, 1, self.initial_pins, bytes(32), 1, self.fixture.origin)
+        self.transitions = ()
+        self.final_digest = self.initial_digest
+
+    def pins(self, keys):
+        return tuple(hashlib.sha256(self.raw(k)).digest() for k in keys)
+
+    def transition(self, old, new, epoch, previous, sequence, predecessor):
+        digest = self.runner.v281_external_roster_digest(
+            self.context, epoch, self.pins(new), previous, sequence, predecessor)
+        message = self.runner.v281_external_succession_message(
+            self.context, epoch-1, previous, digest)
+        return (self.pins(new), sequence, predecessor,
+                tuple(self.raw(k) for k in old), tuple(k.sign(message) for k in old),
+                tuple(self.raw(k) for k in new), tuple(k.sign(message) for k in new)), digest
+
+    def roster(self, **changes):
+        a = dict(context=self.context, seal_head=self.fixture.common()["expected_seal_head"],
+                 decision_origin=self.fixture.origin, initial_pins=self.initial_pins,
+                 initial_roster_digest=self.initial_digest, transitions=self.transitions,
+                 forbidden_pins=(), minimum_epoch=1, minimum_roster_digest=self.initial_digest,
+                 final_epoch=len(self.transitions)+1, final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v288_tribunal_succession(**a)
+
+    def verify(self, **changes):
+        a = self.fixture.common(
+            tribunal_initial_pins=self.initial_pins,
+            tribunal_initial_roster_digest=self.initial_digest,
+            tribunal_transitions=self.transitions,
+            tribunal_minimum_epoch=len(self.transitions)+1,
+            tribunal_minimum_roster_digest=self.final_digest,
+            tribunal_final_epoch=len(self.transitions)+1,
+            tribunal_final_roster_digest=self.final_digest)
+        a.update(changes)
+        return self.runner.verify_v288_recovery_authority(**a)
+
+    def rotate(self, *, keys=None, predecessor=None, effective_sequence=2):
+        import sqlite3
+        from contextlib import closing
+        previous = self.fixture.head()
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+            effective_sequence, previous[1] if predecessor is None else predecessor)
+        self.transitions, self.final_digest = (t,), d
+        self.fixture.advance(keys=self.new if keys is None else keys)
+        r = self.tribunal.receipt
+        head = self.fixture.head()
+        # Synthetic historical evidence import; v288 has no rotating writer.
+        with closing(sqlite3.connect(self.fixture.path)) as db:
+            with db:
+                db.execute("INSERT INTO recovery_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*head, previous[1], b"".join(r["conflict_digests"]),
+                     r["decision"], r["plan_digest"], *r["tribunal_keys"],
+                     *r["tribunal_signatures"]))
+                db.execute("UPDATE recovery_head SET sequence=?,digest=? WHERE singleton=1", head)
+
+    def test_initial_authority_and_independent_anchors(self):
+        before = self.fixture.snapshot()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.snapshot(), before)
+        self.assertIs(self.verify(tribunal_initial_roster_digest=bytes(32)), False)
+        self.assertIs(self.verify(tribunal_final_roster_digest=bytes(32)), False)
+
+    def test_valid_rotation_preserves_history_and_quarantine(self):
+        before = self.fixture.snapshot()
+        self.rotate()
+        after = self.fixture.snapshot()
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.fixture.snapshot(), after)
+        self.assertEqual(after[2][0], before[2][0])
+        self.assertIs(self.barrier.verify(), False)
+        self.assertIs(self.tribunal.quarantine.verify(), False)
+
+    def test_retired_keys_cannot_issue_new_recovery_decisions(self):
+        self.rotate(keys=self.old)
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+
+    def test_wrong_predecessor_and_future_activation_rejected(self):
+        self.rotate(predecessor=bytes(32))
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+                               3, self.fixture.previous[1])
+        self.assertIs(self.verify(tribunal_transitions=(t,),
+            tribunal_minimum_roster_digest=d, tribunal_final_roster_digest=d), False)
+
+    def test_four_signatures_minimum_epoch_and_context_binding(self):
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+                               2, self.fixture.head()[1])
+        self.transitions, self.final_digest = (t,), d
+        self.assertIsNotNone(self.roster())
+        for field in (4, 6):
+            for index in range(2):
+                bad = list(t)
+                signatures = list(bad[field])
+                signatures[index] = bytes(64)
+                bad[field] = tuple(signatures)
+                with self.subTest(field=field, index=index):
+                    self.assertIsNone(self.roster(transitions=(tuple(bad),)))
+        self.assertIsNone(self.roster(minimum_epoch=2))
+        self.assertIsNone(self.roster(context=bytes(32)))
+        self.assertIsNone(self.roster(forbidden_pins=(self.pins(self.new)[0],)))
+
+    def test_permanent_revocation_prevents_return(self):
+        t, d = self.transition(self.old, self.new, 2, self.initial_digest,
+                               2, self.fixture.head()[1])
+        reverse, final = self.transition(self.new, self.old, 3, d, 3,
+                                         hashlib.sha256(b"next recovery").digest())
+        self.transitions, self.final_digest = (t, reverse), final
+        self.assertIsNone(self.roster())
+
+    def test_historical_attestation_keys_cannot_become_tribunal(self):
+        self.new = self.tribunal.quarantine.attest.keys
+        self.rotate()
+        self.assertIsNotNone(self.roster())
+        self.assertIs(self.verify(), False)
+
+
 if __name__ == "__main__":
     unittest.main()
