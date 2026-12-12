@@ -19366,5 +19366,165 @@ class ExternalWitnessSuccessionV281Tests(unittest.TestCase):
         self.assertIsNone(self.roster())
 
 
+
+class AtomicExternalWitnessRotationV282Tests(unittest.TestCase):
+    def setUp(self):
+        self.rotation = ExternalWitnessSuccessionV281Tests()
+        self.rotation.setUp()
+        self.addCleanup(self.rotation.doCleanups)
+        self.runner = self.rotation.runner
+        self.custody = self.rotation.custody
+        self.fixture = self.rotation.fixture
+
+    def common(self):
+        r = self.rotation
+        args = self.custody.common()
+        args.pop("external_signer_pins")
+        args.update(external_initial_pins=r.initial_pins,
+                    external_initial_roster_digest=r.initial_digest,
+                    external_transitions=r.transitions,
+                    external_minimum_epoch=len(r.transitions)+1,
+                    external_minimum_roster_digest=r.final_digest,
+                    external_final_epoch=len(r.transitions)+1,
+                    external_final_roster_digest=r.final_digest)
+        return args
+
+    def seal(self, **changes):
+        args = self.common()
+        args.update(changes)
+        return self.runner.seal_v282_succession_journal(**args)
+
+    def verify(self, **changes):
+        args = self.common()
+        args.update(changes)
+        return self.runner.verify_v282_succession_journal(**args)
+
+    def append(self, **changes):
+        args = self.common()
+        args.update(previous_seal_head=self.custody.previous,
+                    previous_roster_digest=self.prior_roster,
+                    seal_keys=self.fixture.seal["seal_keys"],
+                    seal_signatures=self.fixture.seal["seal_signatures"])
+        args.update(changes)
+        return self.runner.append_v282_external_seal(**args)
+
+    def prepare_rotation(self, *, retired=False):
+        r = self.rotation
+        self.prior_roster = r.final_digest
+        transition, digest = r.transition(r.old, r.new, 2, r.initial_digest,
+                                          2, r.first[4])
+        r.transitions, r.final_digest = (transition,), digest
+        self.custody.advance()
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=r.old if retired else r.new, sequence=2, previous=r.first[4])
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.custody.journal)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("seal_root", "seal_head", "seal_history",
+                                       "seal_succession_root", "seal_succession"))
+
+    def test_migration_and_atomic_rotation_then_successor_append(self):
+        before = self.custody.snapshot()
+        self.assertIs(self.verify(), False)
+        self.assertIs(self.seal(), True)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.seal(), False)
+        self.prepare_rotation()
+        self.assertIs(self.custody.append(), False)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        rotated = self.snapshot()
+        self.assertEqual(rotated[2][0], before[2][0])
+        self.assertEqual(len(rotated[4]), 1)
+        self.prior_roster = self.rotation.final_digest
+        self.custody.advance()
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=self.rotation.new, sequence=3, previous=self.custody.previous[4])
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertEqual(self.snapshot()[4], rotated[4])
+
+    def test_invalid_prior_anchor_and_retired_signers_roll_back(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation(retired=True)
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.fixture.seal = self.fixture.signed_seal(
+            keys=self.rotation.new, sequence=2, previous=self.rotation.first[4])
+        self.assertIs(self.append(previous_roster_digest=bytes(32)), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_cross_ledger_failure_rolls_back_rotation_and_seal(self):
+        self.assertIs(self.seal(), True)
+        before = self.snapshot()
+        self.prepare_rotation()
+        original = self.runner._v280_publications_locked
+        def reject(source, db, **kwargs):
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seal_succession").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seal_history").fetchone(), (2,))
+            self.assertIs(original(source, db, **kwargs), True)
+            return False
+        with patch.object(self.runner, "_v280_publications_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_competing_rotations_commit_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        self.assertIs(self.seal(), True)
+        self.prepare_rotation()
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertEqual(len(self.snapshot()[4]), 1)
+        self.assertIs(self.verify(), True)
+
+    def test_succession_evidence_immutable_and_old_copy_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.custody.journal).with_name("v282-preseal.sqlite"))
+        with closing(sqlite3.connect(self.custody.journal)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertIs(self.seal(), True)
+        self.assertIs(self.verify(journal=restored), False)
+        self.prepare_rotation()
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.custody.journal)) as db:
+            for table, field in (("seal_succession_root", "digest"),
+                                 ("seal_succession", "evidence")):
+                for sql in ("UPDATE " + table + " SET " + field + "=" + field,
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+    def test_migration_postcheck_failure_rolls_back_catalog(self):
+        before = self.custody.snapshot()
+        with patch.object(self.runner, "_v280_publications_locked", return_value=False):
+            self.assertIs(self.seal(), False)
+        self.assertEqual(self.custody.snapshot(), before)
+        self.assertIs(self.custody.verify(), True)
+        self.assertIs(self.seal(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
