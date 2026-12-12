@@ -9971,14 +9971,15 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         checkpoint_pins=None, checkpoint_origin=None, expected_checkpoint_digest=None,
         primary_checkpoints=None, observed_checkpoints=None,
         expected_conflict_digest=None, custody_pins=None, custody_keys=None,
-        custody_signatures=None, expected_custody_digest=None, **anchors):
+        custody_signatures=None, expected_custody_digest=None,
+        runtime_evidence=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
-                                 "external_conflict_restore")
+                                 "external_conflict_restore", "runtime_conflict_verify")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10088,19 +10089,21 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
-                                            "external_conflict_verify"), **common)
+                                            "external_conflict_verify", "runtime_conflict_verify"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
-                             "external_conflict_verify", "external_conflict_restore"):
+                             "external_conflict_verify", "external_conflict_restore",
+                             "runtime_conflict_verify"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
                     return "DENY"
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
-                if operation in ("external_conflict_verify", "external_conflict_restore"):
+                if operation in ("external_conflict_verify", "external_conflict_restore",
+                                 "runtime_conflict_verify"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10108,7 +10111,13 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             custody_signatures, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify"):
+                if operation == "runtime_conflict_verify":
+                    forbidden.update(custody_pins)
+                    if (type(runtime_evidence) is not dict or not verify_v294_runtime_attestation(
+                            checkpoint_context, expected_custody_digest,
+                            forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
+                        return "DENY"
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10129,7 +10138,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify"):
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
                     return "QUARANTINE"
                 evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
                 digest = _v291_conflict_digest(checkpoint_context, evidence)
@@ -10481,6 +10490,117 @@ def evaluate_v293_recovery_fence(recovery, journal, ledger, **anchors):
 def append_v293_recovery_decision(recovery, journal, ledger, **anchors):
     """GO-13 has no decision-writing authorization, even with valid custody."""
     return False
+
+
+
+# v294: independent signed source attestation plus selected live-code reconciliation.
+# This is a cooperative Python process check, not hardware remote attestation.
+_V294_SOURCE_LIMIT = 4 * 1024 * 1024
+_V294_FENCE_FUNCTIONS = (
+    "_v293_legacy_recovery_writes_enabled", "initialize_v286_recovery_journal",
+    "_v286_run", "_v287_guarded", "_v289_run",
+    "append_v286_recovery_decision", "seal_v287_recovery_barrier",
+    "append_v287_recovery_decision", "seal_v289_tribunal_journal",
+    "append_v289_recovery_decision", "append_v293_recovery_decision",
+    "evaluate_v293_recovery_fence", "verify_v292_custody_receipt",
+    "audit_v292_external_conflict", "verify_v294_runtime_attestation",
+    "_v294_active_source_matches", "evaluate_v294_attested_recovery_fence",
+)
+
+
+def v294_runtime_message(context, custody_digest, revision, protocol, source_digest,
+                         challenge, pins):
+    if (type(protocol) is not int or protocol != 294
+            or type(revision) is not str or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, custody_digest, source_digest, challenge, *pins))
+            or challenge == bytes(32) or pins[0] >= pins[1]):
+        raise ValueError("invalid runtime attestation")
+    return (b"PALACO-PP:RUNTIME-FENCE-ATTESTATION:v294\x00" + context +
+            custody_digest + bytes.fromhex(revision) + protocol.to_bytes(4, "big") +
+            source_digest + challenge + b"".join(pins))
+
+
+def v294_runtime_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid runtime receipt")
+    return hashlib.sha256(b"PALACO-PP:RUNTIME-FENCE-RECEIPT:v294\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v294_active_source_matches(expected_source_digest):
+    """Compare bounded source bytes and selected live functions without executing source."""
+    try:
+        path = Path(__file__).resolve(strict=True)
+        with path.open("rb") as stream:
+            source = stream.read(_V294_SOURCE_LIMIT + 1)
+        if not verify_external_integrity_evidence(
+                source, expected_source_digest, max_bytes=_V294_SOURCE_LIMIT):
+            return False
+        compiled = compile(source, str(path), "exec", dont_inherit=True,
+                           optimize=sys.flags.optimize)
+        syntax = ast.parse(source, filename=str(path))
+        names = _V294_FENCE_FUNCTIONS
+        if type(names) is not tuple or not names or len(set(names)) != len(names):
+            return False
+        for name in names:
+            codes = [c for c in compiled.co_consts
+                     if type(c) is types.CodeType and c.co_name == name]
+            nodes = [n for n in syntax.body if type(n) is ast.FunctionDef and n.name == name]
+            fn = globals().get(name)
+            if (len(codes) != 1 or len(nodes) != 1 or type(fn) is not types.FunctionType
+                    or fn.__globals__ is not globals() or fn.__closure__ is not None
+                    or Path(fn.__code__.co_filename).resolve() != path
+                    or fn.__code__ != codes[0]):
+                return False
+            args = nodes[0].args
+            positional = tuple(ast.literal_eval(d) for d in args.defaults) or None
+            keyword = {a.arg: ast.literal_eval(d) for a, d in
+                       zip(args.kwonlyargs, args.kw_defaults) if d is not None} or None
+            if fn.__defaults__ != positional or fn.__kwdefaults__ != keyword:
+                return False
+        return _v293_legacy_recovery_writes_enabled() is False
+    except Exception:
+        return False
+
+
+def verify_v294_runtime_attestation(context, custody_digest, *, revision, protocol,
+        source_digest, challenge, pins, keys, signatures, expected_digest, forbidden_pins):
+    """External pins, revision, digest and one-use challenge are trusted inputs.
+
+    No remote challenge service or replay store is implemented here.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        message = v294_runtime_message(context, custody_digest, revision, protocol,
+                                       source_digest, challenge, pins)
+        if (type(expected_digest) is not bytes or len(expected_digest) != 32
+                or type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or v294_runtime_digest(message, keys, signatures) != expected_digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return _v294_active_source_matches(source_digest) is True
+    except Exception:
+        return False
+
+
+def evaluate_v294_attested_recovery_fence(recovery, journal, ledger, **anchors):
+    """Reconcile signed runtime evidence and permanent custody under local reservations."""
+    try:
+        verdict = _v289_run(recovery, journal, ledger, operation="runtime_conflict_verify",
+                            **anchors)
+        return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+    except Exception:
+        return "DENY"
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
