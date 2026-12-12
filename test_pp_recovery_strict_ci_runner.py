@@ -20472,5 +20472,131 @@ class AtomicTribunalRotationV289Tests(unittest.TestCase):
         self.assertIs(self.seal(), True)
 
 
+
+class IndependentRecoveryAuthorityCheckpointV290Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.atomic = AtomicTribunalRotationV289Tests()
+        self.atomic.setUp()
+        self.addCleanup(self.atomic.doCleanups)
+        self.runner = self.atomic.runner
+        self.authority = self.atomic.authority
+        self.fixture = self.atomic.fixture
+        self.raw = self.authority.raw
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.pins = self.authority.pins(self.keys)
+        self.origin = hashlib.sha256(b"synthetic recovery authority checkpoint origin").digest()
+        self.context = self.runner.v290_checkpoint_context(
+            self.authority.context, self.pins, self.origin)
+        self.assertIs(self.atomic.seal(), True)
+        self.first = self.record(self.fixture.head(), 1, self.authority.initial_digest,
+                                 (), self.origin)
+        self.primary = (self.first,)
+        self.tip = self.digest(self.first)
+
+    def record(self, head, epoch, roster, transitions, predecessor, evidence=None):
+        if evidence is None:
+            evidence = self.runner.v290_evidence_digest(self.authority.initial_digest, transitions)
+        message = self.runner.v290_checkpoint_message(
+            self.context, head, epoch, roster, evidence, predecessor)
+        return (head, epoch, roster, evidence, predecessor,
+                tuple(self.raw(k) for k in self.keys), tuple(k.sign(message) for k in self.keys))
+
+    def digest(self, record):
+        return self.runner.v290_checkpoint_digest(
+            self.runner.v290_checkpoint_message(self.context, *record[:5]),
+            record[5], record[6])
+
+    def audit(self, **changes):
+        args = self.atomic.common()
+        args.update(checkpoint_pins=self.pins, checkpoint_origin=self.origin,
+                    expected_checkpoint_digest=self.tip, primary_checkpoints=self.primary,
+                    observed_checkpoints=self.primary)
+        args.update(changes)
+        return self.runner.audit_v290_recovery_checkpoints(**args)
+
+    def rotate(self):
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), True)
+        second = self.record(self.fixture.head(), 2, self.authority.final_digest,
+                             self.authority.transitions, self.tip)
+        self.primary += (second,)
+        self.tip = self.digest(second)
+
+    def test_verified_history_before_and_after_rotation_is_read_only(self):
+        before = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.rotate()
+        after = self.atomic.snapshot()
+        self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(self.atomic.snapshot(), after)
+        self.assertIs(self.fixture.tribunal.quarantine.verify(), False)
+
+    def test_authenticated_historical_split_view(self):
+        self.rotate()
+        alternate = self.record((1, hashlib.sha256(b"conflicting recovery").digest()),
+                                1, self.authority.initial_digest, (), self.origin)
+        second = self.record(self.primary[1][0], 2, self.authority.final_digest,
+                             self.authority.transitions, self.digest(alternate))
+        self.assertEqual(self.audit(observed_checkpoints=(alternate, second)), "QUARANTINE")
+        self.assertEqual(self.audit(), "VERIFIED")
+
+    def test_invalid_signature_missing_or_stale_view_denied(self):
+        bad = self.first[:6] + ((bytes(64), self.first[6][1]),)
+        self.assertEqual(self.audit(observed_checkpoints=(bad,)), "DENY")
+        self.assertEqual(self.audit(observed_checkpoints=()), "DENY")
+        self.assertEqual(self.audit(expected_checkpoint_digest=bytes(32)), "DENY")
+        self.assertEqual(self.audit(checkpoint_origin=bytes(32)), "DENY")
+        self.rotate()
+        self.assertEqual(self.audit(observed_checkpoints=(self.first,)), "DENY")
+
+    def test_wrong_primary_even_when_signed_cannot_trigger_quarantine(self):
+        wrong = self.record((1, bytes(32)), 1, self.authority.initial_digest, (), self.origin)
+        self.assertEqual(self.audit(primary_checkpoints=(wrong,),
+                                    expected_checkpoint_digest=self.digest(wrong)), "DENY")
+
+    def test_signed_false_transition_evidence_denied(self):
+        self.rotate()
+        wrong = self.record(self.primary[1][0], 2, self.authority.final_digest,
+                            self.authority.transitions, self.digest(self.first),
+                            evidence=bytes(32))
+        self.assertEqual(self.audit(primary_checkpoints=(self.first, wrong),
+                                    observed_checkpoints=(self.first, wrong),
+                                    expected_checkpoint_digest=self.digest(wrong)), "DENY")
+
+    def test_checkpoint_keys_separate_from_historical_tribunal(self):
+        self.rotate()
+        self.keys = self.authority.old
+        self.pins = self.authority.pins(self.keys)
+        self.context = self.runner.v290_checkpoint_context(
+            self.authority.context, self.pins, self.origin)
+        first = self.record(self.primary[0][0], 1, self.authority.initial_digest, (), self.origin)
+        second = self.record(self.primary[1][0], 2, self.authority.final_digest,
+                             self.authority.transitions, self.digest(first))
+        self.assertEqual(self.audit(primary_checkpoints=(first, second),
+                                    observed_checkpoints=(first, second),
+                                    expected_checkpoint_digest=self.digest(second)), "DENY")
+
+    def test_all_three_writer_reservations_held_during_checkpoint_audit(self):
+        import sqlite3
+        from contextlib import closing
+        original = self.runner._v290_checkpoints_locked
+        paths = tuple(self.atomic.common()[k] for k in ("journal", "ledger", "recovery"))
+        checked = []
+        def check(db, **kwargs):
+            self.assertTrue(db.in_transaction)
+            for path in paths:
+                with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as other:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        other.execute("BEGIN IMMEDIATE")
+                checked.append(path)
+            return original(db, **kwargs)
+        with patch.object(self.runner, "_v290_checkpoints_locked", side_effect=check):
+            self.assertEqual(self.audit(), "VERIFIED")
+        self.assertEqual(checked, list(paths))
+
+
 if __name__ == "__main__":
     unittest.main()
