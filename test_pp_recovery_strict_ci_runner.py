@@ -19883,6 +19883,13 @@ class DurableRecoveryDecisionLedgerV286Tests(unittest.TestCase):
         self.tribunal.setUp()
         self.addCleanup(self.tribunal.doCleanups)
         self.runner = self.tribunal.runner
+        # Historical mutation mechanics are exercised only inside synthetic
+        # TemporaryDirectory fixtures. No production opt-in is implemented.
+        self.historical_gate = self.runner._v293_legacy_recovery_writes_enabled
+        legacy = patch.object(self.runner, "_v293_legacy_recovery_writes_enabled",
+                              return_value=True)
+        legacy.start()
+        self.addCleanup(legacy.stop)
         self.path = str(Path(self.tribunal.quarantine.journal).with_name("v286-recovery.sqlite"))
         self.origin = self.tribunal.predecessor
         self.previous = (0, self.origin)
@@ -20839,6 +20846,91 @@ class ExternalConflictCustodyV292Tests(unittest.TestCase):
             self.assertEqual(self.restore(), self.conflict)
         self.assertEqual(checked, list(paths))
         self.assertEqual(self.audit(), "QUARANTINE")
+
+
+
+class MandatoryExternalConflictFenceV293Tests(unittest.TestCase):
+    def setUp(self):
+        import pp_recovery_strict_ci_runner as runner
+        self.default_gate = runner._v293_legacy_recovery_writes_enabled
+        self.external = ExternalConflictCustodyV292Tests()
+        self.external.setUp()
+        self.addCleanup(self.external.doCleanups)
+        self.runner = self.external.runner
+
+    def default_runtime(self):
+        return patch.object(self.runner, "_v293_legacy_recovery_writes_enabled",
+                            new=self.default_gate)
+
+    def test_default_gate_is_closed_without_configuration(self):
+        self.assertIs(self.default_gate(), False)
+
+    def test_all_legacy_public_writers_fail_before_database_access(self):
+        a = self.external.args()
+        recovery, journal, ledger = (a[k] for k in ("recovery", "journal", "ledger"))
+        with self.default_runtime():
+            with patch.object(self.runner.sqlite3, "connect") as connect:
+                self.assertIs(self.runner.initialize_v286_recovery_journal(
+                    recovery, recovery_context=bytes(32), seal_head=(), roster_digest=bytes(32),
+                    tribunal_pins=(), decision_origin=bytes(32)), False)
+                for name in ("append_v286_recovery_decision", "seal_v287_recovery_barrier",
+                             "append_v287_recovery_decision", "seal_v289_tribunal_journal",
+                             "append_v289_recovery_decision", "append_v293_recovery_decision"):
+                    with self.subTest(name=name):
+                        self.assertIs(getattr(self.runner, name)(recovery, journal, ledger,
+                                      **{k: v for k, v in a.items()
+                                         if k not in ("recovery", "journal", "ledger")}), False)
+                connect.assert_not_called()
+
+    def test_private_legacy_dispatch_cannot_bypass_default_fence(self):
+        a = self.external.args()
+        with self.default_runtime():
+            with patch.object(self.runner.sqlite3, "connect") as connect:
+                for flags in (dict(write=True, migrate=False, barrier=False),
+                              dict(write=False, migrate=True, barrier=True)):
+                    self.assertIs(self.runner._v286_run(**a, **flags), False)
+                for operation in ("seal", "append"):
+                    self.assertIs(self.runner._v287_guarded(**a, operation=operation), False)
+                    self.assertIs(self.runner._v289_run(**a, operation=operation), False)
+                connect.assert_not_called()
+
+    def test_valid_external_receipt_does_not_authorize_decision_write(self):
+        self.assertEqual(self.external.local.register(), self.external.conflict)
+        before = self.external.local.atomic.snapshot()
+        with self.default_runtime():
+            self.assertEqual(self.runner.evaluate_v293_recovery_fence(**self.external.args()),
+                             "QUARANTINE")
+            self.assertIs(self.runner.append_v293_recovery_decision(**self.external.args()), False)
+        self.assertEqual(self.external.local.atomic.snapshot(), before)
+
+    def test_rollback_database_stays_denied_until_exact_freeze_restoration(self):
+        import sqlite3
+        from contextlib import closing
+        original = self.external.args()["recovery"]
+        restored = str(Path(original).with_name("v293-pre-conflict.sqlite"))
+        with closing(sqlite3.connect(original)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertEqual(self.external.local.register(), self.external.conflict)
+        a = self.external.args(recovery=restored)
+        with self.default_runtime():
+            self.assertEqual(self.runner.evaluate_v293_recovery_fence(**a), "DENY")
+            self.assertIs(self.runner.append_v289_recovery_decision(**a), False)
+            self.assertIs(self.runner.append_v293_recovery_decision(**a), False)
+            self.assertEqual(self.runner.restore_v292_external_conflict(**a),
+                             self.external.conflict)
+            self.assertEqual(self.runner.evaluate_v293_recovery_fence(**a), "QUARANTINE")
+            self.assertIs(self.runner.append_v293_recovery_decision(**a), False)
+
+    def test_missing_receipt_and_exception_fail_closed(self):
+        self.assertEqual(self.external.local.register(), self.external.conflict)
+        with self.default_runtime():
+            self.assertEqual(self.runner.evaluate_v293_recovery_fence(
+                **self.external.args(expected_custody_digest=None)), "DENY")
+            with patch.object(self.runner, "audit_v292_external_conflict",
+                              side_effect=RuntimeError("unavailable custody")):
+                self.assertEqual(self.runner.evaluate_v293_recovery_fence(
+                    **self.external.args()), "DENY")
 
 
 if __name__ == "__main__":
