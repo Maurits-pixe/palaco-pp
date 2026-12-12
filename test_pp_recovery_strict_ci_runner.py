@@ -20598,5 +20598,134 @@ class IndependentRecoveryAuthorityCheckpointV290Tests(unittest.TestCase):
         self.assertEqual(checked, list(paths))
 
 
+
+class DurableRecoveryAuthorityConflictV291Tests(unittest.TestCase):
+    def setUp(self):
+        self.checkpoint = IndependentRecoveryAuthorityCheckpointV290Tests()
+        self.checkpoint.setUp()
+        self.addCleanup(self.checkpoint.doCleanups)
+        self.atomic = self.checkpoint.atomic
+        self.runner = self.checkpoint.runner
+
+    def args(self, **changes):
+        c = self.checkpoint
+        args = self.atomic.common()
+        args.update(checkpoint_pins=c.pins, checkpoint_origin=c.origin,
+                    expected_checkpoint_digest=c.tip, primary_checkpoints=c.primary,
+                    observed_checkpoints=c.primary)
+        args.update(changes)
+        return args
+
+    def alternate(self):
+        c = self.checkpoint
+        return (c.record((1, hashlib.sha256(b"v291 conflicting recovery").digest()),
+                         1, c.authority.initial_digest, (), c.origin),)
+
+    def register(self):
+        digest = self.runner.record_v291_authority_conflict(
+            **self.args(observed_checkpoints=self.alternate()))
+        self.assertIs(type(digest), bytes)
+        self.assertEqual(len(digest), 32)
+        return digest
+
+    def audit(self, digest, **changes):
+        args = self.args(expected_conflict_digest=digest)
+        args.pop("primary_checkpoints")
+        args.pop("observed_checkpoints")
+        args.update(changes)
+        return self.runner.audit_v291_authority_conflict(**args)
+
+    def test_conflict_persists_and_replays_without_caller_views(self):
+        digest = self.register()
+        self.assertEqual(self.audit(digest), "QUARANTINE")
+        self.assertEqual(self.audit(digest, observed_checkpoints=self.checkpoint.primary),
+                         "QUARANTINE")
+        self.assertEqual(self.checkpoint.audit(), "DENY")
+        self.assertIsNone(self.runner.record_v291_authority_conflict(
+            **self.args(observed_checkpoints=self.alternate())))
+
+    def test_valid_equal_and_invalid_views_never_install_freeze(self):
+        before = self.atomic.snapshot()
+        self.assertIsNone(self.runner.record_v291_authority_conflict(**self.args()))
+        a = self.alternate()[0]
+        bad = a[:6] + ((bytes(64), a[6][1]),)
+        self.assertIsNone(self.runner.record_v291_authority_conflict(
+            **self.args(observed_checkpoints=(bad,))))
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertEqual(self.checkpoint.audit(), "VERIFIED")
+
+    def test_external_digest_and_primary_anchor_required(self):
+        digest = self.register()
+        self.assertEqual(self.audit(None), "DENY")
+        self.assertEqual(self.audit(bytes(32)), "DENY")
+        self.assertEqual(self.audit(digest, expected_checkpoint_digest=bytes(32)), "DENY")
+        self.assertEqual(self.audit(digest), "QUARANTINE")
+
+    def test_immutable_conflict_and_recovery_write_freeze(self):
+        import sqlite3
+        from contextlib import closing
+        digest = self.register()
+        path = self.args()["recovery"]
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            for sql in (
+                "DELETE FROM authority_conflict",
+                "UPDATE authority_conflict SET digest=digest",
+                "INSERT OR REPLACE INTO authority_conflict SELECT * FROM authority_conflict",
+                "UPDATE recovery_head SET sequence=sequence",
+                "DELETE FROM recovery_head",
+                "INSERT OR REPLACE INTO recovery_head SELECT * FROM recovery_head",
+                "INSERT OR REPLACE INTO recovery_history SELECT * FROM recovery_history",
+                "INSERT INTO tribunal_succession VALUES (2, x'00')",
+            ):
+                with self.subTest(sql=sql):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+        self.assertEqual(self.audit(digest), "QUARANTINE")
+
+    def test_old_append_path_refuses_frozen_catalog(self):
+        digest = self.register()
+        self.atomic.prepare_rotation()
+        self.assertIs(self.atomic.append(), False)
+        # Reconstruct the frozen pre-rotation anchor via the original fixture
+        # only in the preceding tests; this assertion exercises the old writer.
+        self.assertEqual(len(digest), 32)
+
+    def test_catalog_tampering_is_denied(self):
+        import sqlite3
+        from contextlib import closing
+        digest = self.register()
+        with closing(sqlite3.connect(self.args()["recovery"], isolation_level=None)) as db:
+            db.execute("DROP TRIGGER authority_conflict_delete")
+        self.assertEqual(self.audit(digest), "DENY")
+        self.assertEqual(self.checkpoint.audit(), "DENY")
+
+    def test_atomic_install_failure_does_not_leave_partial_freeze(self):
+        before = self.atomic.snapshot()
+        with patch.object(self.runner, "_V291_SQL",
+                          self.runner._V291_SQL + ("CREATE TABLE recovery_head (x)",)):
+            self.assertIsNone(self.runner.record_v291_authority_conflict(
+                **self.args(observed_checkpoints=self.alternate())))
+        self.assertEqual(self.atomic.snapshot(), before)
+        self.assertEqual(self.checkpoint.audit(), "VERIFIED")
+
+    def test_historical_conflict_evidence_roundtrip_and_bounds(self):
+        c = self.checkpoint
+        c.rotate()
+        alternate = c.record((1, hashlib.sha256(b"historical split").digest()),
+                             1, c.authority.initial_digest, (), c.origin)
+        second = c.record(c.primary[1][0], 2, c.authority.final_digest,
+                          c.authority.transitions, c.digest(alternate))
+        views = (c.primary, (alternate, second))
+        payload = self.runner._v291_encode_conflict(*views)
+        self.assertEqual(self.runner._v291_decode_conflict(payload), views)
+        for malformed in (payload[:-1], payload + b"x", bytes(8)):
+            with self.assertRaises(ValueError):
+                self.runner._v291_decode_conflict(malformed)
+        digest = self.runner.record_v291_authority_conflict(
+            **self.args(observed_checkpoints=views[1]))
+        self.assertIs(type(digest), bytes)
+        self.assertEqual(self.audit(digest), "QUARANTINE")
+
+
 if __name__ == "__main__":
     unittest.main()
