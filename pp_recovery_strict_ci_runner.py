@@ -10152,7 +10152,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 if verdict != "QUARANTINE":
                     return "DENY"
                 if operation in ("runtime_challenge_consume", "challenge_publish",
-                                 "challenge_publication_audit"):
+                                 "challenge_publication_audit", "publication_split_review",
+                                 "publication_split_audit"):
                     if type(challenge_ledger) is not str or not challenge_ledger:
                         return "DENY"
                     cpath = Path(challenge_ledger).resolve(strict=True)
