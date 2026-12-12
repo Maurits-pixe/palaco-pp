@@ -8741,6 +8741,194 @@ def verify_v280_seal_journal(journal, ledger, *, registry, trusted_root, root_ac
         return False
 
 
+
+# v281: external witness succession, in a domain distinct from internal rosters.
+def v281_external_roster_digest(context, epoch, pins, previous_digest,
+                                 effective_sequence, predecessor_seal):
+    if (type(epoch) is not int or not 1 <= epoch <= 2**63 - 1
+            or type(effective_sequence) is not int or not 1 <= effective_sequence <= 2**63 - 1
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, previous_digest, predecessor_seal, *pins))
+            or pins[0] >= pins[1]):
+        raise ValueError("invalid external witness roster")
+    return hashlib.sha256(b"PALACO-PP:EXTERNAL-WITNESS-ROSTER:v281\x00" +
+        json.dumps([context.hex(), epoch, [p.hex() for p in pins],
+                    previous_digest.hex(), effective_sequence, predecessor_seal.hex()],
+                   separators=(",", ":")).encode("ascii")).digest()
+
+
+def v281_external_succession_message(context, previous_epoch, previous_digest,
+                                      successor_digest):
+    if (type(previous_epoch) is not int or not 1 <= previous_epoch < 2**63 - 1
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, previous_digest, successor_digest))):
+        raise ValueError("invalid external witness succession")
+    return (b"PALACO-PP:EXTERNAL-WITNESS-SUCCESSION:v281\x00" + context +
+            previous_epoch.to_bytes(8, "big") + previous_digest + successor_digest)
+
+
+def verify_v281_external_witness_succession(*, context, seal_root, initial_pins,
+        initial_roster_digest, transitions, forbidden_pins, minimum_epoch,
+        minimum_roster_digest, final_epoch, final_roster_digest):
+    """Authenticate roster history; actual activation is checked in the seal audit."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (not _v280_anchor(seal_root) or type(transitions) is not tuple
+                or len(transitions) > 1024 or type(forbidden_pins) is not tuple
+                or len(forbidden_pins) > 2050
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or type(minimum_epoch) is not int or type(final_epoch) is not int
+                or not 1 <= minimum_epoch <= final_epoch == len(transitions) + 1
+                or any(type(d) is not bytes or len(d) != 32 for d in
+                       (initial_roster_digest, minimum_roster_digest, final_roster_digest))):
+            return None
+        forbidden = set(forbidden_pins)
+        activation = seal_root[0] + 1
+        digest = v281_external_roster_digest(context, 1, initial_pins, bytes(32),
+                                             activation, seal_root[4])
+        if digest != initial_roster_digest or set(initial_pins).intersection(forbidden):
+            return None
+        pins = initial_pins
+        history = [(1, pins, digest, activation, seal_root[4])]
+        retired = set()
+
+        def verify_pair(keys, signatures, expected, message):
+            if (type(keys) is not tuple or len(keys) != 2
+                    or type(signatures) is not tuple or len(signatures) != 2
+                    or any(type(k) is not bytes or len(k) != 32 for k in keys)
+                    or any(type(s) is not bytes or len(s) != 64 for s in signatures)
+                    or tuple(hashlib.sha256(k).digest() for k in keys) != expected):
+                raise ValueError("external signature pair")
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+
+        for epoch, transition in enumerate(transitions, start=2):
+            if type(transition) is not tuple or len(transition) != 7:
+                return None
+            successor, sequence, predecessor, old_keys, old_sigs, new_keys, new_sigs = transition
+            successor_digest = v281_external_roster_digest(
+                context, epoch, successor, digest, sequence, predecessor)
+            if (sequence <= activation or successor == pins
+                    or set(successor).intersection(retired | forbidden)):
+                return None
+            message = v281_external_succession_message(context, epoch - 1, digest,
+                                                       successor_digest)
+            verify_pair(old_keys, old_sigs, pins, message)
+            verify_pair(new_keys, new_sigs, successor, message)
+            retired.update(set(pins) - set(successor))
+            pins, digest, activation = successor, successor_digest, sequence
+            history.append((epoch, pins, digest, activation, predecessor))
+        if (history[minimum_epoch - 1][2] != minimum_roster_digest
+                or digest != final_roster_digest):
+            return None
+        return tuple(history)
+    except Exception:
+        return None
+
+
+def _v281_seals_locked(db, *, registry, trusted_root, policy, seal_root,
+                       seal_head, witness_history):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v280_anchor(seal_root) or not _v280_anchor(seal_head)
+            or not 0 <= seal_head[0] - seal_root[0] <= 4096
+            or seal_head[0] - seal_root[0] != seal_head[1] - seal_root[1]
+            or not 0 <= seal_root[1] - trusted_root[0] <= 4096
+            or not 0 <= seal_head[1] - trusted_root[0] <= 4096
+            or not _v280_catalog(db)):
+        return False
+    context = _v280_context(registry, trusted_root, policy, witness_history[0][1])
+    if (db.execute("SELECT * FROM main.seal_root LIMIT 2").fetchall() != [(1, context, *seal_root)]
+            or db.execute("SELECT * FROM main.seal_head LIMIT 2").fetchall() != [(1, *seal_head)]):
+        return False
+    index = 0
+    previous = seal_root
+    for sequence, generation, checkpoint, publication, digest, activation, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.seal_history ORDER BY sequence LIMIT 4097"):
+        candidate = (sequence, generation, checkpoint, publication, digest)
+        if (not _v280_anchor(candidate) or sequence != previous[0] + 1
+                or generation != previous[1] + 1):
+            return False
+        if index + 1 < len(witness_history) and witness_history[index + 1][3] == sequence:
+            index += 1
+            if witness_history[index][4] != previous[4]:
+                return False
+        pins = witness_history[index][1]
+        keys, signatures = (k1, k2), (s1, s2)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return False
+        message = v279_authority_seal_message(
+            registry=registry, trusted_root=trusted_root, expected_head=candidate[1:4],
+            policy_digest=policy, activation_digest=activation, protocol_version=279,
+            sequence=sequence, previous_seal_digest=previous[4], signer_pins=pins)
+        if v279_authority_seal_digest(message, keys, signatures) != digest:
+            return False
+        for key, sig in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, message)
+        previous = candidate
+    return previous == seal_head and index == len(witness_history) - 1
+
+
+def verify_v281_external_seal_history(journal, ledger, *, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, **anchors):
+    """Read-only rotation-aware audit with externally anchored roster and seal tips.
+
+    Does not migrate v280 or enable a rotation-aware writer. External transition
+    evidence and all floors are caller-retained, not obtained from the journal.
+    """
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witness_history = verify_v281_external_witness_succession(
+            context=context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witness_history is None or witness_history[-1][3] > expected_seal_head[0]:
+            return False
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if not _v281_seals_locked(db, registry=registry, trusted_root=trusted_root,
+                    policy=policy, seal_root=seal_root, seal_head=expected_seal_head,
+                    witness_history=witness_history):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                return _v280_publications_locked(source, db, registry=registry,
+                    trusted_root=trusted_root, policy=policy, history=history,
+                    root_activation_digest=root_activation_digest,
+                    seal_root=seal_root, seal_head=expected_seal_head) is True
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
