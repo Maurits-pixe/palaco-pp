@@ -8472,6 +8472,275 @@ def verify_v279_external_authority_seal(ledger, *, registry, trusted_root,
         return False
 
 
+
+# v280: separate synthetic custody journal for a fixed external witness pair.
+_V280_SQL = (
+    "CREATE TABLE seal_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, sequence INTEGER NOT NULL, generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL, seal BLOB NOT NULL)",
+    "CREATE TABLE seal_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), sequence INTEGER NOT NULL, generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL, seal BLOB NOT NULL)",
+    "CREATE TABLE seal_history (sequence INTEGER PRIMARY KEY, generation INTEGER NOT NULL UNIQUE, checkpoint BLOB NOT NULL, publication BLOB NOT NULL, seal BLOB NOT NULL UNIQUE, activation BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, sig1 BLOB NOT NULL, sig2 BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable seal custody'); END"
+    for table in ("seal_root", "seal_history") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable seal custody'); END"
+    for table, predicate in (("seal_root", "singleton=NEW.singleton"),
+        ("seal_history", "sequence=NEW.sequence OR generation=NEW.generation OR seal=NEW.seal"))
+)
+
+
+def _v280_anchor(anchor):
+    return (type(anchor) is tuple and len(anchor) == 5
+            and type(anchor[0]) is int and 0 <= anchor[0] <= 2**63 - 1
+            and _v276_anchor(*anchor[1:4])
+            and type(anchor[4]) is bytes and len(anchor[4]) == 32)
+
+
+def _v280_context(registry, trusted_root, policy, pins):
+    # Reuse canonical validation but keep the context in its own hash domain.
+    message = v279_authority_seal_message(
+        registry=registry, trusted_root=trusted_root, expected_head=trusted_root,
+        policy_digest=policy, activation_digest=bytes(32), protocol_version=279,
+        sequence=1, previous_seal_digest=bytes(32), signer_pins=pins)
+    return hashlib.sha256(b"PALACO-PP:SEAL-CUSTODY-CONTEXT:v280\x00" + message).digest()
+
+
+def _v280_catalog(connection):
+    rows = connection.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V280_SQL]
+    expected.extend(("index", name, None) for name in
+                    ("sqlite_autoindex_seal_history_1", "sqlite_autoindex_seal_history_2"))
+    return sorted(rows) == sorted(expected)
+
+
+def initialize_v280_seal_journal(journal, *, registry, trusted_root, policy_digest,
+                                  external_signer_pins, seal_root):
+    """Bootstrap only from an independently trusted seal-custody checkpoint."""
+    try:
+        if (type(journal) is not str or not journal or journal == ":memory:"
+                or not _v280_anchor(seal_root)
+                or not 0 <= seal_root[1] - trusted_root[0] <= 4096):
+            return False
+        context = _v280_context(registry, trusted_root, policy_digest, external_signer_pins)
+        db = sqlite3.connect(Path(journal).resolve().as_uri() + "?mode=rwc",
+                             uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V280_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.seal_root VALUES (1,?,?,?,?,?,?)", (context, *seal_root))
+            db.execute("INSERT INTO main.seal_head VALUES (1,?,?,?,?,?)", seal_root)
+            if not _v280_catalog(db):
+                return False
+            db.commit()
+            return True
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def _v280_audit_locked(db, *, registry, trusted_root, policy, pins, seal_root, seal_head):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v280_anchor(seal_root) or not _v280_anchor(seal_head)
+            or not 0 <= seal_head[0] - seal_root[0] <= 4096
+            or seal_head[0] - seal_root[0] != seal_head[1] - seal_root[1]
+            or not 0 <= seal_root[1] - trusted_root[0] <= 4096
+            or not 0 <= seal_head[1] - trusted_root[0] <= 4096
+            or not _v280_catalog(db)):
+        return False
+    context = _v280_context(registry, trusted_root, policy, pins)
+    if db.execute("SELECT * FROM main.seal_root LIMIT 2").fetchall() != [(1, context, *seal_root)]:
+        return False
+    if db.execute("SELECT * FROM main.seal_head LIMIT 2").fetchall() != [(1, *seal_head)]:
+        return False
+    previous = seal_root
+    for sequence, generation, checkpoint, publication, digest, activation, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.seal_history ORDER BY sequence LIMIT 4097"):
+        candidate = (sequence, generation, checkpoint, publication, digest)
+        if (not _v280_anchor(candidate) or sequence != previous[0] + 1
+                or generation != previous[1] + 1):
+            return False
+        keys, signatures = (k1, k2), (s1, s2)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return False
+        message = v279_authority_seal_message(
+            registry=registry, trusted_root=trusted_root, expected_head=candidate[1:4],
+            policy_digest=policy, activation_digest=activation, protocol_version=279,
+            sequence=sequence, previous_seal_digest=previous[4], signer_pins=pins)
+        if v279_authority_seal_digest(message, keys, signatures) != digest:
+            return False
+        for key, sig in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, message)
+        previous = candidate
+    return previous == seal_head
+
+
+def _v280_publications_locked(source, db, *, registry, trusted_root, policy, history,
+                              root_activation_digest, seal_root, seal_head):
+    head = seal_head[1:4]
+    if history is None or history[-1][3] > head[0]:
+        return False
+    activation = _v272_activation_digest(history)
+    if not _v278_audit_locked(source, registry, trusted_root, head, history,
+            root_activation_digest, activation, policy, sealed=True):
+        return False
+    # Bind every retained seal, not merely the tip, to this exact verified
+    # publication snapshot and the roster history active at its generation.
+    checkpoints = {trusted_root[0]: trusted_root[1:]}
+    for generation, checkpoint, publication in source.execute(
+            "SELECT generation,checkpoint,publication FROM main.publication_history ORDER BY generation LIMIT 4097"):
+        checkpoints[generation] = (checkpoint, publication)
+    if checkpoints.get(seal_root[1]) != seal_root[2:4]:
+        return False
+    index = 0
+    active_digest = _v272_activation_digest(history[:1])
+    for generation, checkpoint, publication, activation in db.execute(
+            "SELECT generation,checkpoint,publication,activation FROM main.seal_history ORDER BY sequence LIMIT 4097"):
+        if checkpoints.get(generation) != (checkpoint, publication):
+            return False
+        while index + 1 < len(history) and history[index + 1][3] <= generation:
+            index += 1
+            active_digest = _v272_activation_digest(history[:index + 1])
+        if activation != active_digest:
+            return False
+    return True
+
+
+def _v280_paths(journal, ledger):
+    if any(type(p) is not str or not p or p == ":memory:" for p in (journal, ledger)):
+        raise ValueError("invalid custody path")
+    j, l = Path(journal).resolve(strict=True), Path(ledger).resolve(strict=True)
+    if j.samefile(l):
+        raise ValueError("custody databases must differ")
+    return j, l
+
+
+def append_v280_seal(journal, ledger, *, registry, trusted_root, root_activation_digest,
+                     seal_root, previous_seal_head, expected_seal_head,
+                     minimum_protocol_version, minimum_seal_sequence,
+                     external_signer_pins, seal_keys, seal_signatures, **anchors):
+    """Atomically store one externally signed seal with independently supplied anchors."""
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(previous_seal_head)
+                or not _v280_anchor(expected_seal_head)
+                or expected_seal_head[0] != previous_seal_head[0] + 1
+                or expected_seal_head[1] != previous_seal_head[1] + 1
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]
+                or type(seal_keys) is not tuple or len(seal_keys) != 2
+                or type(seal_signatures) is not tuple or len(seal_signatures) != 2):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        if set(external_signer_pins).intersection(internal):
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        common = dict(registry=registry, trusted_root=trusted_root, policy=policy,
+                      pins=external_signer_pins, seal_root=seal_root)
+        db = sqlite3.connect(j.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if not _v280_audit_locked(db, seal_head=previous_seal_head, **common):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                db.execute("INSERT INTO main.seal_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (*expected_seal_head, _v272_activation_digest(history),
+                            *seal_keys, *seal_signatures))
+                result = db.execute("UPDATE main.seal_head SET sequence=?,generation=?,checkpoint=?,"
+                    "publication=?,seal=? WHERE singleton=1 AND sequence=? AND generation=? "
+                    "AND checkpoint=? AND publication=? AND seal=?",
+                    (*expected_seal_head, *previous_seal_head))
+                if (result.rowcount != 1
+                        or not _v280_audit_locked(db, seal_head=expected_seal_head, **common)
+                        or not _v280_publications_locked(source, db, registry=registry,
+                            trusted_root=trusted_root, policy=policy, history=history,
+                            root_activation_digest=root_activation_digest,
+                            seal_root=seal_root, seal_head=expected_seal_head)):
+                    return False
+                db.commit()
+                return True
+            finally:
+                source.close()
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def verify_v280_seal_journal(journal, ledger, *, registry, trusted_root, root_activation_digest,
+                              seal_root, expected_seal_head, minimum_protocol_version,
+                              minimum_seal_sequence, external_signer_pins, **anchors):
+    """Read-only cross-audit against external exact head and version/sequence floors."""
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        if set(external_signer_pins).intersection(internal):
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if not _v280_audit_locked(db, registry=registry, trusted_root=trusted_root,
+                    policy=policy, pins=external_signer_pins, seal_root=seal_root,
+                    seal_head=expected_seal_head):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                return _v280_publications_locked(source, db, registry=registry,
+                    trusted_root=trusted_root, policy=policy, history=history,
+                    root_activation_digest=root_activation_digest,
+                    seal_root=seal_root, seal_head=expected_seal_head) is True
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
