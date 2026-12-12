@@ -8085,6 +8085,85 @@ def verify_v276_publication_ledger(ledger, *, registry, trusted_root, expected_h
         return False
 
 
+
+def verify_v277_publication_authority(ledger, *, registry, trusted_root,
+                                      expected_head, root_activation_digest,
+                                      expected_activation_digest, initial_epoch,
+                                      initial_pins, initial_roster_digest,
+                                      transitions, governance_pins, minimum_epoch,
+                                      minimum_roster_digest, final_epoch,
+                                      final_roster_digest):
+    """Read-only custody and historical authority audit on one SQLite snapshot.
+
+    Root/head and activation digests are independent external inputs, never
+    derived from the untrusted ledger. Pre-root activation checkpoints are
+    covered by the externally trusted root activation digest. This does not
+    retrieve external evidence or authorize issuance.
+    """
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)
+                or any(type(d) is not bytes or len(d) != 32 for d in
+                       (root_activation_digest, expected_activation_digest))):
+            return False
+        history = verify_v269_witness_succession(
+            registry_id=registry, initial_epoch=initial_epoch, initial_pins=initial_pins,
+            expected_initial_roster_digest=initial_roster_digest,
+            transitions=transitions, governance_pins=governance_pins,
+            minimum_epoch=minimum_epoch, minimum_roster_digest=minimum_roster_digest,
+            expected_final_epoch=final_epoch,
+            expected_final_roster_digest=final_roster_digest)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        root_history = tuple(entry for entry in history if entry[3] <= trusted_root[0])
+        if (not root_history
+                or _v272_activation_digest(root_history) != root_activation_digest
+                or _v272_activation_digest(history) != expected_activation_digest):
+            return False
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v276_audit_locked(connection, registry, trusted_root, expected_head) is not True:
+                return False
+            # Every transition at or after the custody root must match the
+            # authenticated checkpoint at exactly its activation generation.
+            activations = {entry[3]: entry[4] for entry in history[1:]
+                           if entry[3] >= trusted_root[0]}
+            if (trusted_root[0] in activations
+                    and activations.pop(trusted_root[0]) != trusted_root[1]):
+                return False
+            index = len(root_history) - 1
+            activation_digest = root_activation_digest
+            domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+            for generation, checkpoint, message, k1, k2 in connection.execute(
+                    "SELECT generation,checkpoint,message,key1,key2 FROM "
+                    "main.publication_history ORDER BY generation LIMIT 4097"):
+                if generation in activations and activations.pop(generation) != checkpoint:
+                    return False
+                if index + 1 < len(history) and history[index + 1][3] <= generation:
+                    index += 1
+                    activation_digest = _v272_activation_digest(history[:index + 1])
+                epoch, pins, roster_digest, _, _ = history[index]
+                # The v276 audit already checked canonical message encoding,
+                # both signatures, receipt digest and predecessor continuity.
+                value = json.loads(message[len(domain):])
+                if (value[2] != epoch
+                        or bytes.fromhex(value[3][2]) != roster_digest
+                        or bytes.fromhex(value[3][3]) != activation_digest
+                        or tuple(hashlib.sha256(key).digest() for key in (k1, k2)) != pins):
+                    return False
+            return not activations and index == len(history) - 1
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
 # v261: install signed replacement guards and preserve the original signed catalog.
 def _v261_storage_schema_manifest(connection):
     rows = connection.execute(
