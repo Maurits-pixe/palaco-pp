@@ -9650,10 +9650,17 @@ def v286_recovery_context(context, seal_head, roster_digest, tribunal_pins):
     return hashlib.sha256(b"PALACO-PP:RECOVERY-CUSTODY-CONTEXT:v286\x00" + message).digest()
 
 
+def _v293_legacy_recovery_writes_enabled():
+    """GO-13: no runtime option, caller token or database can enable legacy writes."""
+    return False
+
+
 def initialize_v286_recovery_journal(recovery, *, recovery_context, seal_head,
         roster_digest, tribunal_pins, decision_origin):
-    """Explicit local bootstrap from independent context and origin anchors."""
+    """Historical bootstrap; disabled in the v293 candidate runtime."""
     try:
+        if _v293_legacy_recovery_writes_enabled() is not True:
+            return False
         if (type(recovery) is not str or not recovery or recovery == ":memory:"
                 or type(decision_origin) is not bytes or len(decision_origin) != 32):
             return False
@@ -9730,6 +9737,9 @@ def _v286_run(recovery, journal, ledger, *, write, decision_origin,
     A later audit requires the exact current conflict set and external tip.
     """
     try:
+        if (write is not False or migrate is not False) and (
+                _v293_legacy_recovery_writes_enabled() is not True):
+            return False
         if type(recovery) is not str or not recovery or recovery == ":memory:":
             return False
         j, l = _v280_paths(journal, ledger)
@@ -9842,6 +9852,8 @@ def _v287_guarded(recovery, journal, ledger, *, operation, **anchors):
     Stable paths, SQLite locking semantics and cooperating storage are required.
     """
     try:
+        if operation != "verify" and _v293_legacy_recovery_writes_enabled() is not True:
+            return False
         if (operation not in ("seal", "append", "verify")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"
                 or any(k in anchors for k in ("barrier", "migrate", "write"))):
@@ -9962,6 +9974,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         custody_signatures=None, expected_custody_digest=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
+        if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
+            return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
                                  "external_conflict_restore")
@@ -10446,6 +10460,27 @@ def restore_v292_external_conflict(recovery, journal, ledger, **anchors):
     result = _v289_run(recovery, journal, ledger, operation="external_conflict_restore",
                        **anchors)
     return result if type(result) is bytes and len(result) == 32 else None
+
+
+
+# v293: an externally anchored, conflict-only decision boundary.
+# Legacy decision writers are disabled before any database is opened.
+def evaluate_v293_recovery_fence(recovery, journal, ledger, **anchors):
+    """The only positive forensic result is QUARANTINE, never write authority.
+
+    Missing or inconsistent external evidence remains DENY. Do not translate
+    a local historical audit's successful replay into a current authorization.
+    """
+    try:
+        verdict = audit_v292_external_conflict(recovery, journal, ledger, **anchors)
+        return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+    except Exception:
+        return "DENY"
+
+
+def append_v293_recovery_decision(recovery, journal, ledger, **anchors):
+    """GO-13 has no decision-writing authorization, even with valid custody."""
+    return False
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
