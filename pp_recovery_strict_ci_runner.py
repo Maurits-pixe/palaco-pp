@@ -8507,11 +8507,12 @@ def _v280_context(registry, trusted_root, policy, pins):
     return hashlib.sha256(b"PALACO-PP:SEAL-CUSTODY-CONTEXT:v280\x00" + message).digest()
 
 
-def _v280_catalog(connection):
+def _v280_catalog(connection, *, succession=False):
     rows = connection.execute(
         "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
-                 sql.split()[2], sql) for sql in _V280_SQL]
+                 sql.split()[2], sql) for sql in (_V280_SQL +
+                    (_V282_SQL if succession else ()))]
     expected.extend(("index", name, None) for name in
                     ("sqlite_autoindex_seal_history_1", "sqlite_autoindex_seal_history_2"))
     return sorted(rows) == sorted(expected)
@@ -8828,14 +8829,14 @@ def verify_v281_external_witness_succession(*, context, seal_root, initial_pins,
 
 
 def _v281_seals_locked(db, *, registry, trusted_root, policy, seal_root,
-                       seal_head, witness_history):
+                       seal_head, witness_history, succession=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     if (not _v280_anchor(seal_root) or not _v280_anchor(seal_head)
             or not 0 <= seal_head[0] - seal_root[0] <= 4096
             or seal_head[0] - seal_root[0] != seal_head[1] - seal_root[1]
             or not 0 <= seal_root[1] - trusted_root[0] <= 4096
             or not 0 <= seal_head[1] - trusted_root[0] <= 4096
-            or not _v280_catalog(db)):
+            or not _v280_catalog(db, succession=succession)):
         return False
     context = _v280_context(registry, trusted_root, policy, witness_history[0][1])
     if (db.execute("SELECT * FROM main.seal_root LIMIT 2").fetchall() != [(1, context, *seal_root)]
@@ -8927,6 +8928,170 @@ def verify_v281_external_seal_history(journal, ledger, *, registry, trusted_root
             db.close()
     except Exception:
         return False
+
+
+
+# v282: durable, append-only succession evidence in the same custody transaction.
+_V282_SQL = (
+    "CREATE TABLE seal_succession_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE seal_succession (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable succession'); END"
+    for table in ("seal_succession_root", "seal_succession") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable succession'); END"
+    for table, predicate in (("seal_succession_root", "singleton=NEW.singleton"),
+                             ("seal_succession", "epoch=NEW.epoch"))
+)
+
+
+def _v282_transition_bytes(transition):
+    # Input has already passed v281 cryptographic and strict type verification.
+    pins, sequence, predecessor, old_keys, old_sigs, new_keys, new_sigs = transition
+    return json.dumps([[p.hex() for p in pins], sequence, predecessor.hex(),
+                       [k.hex() for k in old_keys], [s.hex() for s in old_sigs],
+                       [k.hex() for k in new_keys], [s.hex() for s in new_sigs]],
+                      separators=(",", ":")).encode("ascii")
+
+
+def _v282_evidence_locked(db, initial_digest, transitions):
+    expected = [(epoch, _v282_transition_bytes(t))
+                for epoch, t in enumerate(transitions, start=2)]
+    return (db.execute("SELECT * FROM main.seal_succession_root LIMIT 2").fetchall()
+            == [(1, initial_digest)] and db.execute(
+                "SELECT epoch,evidence FROM main.seal_succession ORDER BY epoch LIMIT 1025"
+            ).fetchall() == expected)
+
+
+def _v282_run(journal, ledger, *, operation, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, previous_seal_head=None,
+        previous_roster_digest=None, seal_keys=None, seal_signatures=None, **anchors):
+    """Single custody write transaction; publication source is independently read-only."""
+    try:
+        if (operation not in ("seal", "append", "verify")
+                or not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witnesses = verify_v281_external_witness_succession(
+            context=context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witnesses is None or witnesses[-1][3] > expected_seal_head[0]:
+            return False
+        common = dict(registry=registry, trusted_root=trusted_root, policy=policy,
+                      seal_root=seal_root)
+        mode = "ro" if operation == "verify" else "rw"
+        db = sqlite3.connect(j.as_uri() + "?mode=" + mode, uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if operation == "verify":
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+            else:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+            if operation == "seal":
+                if not _v281_seals_locked(db, seal_head=expected_seal_head,
+                        witness_history=witnesses, **common):
+                    return False
+                for sql in _V282_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.seal_succession_root VALUES (1,?)",
+                           (external_initial_roster_digest,))
+                for epoch, transition in enumerate(external_transitions, start=2):
+                    db.execute("INSERT INTO main.seal_succession VALUES (?,?)",
+                               (epoch, _v282_transition_bytes(transition)))
+            elif operation == "append":
+                if (not _v280_anchor(previous_seal_head)
+                        or expected_seal_head[0] != previous_seal_head[0] + 1
+                        or expected_seal_head[1] != previous_seal_head[1] + 1
+                        or type(previous_roster_digest) is not bytes
+                        or len(previous_roster_digest) != 32
+                        or type(seal_keys) is not tuple or len(seal_keys) != 2
+                        or type(seal_signatures) is not tuple or len(seal_signatures) != 2):
+                    return False
+                prior = tuple(e for e in witnesses if e[3] <= previous_seal_head[0])
+                if (not prior or len(witnesses) - len(prior) not in (0, 1)
+                        or prior[-1][2] != previous_roster_digest
+                        or not _v281_seals_locked(db, seal_head=previous_seal_head,
+                                witness_history=prior, succession=True, **common)
+                        or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                    external_transitions[:len(prior)-1])):
+                    return False
+                if len(witnesses) != len(prior):
+                    db.execute("INSERT INTO main.seal_succession VALUES (?,?)",
+                               (witnesses[-1][0], _v282_transition_bytes(external_transitions[-1])))
+                db.execute("INSERT INTO main.seal_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (*expected_seal_head, _v272_activation_digest(history),
+                            *seal_keys, *seal_signatures))
+                result = db.execute("UPDATE main.seal_head SET sequence=?,generation=?,checkpoint=?,"
+                    "publication=?,seal=? WHERE singleton=1 AND sequence=? AND generation=? "
+                    "AND checkpoint=? AND publication=? AND seal=?",
+                    (*expected_seal_head, *previous_seal_head))
+                if result.rowcount != 1:
+                    return False
+            if (not _v281_seals_locked(db, seal_head=expected_seal_head,
+                        witness_history=witnesses, succession=True, **common)
+                    or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                external_transitions)):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                if not _v280_publications_locked(source, db, registry=registry,
+                        trusted_root=trusted_root, policy=policy, history=history,
+                        root_activation_digest=root_activation_digest,
+                        seal_root=seal_root, seal_head=expected_seal_head):
+                    return False
+                if operation != "verify":
+                    db.commit()
+                return True
+            finally:
+                source.close()
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def seal_v282_succession_journal(journal, ledger, **anchors):
+    """Explicit migration; older writers reject the additional catalog objects."""
+    return _v282_run(journal, ledger, operation="seal", **anchors)
+
+
+def append_v282_external_seal(journal, ledger, **anchors):
+    """Store optional successor evidence, new seal and head as one transaction."""
+    return _v282_run(journal, ledger, operation="append", **anchors)
+
+
+def verify_v282_succession_journal(journal, ledger, **anchors):
+    """Require sealed catalog and independently anchored exact transition history."""
+    return _v282_run(journal, ledger, operation="verify", **anchors)
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
