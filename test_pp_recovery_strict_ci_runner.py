@@ -16307,5 +16307,40 @@ class SeptupleSnapshotV258Tests(unittest.TestCase):
         self.assert_preserved()
 
 
+
+
+class SeventhReceiptShapeV259Tests(SeptupleSnapshotV258Tests):
+    def replace_field(self, index, value):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.store.database)) as db:
+            db.execute("PRAGMA recursive_triggers=OFF")
+            row = list(self.seventh[0])
+            row[index] = value
+            db.execute("INSERT OR REPLACE INTO pp_seventh_receipt_v256 VALUES (?,?,?,?,?,?)", row)
+            db.commit()
+
+    def test_oversized_statement_denied(self):
+        self.migrate()
+        self.replace_field(1, bytes(65537))
+        self.assertFalse(self.verify())
+
+    def test_wrong_storage_class_denied(self):
+        self.migrate()
+        self.replace_field(2, "x" * 32)
+        self.assertFalse(self.verify())
+
+    def test_oversized_signature_denied(self):
+        self.migrate()
+        self.replace_field(5, bytes(65537))
+        self.assertFalse(self.verify())
+
+    def test_invalid_shape_prevents_signature_verifier_call(self):
+        self.migrate()
+        self.replace_field(3, bytes(31))
+        with patch("pp_v255_signed_fence.verify_signed_sextuple_lineage_fence") as check:
+            self.assertFalse(self.verify())
+            check.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
