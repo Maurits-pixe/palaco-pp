@@ -9626,10 +9626,11 @@ _V286_SQL = (
 )
 
 
-def _v286_catalog(db, *, barrier=False):
+def _v286_catalog(db, *, barrier=False, succession=False):
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
                  sql.split()[2], sql) for sql in (_V286_SQL +
-                    (_V287_SQL if barrier else ()))]
+                    (_V287_SQL if barrier else ()) +
+                    (_V289_SQL if succession else ()))]
     expected.append(("index", "sqlite_autoindex_recovery_history_1", None))
     return sorted(expected) == sorted(db.execute(
         "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall())
@@ -9907,11 +9908,11 @@ def verify_v288_tribunal_succession(*, context, seal_head, decision_origin,
 
 
 def _v288_recovery_locked(db, *, recovery_context, seal_head, roster_digest,
-                           origin, head, current_conflicts, witnesses):
+                           origin, head, current_conflicts, witnesses, succession=False, exact=True):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     if (not _v286_anchor(head) or head[0] < 1
             or type(origin) is not bytes or len(origin) != 32
-            or not _v286_catalog(db, barrier=True)):
+            or not _v286_catalog(db, barrier=True, succession=succession)):
         return False
     context = v286_recovery_context(recovery_context, seal_head, roster_digest, witnesses[0][1])
     if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
@@ -9946,21 +9947,18 @@ def _v288_recovery_locked(db, *, recovery_context, seal_head, roster_digest,
             Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
         previous, prior_conflicts = (seq, digest), set(conflicts)
     return (previous == head and index == len(witnesses)-1
-            and prior_conflicts == set(current_conflicts))
+            and (not exact or prior_conflicts == set(current_conflicts)))
 
 
-def verify_v288_recovery_authority(recovery, journal, ledger, *, decision_origin,
+def _v289_run(recovery, journal, ledger, *, decision_origin, operation, 
+        previous_recovery_head=None, previous_tribunal_roster_digest=None,
         tribunal_initial_pins, tribunal_initial_roster_digest, tribunal_transitions,
         tribunal_minimum_epoch, tribunal_minimum_roster_digest,
         tribunal_final_epoch, tribunal_final_roster_digest, **anchors):
-    """Audit historical tribunal authority under three local writer reservations.
-
-    Transition evidence and exact initial/minimum/final roster digests are external
-    inputs. This is a read-only audit; it neither persists transitions nor enables
-    a rotating writer or releases quarantine.
-    """
+    """Verify or persist tribunal authority under three local writer reservations."""
     try:
-        if type(recovery) is not str or not recovery or recovery == ":memory:":
+        if (operation not in ("legacy_verify", "seal", "append", "verify")
+                or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
         path = Path(recovery).resolve(strict=True)
@@ -10017,17 +10015,112 @@ def verify_v288_recovery_authority(recovery, journal, ledger, *, decision_origin
                                      timeout=5, isolation_level=None)
                 stack.callback(db.close)
                 db.execute("PRAGMA trusted_schema=OFF")
+                if source == path and operation in ("seal", "append"):
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("PRAGMA recursive_triggers=ON")
                 db.execute("BEGIN IMMEDIATE")
                 stack.callback(db.rollback)
             if verify_v285_recovery_decision(str(j), str(l), **anchors) not in (
                     "KEEP_QUARANTINE", "RECOMMEND_RECOVERY"):
                 return False
-            return _v288_recovery_locked(db, recovery_context=recovery_context,
-                    seal_head=seal_head, roster_digest=roster, origin=decision_origin,
-                    head=head, current_conflicts=anchors["conflict_digests"],
-                    witnesses=witnesses) is True
+            common = dict(recovery_context=recovery_context, seal_head=seal_head,
+                          roster_digest=roster, origin=decision_origin,
+                          current_conflicts=anchors["conflict_digests"])
+            if operation == "legacy_verify":
+                return _v288_recovery_locked(db, head=head, witnesses=witnesses, **common) is True
+            if operation == "seal":
+                if not _v288_recovery_locked(db, head=head, witnesses=witnesses, **common):
+                    return False
+                for sql in _V289_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.tribunal_succession_root VALUES (1,?)",
+                           (tribunal_initial_roster_digest,))
+                for epoch, transition in enumerate(tribunal_transitions, start=2):
+                    db.execute("INSERT INTO main.tribunal_succession VALUES (?,?)",
+                               (epoch, _v282_transition_bytes(transition)))
+            elif operation == "append":
+                if (not _v286_anchor(previous_recovery_head)
+                        or head[0] != previous_recovery_head[0]+1
+                        or anchors["previous_decision_digest"] != previous_recovery_head[1]
+                        or type(previous_tribunal_roster_digest) is not bytes
+                        or len(previous_tribunal_roster_digest) != 32):
+                    return False
+                prior = tuple(e for e in witnesses if e[3] <= previous_recovery_head[0])
+                if (not prior or len(witnesses)-len(prior) not in (0, 1)
+                        or prior[-1][2] != previous_tribunal_roster_digest
+                        or not _v288_recovery_locked(db, head=previous_recovery_head,
+                            witnesses=prior, succession=True, exact=False, **common)
+                        or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
+                                                     tribunal_transitions[:len(prior)-1])):
+                    return False
+                if len(witnesses) != len(prior):
+                    db.execute("INSERT INTO main.tribunal_succession VALUES (?,?)",
+                               (witnesses[-1][0], _v282_transition_bytes(tribunal_transitions[-1])))
+                db.execute("INSERT INTO main.recovery_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*head, previous_recovery_head[1], b"".join(anchors["conflict_digests"]),
+                     anchors["decision"], anchors["plan_digest"],
+                     *anchors["tribunal_keys"], *anchors["tribunal_signatures"]))
+                result = db.execute("UPDATE main.recovery_head SET sequence=?,digest=? "
+                    "WHERE singleton=1 AND sequence=? AND digest=?", (*head, *previous_recovery_head))
+                if result.rowcount != 1:
+                    return False
+            if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
+                                        succession=True, **common)
+                    or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
+                                                tribunal_transitions)):
+                return False
+            if operation in ("seal", "append"):
+                db.commit()
+            return True
     except Exception:
         return False
+
+
+
+# v289: immutable tribunal transition evidence in recovery custody.
+_V289_SQL = (
+    "CREATE TABLE tribunal_succession_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE tribunal_succession (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable tribunal succession'); END"
+    for table in ("tribunal_succession_root", "tribunal_succession") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable tribunal succession'); END"
+    for table, predicate in (("tribunal_succession_root", "singleton=NEW.singleton"),
+                             ("tribunal_succession", "epoch=NEW.epoch"))
+)
+
+
+def _v289_evidence_locked(db, initial_digest, transitions):
+    expected = [(epoch, _v282_transition_bytes(t))
+                for epoch, t in enumerate(transitions, start=2)]
+    return (db.execute("SELECT * FROM main.tribunal_succession_root LIMIT 2").fetchall()
+            == [(1, initial_digest)] and db.execute(
+                "SELECT epoch,evidence FROM main.tribunal_succession ORDER BY epoch LIMIT 1025"
+            ).fetchall() == expected)
+
+
+def verify_v288_recovery_authority(recovery, journal, ledger, **anchors):
+    """Legacy read-only audit; refuses the new v289 catalog."""
+    return _v289_run(recovery, journal, ledger, operation="legacy_verify", **anchors)
+
+
+def seal_v289_tribunal_journal(recovery, journal, ledger, **anchors):
+    """Seal a verified nonempty v287 recovery journal; no quarantine release."""
+    return _v289_run(recovery, journal, ledger, operation="seal", **anchors)
+
+
+def append_v289_recovery_decision(recovery, journal, ledger, **anchors):
+    """Atomically persist optional tribunal succession, advice, and head."""
+    return _v289_run(recovery, journal, ledger, operation="append", **anchors)
+
+
+def verify_v289_tribunal_journal(recovery, journal, ledger, **anchors):
+    """Audit the sealed journal and exact externally anchored tribunal history."""
+    return _v289_run(recovery, journal, ledger, operation="verify", **anchors)
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
