@@ -19082,5 +19082,160 @@ class ExternalAuthoritySealV279Tests(unittest.TestCase):
         self.assertIs(self.verify(ledger=restored, expected_head=old_head, **old), False)
 
 
+
+class DurableExternalSealJournalV280Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = ExternalAuthoritySealV279Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.authority = self.fixture.fixture
+        self.ledger = self.authority.custody.path
+        self.journal = str(Path(self.ledger).with_name("v280-seals.sqlite"))
+        self.root = (0, *self.authority.custody.root, self.fixture.previous)
+        self.previous = self.root
+        a = self.authority.audit_args()
+        self.policy = self.runner._v278_policy_digest(
+            a["registry"], a["trusted_root"], a["root_activation_digest"],
+            a["roster_initial_digest"], a["governance_pins"])
+        self.assertIs(self.runner.initialize_v280_seal_journal(
+            self.journal, registry=a["registry"], trusted_root=a["trusted_root"],
+            policy_digest=self.policy, external_signer_pins=self.fixture.seal["external_signer_pins"],
+            seal_root=self.root), True)
+
+    def head(self):
+        seal = self.fixture.seal
+        return (seal["seal_sequence"], *self.authority.head, seal["expected_seal_digest"])
+
+    def common(self):
+        a = self.authority.audit_args()
+        a.pop("ledger")
+        a.pop("expected_head")
+        a.pop("expected_activation_digest")
+        a.update(journal=self.journal, ledger=self.ledger, seal_root=self.root,
+                 expected_seal_head=self.head(), minimum_protocol_version=279,
+                 minimum_seal_sequence=self.head()[0],
+                 external_signer_pins=self.fixture.seal["external_signer_pins"])
+        return a
+
+    def append(self, **changes):
+        a = self.common()
+        a.update(previous_seal_head=self.previous,
+                 seal_keys=self.fixture.seal["seal_keys"],
+                 seal_signatures=self.fixture.seal["seal_signatures"])
+        a.update(changes)
+        return self.runner.append_v280_seal(**a)
+
+    def verify(self, **changes):
+        a = self.common()
+        a.update(changes)
+        return self.runner.verify_v280_seal_journal(**a)
+
+    def advance(self):
+        self.previous = self.head()
+        self.authority.custody.advance()
+        self.assertIs(self.authority.append(), True)
+        self.authority.head = self.authority.custody.current()
+        self.fixture.seal = self.fixture.signed_seal(
+            sequence=self.previous[0]+1, previous=self.previous[4])
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.journal)) as db:
+            return tuple(tuple(db.execute("SELECT * FROM " + table + " ORDER BY 1"))
+                         for table in ("seal_root", "seal_head", "seal_history"))
+
+    def test_three_seals_and_independent_reopen(self):
+        for i in range(3):
+            before = self.snapshot()
+            self.assertIs(self.append(), True)
+            self.assertIs(self.verify(), True)
+            after = self.snapshot()
+            self.assertEqual(after[0], before[0])
+            self.assertEqual(after[2][:-1], before[2])
+            self.assertEqual(len(after[2]), i+1)
+            if i < 2:
+                self.advance()
+
+    def test_replay_and_wrong_predecessor_fail_closed(self):
+        self.assertIs(self.append(), True)
+        state = self.snapshot()
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), state)
+        self.advance()
+        valid = self.fixture.seal
+        self.fixture.seal = self.fixture.signed_seal(
+            sequence=2, previous=hashlib.sha256(b"conflicting predecessor").digest())
+        self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), state)
+        self.fixture.seal = valid
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+
+    def test_invalid_signature_and_cross_audit_failure_roll_back(self):
+        before = self.snapshot()
+        signatures = self.fixture.seal["seal_signatures"]
+        self.assertIs(self.append(seal_signatures=(bytes(64), signatures[1])), False)
+        self.assertEqual(self.snapshot(), before)
+        original = self.runner._v280_publications_locked
+        def reject(source, db, **kwargs):
+            self.assertTrue(source.in_transaction)
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seal_history").fetchone(), (1,))
+            self.assertIs(original(source, db, **kwargs), True)
+            return False
+        with patch.object(self.runner, "_v280_publications_locked", side_effect=reject):
+            self.assertIs(self.append(), False)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.append(), True)
+
+    def test_concurrent_append_only_one_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        def submit():
+            barrier.wait()
+            return self.append()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.submit(submit), pool.submit(submit)
+            self.assertEqual(sorted((a.result(timeout=30), b.result(timeout=30))), [False, True])
+        self.assertIs(self.verify(), True)
+        self.assertEqual(len(self.snapshot()[2]), 1)
+
+    def test_old_journal_and_version_floors_rejected(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        restored = str(Path(self.journal).with_name("v280-restored.sqlite"))
+        with closing(sqlite3.connect(self.journal)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.advance()
+        self.assertIs(self.append(), True)
+        self.assertIs(self.verify(), True)
+        self.assertIs(self.verify(journal=restored), False)
+        self.assertIs(self.verify(minimum_protocol_version=278), False)
+        self.assertIs(self.verify(minimum_seal_sequence=3), False)
+        self.assertIs(self.verify(journal=self.ledger), False)
+
+    def test_immutable_root_and_history(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.append(), True)
+        before = self.snapshot()
+        with closing(sqlite3.connect(self.journal)) as db:
+            for table in ("seal_root", "seal_history"):
+                for sql in ("UPDATE " + table + " SET seal=seal",
+                            "DELETE FROM " + table,
+                            "INSERT OR REPLACE INTO " + table + " SELECT * FROM " + table):
+                    with self.subTest(sql=sql):
+                        with self.assertRaises(sqlite3.IntegrityError):
+                            db.execute(sql)
+                        db.rollback()
+        self.assertEqual(self.snapshot(), before)
+        self.assertIs(self.verify(), True)
+
+
 if __name__ == "__main__":
     unittest.main()
