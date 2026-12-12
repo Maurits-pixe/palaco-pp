@@ -9958,11 +9958,13 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         tribunal_final_epoch, tribunal_final_roster_digest,
         checkpoint_pins=None, checkpoint_origin=None, expected_checkpoint_digest=None,
         primary_checkpoints=None, observed_checkpoints=None,
-        expected_conflict_digest=None, **anchors):
+        expected_conflict_digest=None, custody_pins=None, custody_keys=None,
+        custody_signatures=None, expected_custody_digest=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
-                                 "conflict_record", "conflict_verify")
+                                 "conflict_record", "conflict_verify", "external_conflict_verify",
+                                 "external_conflict_restore")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10020,7 +10022,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                      timeout=5, isolation_level=None)
                 stack.callback(db.close)
                 db.execute("PRAGMA trusted_schema=OFF")
-                if source == path and operation in ("seal", "append", "conflict_record"):
+                if source == path and operation in ("seal", "append", "conflict_record",
+                                                   "external_conflict_restore"):
                     db.execute("PRAGMA synchronous=FULL")
                     db.execute("PRAGMA recursive_triggers=ON")
                 db.execute("BEGIN IMMEDIATE")
@@ -10070,18 +10073,28 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 if result.rowcount != 1:
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
-                                        succession=True, conflict=operation == "conflict_verify", **common)
+                                        succession=True, conflict=operation in ("conflict_verify",
+                                            "external_conflict_verify"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
-            if operation in ("checkpoint", "conflict_record", "conflict_verify"):
+            if operation in ("checkpoint", "conflict_record", "conflict_verify",
+                             "external_conflict_verify", "external_conflict_restore"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
                     return "DENY"
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
-                if operation == "conflict_verify":
+                if operation in ("external_conflict_verify", "external_conflict_restore"):
+                    forbidden.update(checkpoint_pins)
+                    if not verify_v292_custody_receipt(
+                            checkpoint_context, head, expected_checkpoint_digest,
+                            expected_conflict_digest, custody_pins, custody_keys,
+                            custody_signatures, expected_custody_digest,
+                            forbidden_pins=tuple(sorted(forbidden))):
+                        return "DENY"
+                if operation in ("conflict_verify", "external_conflict_verify"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10102,10 +10115,12 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
-                if operation == "conflict_verify":
+                if operation in ("conflict_verify", "external_conflict_verify"):
                     return "QUARANTINE"
                 evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
                 digest = _v291_conflict_digest(checkpoint_context, evidence)
+                if operation == "external_conflict_restore" and digest != expected_conflict_digest:
+                    return "DENY"
                 for sql in _V291_SQL:
                     db.execute(sql)
                 db.execute("INSERT INTO main.authority_conflict VALUES (1,?,?)", (digest, evidence))
@@ -10362,6 +10377,75 @@ def audit_v291_authority_conflict(recovery, journal, ledger, **anchors):
     """Reconstruct signed views using independently retained conflict and primary anchors."""
     verdict = _v289_run(recovery, journal, ledger, operation="conflict_verify", **anchors)
     return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+
+
+
+# v292: external conflict-only custody. No clearance or execution receipt exists.
+def v292_custody_message(context, head, primary_digest, conflict_digest, pins):
+    if (not _v286_anchor(head) or head[0] < 1
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, primary_digest, conflict_digest, *pins))
+            or pins[0] >= pins[1]):
+        raise ValueError("invalid external conflict custody")
+    return (b"PALACO-PP:EXTERNAL-CONFLICT-CUSTODY:v292\x00" + context +
+            head[0].to_bytes(8, "big") + head[1] + primary_digest +
+            conflict_digest + b"".join(pins))
+
+
+def v292_custody_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid custody receipt")
+    return hashlib.sha256(b"PALACO-PP:EXTERNAL-CONFLICT-RECEIPT:v292\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def verify_v292_custody_receipt(context, head, primary_digest, conflict_digest,
+                                pins, keys, signatures, expected_digest, *,
+                                forbidden_pins):
+    """Authenticate a positive conflict receipt against independent trust inputs."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        message = v292_custody_message(context, head, primary_digest, conflict_digest, pins)
+        if (type(expected_digest) is not bytes or len(expected_digest) != 32
+                or type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or v292_custody_digest(message, keys, signatures) != expected_digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def audit_v292_external_conflict(recovery, journal, ledger, **anchors):
+    """Revalidate externally anchored permanent conflict under three reservations.
+
+    Missing, altered or rolled-back local evidence is DENY, never clearance.
+    External pins and receipt digest must come from independent trusted custody.
+    """
+    verdict = _v289_run(recovery, journal, ledger, operation="external_conflict_verify",
+                        **anchors)
+    return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+
+
+def restore_v292_external_conflict(recovery, journal, ledger, **anchors):
+    """Reinstall only the exact externally anchored freeze on matching custody.
+
+    A valid receipt alone is insufficient: both original signed checkpoint
+    histories must be supplied and verified against the locked recovery journal.
+    Never changes a recovery decision or authorizes execution.
+    """
+    result = _v289_run(recovery, journal, ledger, operation="external_conflict_restore",
+                       **anchors)
+    return result if type(result) is bytes and len(result) == 32 else None
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
