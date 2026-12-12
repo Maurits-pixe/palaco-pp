@@ -8507,14 +8507,17 @@ def _v280_context(registry, trusted_root, policy, pins):
     return hashlib.sha256(b"PALACO-PP:SEAL-CUSTODY-CONTEXT:v280\x00" + message).digest()
 
 
-def _v280_catalog(connection, *, succession=False):
+def _v280_catalog(connection, *, succession=False, quarantine=False):
     rows = connection.execute(
         "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
                  sql.split()[2], sql) for sql in (_V280_SQL +
-                    (_V282_SQL if succession else ()))]
+                    (_V282_SQL if succession else ()) +
+                    (_V284_SQL if quarantine else ()))]
     expected.extend(("index", name, None) for name in
                     ("sqlite_autoindex_seal_history_1", "sqlite_autoindex_seal_history_2"))
+    if quarantine:
+        expected.append(("index", "sqlite_autoindex_seal_conflict_1", None))
     return sorted(rows) == sorted(expected)
 
 
@@ -8829,14 +8832,14 @@ def verify_v281_external_witness_succession(*, context, seal_root, initial_pins,
 
 
 def _v281_seals_locked(db, *, registry, trusted_root, policy, seal_root,
-                       seal_head, witness_history, succession=False):
+                       seal_head, witness_history, succession=False, quarantine=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     if (not _v280_anchor(seal_root) or not _v280_anchor(seal_head)
             or not 0 <= seal_head[0] - seal_root[0] <= 4096
             or seal_head[0] - seal_root[0] != seal_head[1] - seal_root[1]
             or not 0 <= seal_root[1] - trusted_root[0] <= 4096
             or not 0 <= seal_head[1] - trusted_root[0] <= 4096
-            or not _v280_catalog(db, succession=succession)):
+            or not _v280_catalog(db, succession=succession, quarantine=quarantine)):
         return False
     context = _v280_context(registry, trusted_root, policy, witness_history[0][1])
     if (db.execute("SELECT * FROM main.seal_root LIMIT 2").fetchall() != [(1, context, *seal_root)]
@@ -8971,10 +8974,12 @@ def _v282_run(journal, ledger, *, operation, registry, trusted_root,
         minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
         external_transitions, external_minimum_epoch, external_minimum_roster_digest,
         external_final_epoch, external_final_roster_digest, previous_seal_head=None,
-        previous_roster_digest=None, seal_keys=None, seal_signatures=None, **anchors):
+        previous_roster_digest=None, seal_keys=None, seal_signatures=None,
+        quarantine_pins=None, quarantine_origin=None, **anchors):
     """Single custody write transaction; publication source is independently read-only."""
     try:
-        if (operation not in ("seal", "append", "verify")
+        if (operation not in ("seal", "append", "verify", "seal_quarantine",
+                                  "append_quarantine", "verify_quarantine")
                 or not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
                 or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
                 or type(minimum_seal_sequence) is not int
@@ -9000,11 +9005,22 @@ def _v282_run(journal, ledger, *, operation, registry, trusted_root,
             return False
         common = dict(registry=registry, trusted_root=trusted_root, policy=policy,
                       seal_root=seal_root)
-        mode = "ro" if operation == "verify" else "rw"
+        quarantine = operation.endswith("_quarantine")
+        read_only = operation in ("verify", "verify_quarantine")
+        if quarantine:
+            for entry in witnesses:
+                internal.update(entry[1])
+            qcontext = v283_attestation_context(context, seal_root,
+                        external_initial_roster_digest, quarantine_pins)
+            if (set(quarantine_pins).intersection(internal)
+                    or type(quarantine_origin) is not bytes or len(quarantine_origin) != 32):
+                return False
+            qconfig = (1, qcontext, quarantine_origin, *quarantine_pins)
+        mode = "ro" if read_only else "rw"
         db = sqlite3.connect(j.as_uri() + "?mode=" + mode, uri=True, timeout=5, isolation_level=None)
         try:
             db.execute("PRAGMA trusted_schema=OFF")
-            if operation == "verify":
+            if read_only:
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
             else:
@@ -9022,7 +9038,18 @@ def _v282_run(journal, ledger, *, operation, registry, trusted_root,
                 for epoch, transition in enumerate(external_transitions, start=2):
                     db.execute("INSERT INTO main.seal_succession VALUES (?,?)",
                                (epoch, _v282_transition_bytes(transition)))
-            elif operation == "append":
+            elif operation == "seal_quarantine":
+                if (not _v281_seals_locked(db, seal_head=expected_seal_head,
+                            witness_history=witnesses, succession=True, **common)
+                        or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                    external_transitions)):
+                    return False
+                for sql in _V284_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.seal_quarantine_root VALUES (?,?,?,?,?)", qconfig)
+            elif operation in ("append", "append_quarantine"):
+                if quarantine and not _v284_clear_locked(db, qconfig):
+                    return False
                 if (not _v280_anchor(previous_seal_head)
                         or expected_seal_head[0] != previous_seal_head[0] + 1
                         or expected_seal_head[1] != previous_seal_head[1] + 1
@@ -9035,7 +9062,7 @@ def _v282_run(journal, ledger, *, operation, registry, trusted_root,
                 if (not prior or len(witnesses) - len(prior) not in (0, 1)
                         or prior[-1][2] != previous_roster_digest
                         or not _v281_seals_locked(db, seal_head=previous_seal_head,
-                                witness_history=prior, succession=True, **common)
+                                witness_history=prior, succession=True, quarantine=quarantine, **common)
                         or not _v282_evidence_locked(db, external_initial_roster_digest,
                                                     external_transitions[:len(prior)-1])):
                     return False
@@ -9052,9 +9079,11 @@ def _v282_run(journal, ledger, *, operation, registry, trusted_root,
                 if result.rowcount != 1:
                     return False
             if (not _v281_seals_locked(db, seal_head=expected_seal_head,
-                        witness_history=witnesses, succession=True, **common)
+                        witness_history=witnesses, succession=True, quarantine=quarantine, **common)
                     or not _v282_evidence_locked(db, external_initial_roster_digest,
                                                 external_transitions)):
+                return False
+            if quarantine and not _v284_clear_locked(db, qconfig):
                 return False
             source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
             try:
@@ -9066,7 +9095,7 @@ def _v282_run(journal, ledger, *, operation, registry, trusted_root,
                         root_activation_digest=root_activation_digest,
                         seal_root=seal_root, seal_head=expected_seal_head):
                     return False
-                if operation != "verify":
+                if not read_only:
                     db.commit()
                 return True
             finally:
@@ -9269,6 +9298,182 @@ def audit_v283_succession_checkpoints(journal, ledger, *, registry, trusted_root
             db.close()
     except Exception:
         return "DENY"
+
+
+
+# v284: same-database quarantine latch; no release or deletion API.
+_V284_SQL = (
+    "CREATE TABLE seal_quarantine_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, origin BLOB NOT NULL, pin1 BLOB NOT NULL, pin2 BLOB NOT NULL)",
+    "CREATE TABLE seal_conflict (digest BLOB PRIMARY KEY NOT NULL, evidence BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable quarantine'); END"
+    for table in ("seal_quarantine_root", "seal_conflict") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable quarantine'); END"
+    for table, predicate in (("seal_quarantine_root", "singleton=NEW.singleton"),
+                             ("seal_conflict", "digest=NEW.digest"))
+) + tuple(
+    "CREATE TRIGGER quarantine_block_" + table + " BEFORE " + op + " ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM seal_conflict) BEGIN SELECT RAISE(ABORT, 'active quarantine'); END"
+    for table, op in (("seal_history", "INSERT"), ("seal_succession", "INSERT"),
+                      ("seal_head", "UPDATE"))
+)
+
+
+def _v284_clear_locked(db, config):
+    return (_v280_catalog(db, succession=True, quarantine=True)
+            and db.execute("SELECT * FROM main.seal_quarantine_root LIMIT 2").fetchall() == [config]
+            and db.execute("SELECT 1 FROM main.seal_conflict LIMIT 1").fetchone() is None)
+
+
+def seal_v284_quarantine_journal(journal, ledger, **anchors):
+    """Explicit synthetic migration of an existing v282 journal."""
+    return _v282_run(journal, ledger, operation="seal_quarantine", **anchors)
+
+
+def append_v284_external_seal(journal, ledger, **anchors):
+    """Admission and quarantine check share the same BEGIN IMMEDIATE transaction."""
+    return _v282_run(journal, ledger, operation="append_quarantine", **anchors)
+
+
+def verify_v284_clear_journal(journal, ledger, **anchors):
+    """Return False if quarantined, malformed, or not independently verified."""
+    return _v282_run(journal, ledger, operation="verify_quarantine", **anchors)
+
+
+def _v284_encode_view(records):
+    return [[list(r[0][:2]) + [d.hex() for d in r[0][2:]],
+             r[1], r[2].hex(), r[3].hex(), r[4].hex(),
+             [k.hex() for k in r[5]], [sig.hex() for sig in r[6]]] for r in records]
+
+
+def _v284_decode_view(records):
+    if type(records) is not list or not 1 <= len(records) <= 4096:
+        raise ValueError("conflict view")
+    result = []
+    for r in records:
+        if type(r) is not list or len(r) != 7 or type(r[0]) is not list or len(r[0]) != 5:
+            raise ValueError("conflict record")
+        result.append((tuple(r[0][:2]) + tuple(bytes.fromhex(d) for d in r[0][2:]),
+                       r[1], bytes.fromhex(r[2]), bytes.fromhex(r[3]), bytes.fromhex(r[4]),
+                       tuple(bytes.fromhex(k) for k in r[5]),
+                       tuple(bytes.fromhex(sig) for sig in r[6])))
+    return tuple(result)
+
+
+def _v284_conflict_evidence(context, root, origin, pins, primary_view, observed_view):
+    primary = _v283_view(context, root, origin, pins, primary_view)
+    observed = _v283_view(context, root, origin, pins, observed_view)
+    if primary is None or observed is None:
+        return None
+    for index, (a, b) in enumerate(zip(primary, observed)):
+        if a[:4] != b[:4]:
+            # Preserve the complete signed prefixes up to the earliest conflict.
+            # Sort the pair so reversing observation order is idempotent.
+            views = [_v284_encode_view(v[:index+1]) for v in (primary_view, observed_view)]
+            views.sort(key=lambda v: json.dumps(v, separators=(",", ":")))
+            encoded = json.dumps(views, separators=(",", ":")).encode("ascii")
+            if len(encoded) > 8 * 1024 * 1024:
+                return None
+            return encoded
+    return None
+
+
+def _v284_conflict_digest(context, origin, evidence):
+    return hashlib.sha256(b"PALACO-PP:QUARANTINE-CONFLICT:v284\x00" +
+        context + origin + evidence).digest()
+
+
+def _v284_conflicts_locked(db, context, root, origin, pins):
+    if (not _v280_catalog(db, succession=True, quarantine=True)
+            or db.execute("SELECT * FROM main.seal_quarantine_root LIMIT 2").fetchall()
+                != [(1, context, origin, *pins)]
+            or db.execute("SELECT sequence,generation,checkpoint,publication,seal "
+                          "FROM main.seal_root LIMIT 2").fetchall() != [root]):
+        return None
+    rows = db.execute("SELECT digest,length(evidence) FROM main.seal_conflict "
+                      "ORDER BY digest LIMIT 17").fetchall()
+    if len(rows) > 16:
+        return None
+    digests = []
+    for digest, size in rows:
+        if (type(digest) is not bytes or len(digest) != 32
+                or type(size) is not int or not 1 <= size <= 8 * 1024 * 1024):
+            return None
+        evidence = db.execute("SELECT evidence FROM main.seal_conflict WHERE digest=?",
+                              (digest,)).fetchone()[0]
+        if type(evidence) is not bytes or _v284_conflict_digest(context, origin, evidence) != digest:
+            return None
+        value = json.loads(evidence)
+        if type(value) is not list or len(value) != 2:
+            return None
+        if _v284_conflict_evidence(context, root, origin, pins,
+                _v284_decode_view(value[0]), _v284_decode_view(value[1])) != evidence:
+            return None
+        digests.append(digest)
+    return tuple(digests)
+
+
+def _v284_conflict_store(journal, *, context, seal_root, attestation_origin,
+                         attestation_pins, primary_view=None, observed_view=None, write=False):
+    """Return a tuple of durable conflict digests, or None on invalid evidence/storage."""
+    try:
+        if (type(journal) is not str or not journal or journal == ":memory:"
+                or not _v280_anchor(seal_root)
+                or type(attestation_pins) is not tuple or len(attestation_pins) != 2
+                or any(type(d) is not bytes or len(d) != 32 for d in
+                       (context, attestation_origin, *attestation_pins))
+                or attestation_pins[0] >= attestation_pins[1]):
+            return None
+        origin, pins = attestation_origin, attestation_pins
+        mode = "rw" if write else "ro"
+        db = sqlite3.connect(Path(journal).resolve(strict=True).as_uri() + "?mode=" + mode,
+                             uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if write:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+            else:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+            existing = _v284_conflicts_locked(db, context, seal_root, origin, pins)
+            if existing is None or not write:
+                return existing
+            evidence = _v284_conflict_evidence(context, seal_root, origin, pins,
+                                               primary_view, observed_view)
+            if evidence is None:
+                return None
+            digest = _v284_conflict_digest(context, origin, evidence)
+            if digest not in existing:
+                if len(existing) >= 16:
+                    return None
+                db.execute("INSERT INTO main.seal_conflict VALUES (?,?)", (digest, evidence))
+            current = _v284_conflicts_locked(db, context, seal_root, origin, pins)
+            if current != tuple(sorted(set(existing) | {digest})):
+                return None
+            db.commit()
+            return current
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return None
+
+
+def record_v284_signed_conflict(journal, **anchors):
+    """Retain authenticated conflicting claims; no authorization or release."""
+    return _v284_conflict_store(journal, write=True, **anchors)
+
+
+def audit_v284_conflict_register(journal, **anchors):
+    """Independently replay retained evidence; None is fail-closed."""
+    return _v284_conflict_store(journal, write=False, **anchors)
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
