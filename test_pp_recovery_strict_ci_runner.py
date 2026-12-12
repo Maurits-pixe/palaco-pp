@@ -19768,5 +19768,113 @@ class DurableConstitutionalQuarantineV284Tests(unittest.TestCase):
         self.assertIs(self.verify(), True)
 
 
+
+class ConstitutionalRecoveryTribunalV285Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.quarantine = DurableConstitutionalQuarantineV284Tests()
+        self.quarantine.setUp()
+        self.addCleanup(self.quarantine.doCleanups)
+        self.runner = self.quarantine.runner
+        self.raw = self.quarantine.attest.raw
+        self.keys = tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                                 key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        self.context = hashlib.sha256(b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" +
+            self.quarantine.attest.context + self.quarantine.attest.origin).digest()
+        self.predecessor = hashlib.sha256(b"synthetic recovery origin").digest()
+        self.plan = hashlib.sha256(b"synthetic recovery plan").digest()
+        self.assertIs(self.quarantine.seal(), True)
+        self.conflicts = self.quarantine.record()
+        self.assertEqual(len(self.conflicts), 1)
+        self.receipt = self.signed_decision()
+
+    def signed_decision(self, *, keys=None, conflicts=None, decision="RECOMMEND_RECOVERY",
+                        plan=None, sequence=1, predecessor=None, head=None, roster=None):
+        keys = self.keys if keys is None else keys
+        keys = tuple(sorted(keys, key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+        public = tuple(self.raw(k) for k in keys)
+        pins = tuple(hashlib.sha256(k).digest() for k in public)
+        conflicts = self.conflicts if conflicts is None else conflicts
+        plan = self.plan if plan is None else plan
+        predecessor = self.predecessor if predecessor is None else predecessor
+        a = self.quarantine.common()
+        head = a["expected_seal_head"] if head is None else head
+        roster = a["external_final_roster_digest"] if roster is None else roster
+        message = self.runner.v285_recovery_message(
+            self.context, head, roster, conflicts, decision, plan, sequence, predecessor, pins)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(tribunal_pins=pins, tribunal_keys=public, tribunal_signatures=signatures,
+                    conflict_digests=conflicts, decision=decision, plan_digest=plan,
+                    decision_sequence=sequence, minimum_decision_sequence=sequence,
+                    previous_decision_digest=predecessor,
+                    expected_decision_digest=self.runner.v285_recovery_digest(
+                        message, public, signatures))
+
+    def verify(self, **changes):
+        args = self.quarantine.common()
+        args.update(self.receipt)
+        args.update(changes)
+        return self.runner.verify_v285_recovery_decision(**args)
+
+    def test_signed_recommendation_is_read_only_and_never_releases_quarantine(self):
+        before = self.quarantine.atomic.snapshot()
+        self.assertEqual(self.verify(), "RECOMMEND_RECOVERY")
+        self.assertEqual(self.quarantine.audit(), self.conflicts)
+        self.assertEqual(self.quarantine.atomic.snapshot(), before)
+        self.assertIs(self.quarantine.verify(), False)
+        self.quarantine.atomic.prepare_rotation()
+        self.assertIs(self.quarantine.append(), False)
+        self.assertEqual(self.quarantine.atomic.snapshot(), before)
+
+    def test_signed_keep_quarantine_decision(self):
+        self.assertEqual(self.verify(**self.signed_decision(decision="KEEP_QUARANTINE")),
+                         "KEEP_QUARANTINE")
+        self.assertIs(self.quarantine.verify(), False)
+
+    def test_both_signatures_and_external_digest_required(self):
+        for index in range(2):
+            bad = list(self.receipt["tribunal_signatures"])
+            bad[index] = bytes(64)
+            with self.subTest(index=index):
+                self.assertEqual(self.verify(tribunal_signatures=tuple(bad)), "DENY")
+        for field in ("expected_decision_digest", "previous_decision_digest",
+                      "plan_digest", "quarantine_origin"):
+            with self.subTest(field=field):
+                self.assertEqual(self.verify(**{field: bytes(32)}), "DENY")
+
+    def test_historical_and_attestation_keys_cannot_act_as_tribunal(self):
+        for keys in (self.quarantine.attest.rotation.old, self.quarantine.attest.keys):
+            with self.subTest(keys=keys):
+                self.assertEqual(self.verify(**self.signed_decision(keys=keys)), "DENY")
+
+    def test_incomplete_or_wrong_conflict_set_rejected_even_when_signed(self):
+        self.assertEqual(self.verify(**self.signed_decision(conflicts=(bytes(32),))), "DENY")
+        first = self.quarantine.attest.first
+        head = first[0][:4] + (hashlib.sha256(b"second v285 conflict").digest(),)
+        alternate = self.quarantine.attest.record(
+            head, 1, self.quarantine.attest.rotation.initial_digest, (),
+            self.quarantine.attest.origin)
+        current = self.quarantine.record(observed_view=(alternate,))
+        self.assertEqual(len(current), 2)
+        self.assertEqual(self.verify(), "DENY")
+        self.assertEqual(self.verify(**self.signed_decision(conflicts=current)),
+                         "RECOMMEND_RECOVERY")
+
+    def test_decision_sequence_and_conflicting_signed_recommendation(self):
+        self.assertEqual(self.verify(minimum_decision_sequence=2), "DENY")
+        self.assertEqual(self.verify(decision_sequence=True), "DENY")
+        alternate = self.signed_decision(plan=hashlib.sha256(b"alternate plan").digest())
+        self.assertEqual(self.verify(**alternate), "RECOMMEND_RECOVERY")
+        alternate["expected_decision_digest"] = self.receipt["expected_decision_digest"]
+        self.assertEqual(self.verify(**alternate), "DENY")
+
+    def test_signed_wrong_head_or_roster_is_denied(self):
+        a = self.quarantine.common()
+        head = a["expected_seal_head"][:4] + (bytes(32),)
+        receipt = self.signed_decision(head=head)
+        self.assertEqual(self.verify(expected_seal_head=head, **receipt), "DENY")
+        self.assertEqual(self.verify(**self.signed_decision(roster=bytes(32))), "DENY")
+
+
 if __name__ == "__main__":
     unittest.main()
