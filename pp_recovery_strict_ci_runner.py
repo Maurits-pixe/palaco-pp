@@ -9954,10 +9954,12 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         previous_recovery_head=None, previous_tribunal_roster_digest=None,
         tribunal_initial_pins, tribunal_initial_roster_digest, tribunal_transitions,
         tribunal_minimum_epoch, tribunal_minimum_roster_digest,
-        tribunal_final_epoch, tribunal_final_roster_digest, **anchors):
+        tribunal_final_epoch, tribunal_final_roster_digest,
+        checkpoint_pins=None, checkpoint_origin=None, expected_checkpoint_digest=None,
+        primary_checkpoints=None, observed_checkpoints=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
-        if (operation not in ("legacy_verify", "seal", "append", "verify")
+        if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10069,6 +10071,16 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
+            if operation == "checkpoint":
+                for entry in witnesses:
+                    forbidden.update(entry[1])
+                if set(checkpoint_pins).intersection(forbidden):
+                    return "DENY"
+                return _v290_checkpoints_locked(db, context=context, witnesses=witnesses,
+                    transitions=tribunal_transitions, checkpoint_pins=checkpoint_pins,
+                    checkpoint_origin=checkpoint_origin,
+                    expected_checkpoint_digest=expected_checkpoint_digest,
+                    primary_checkpoints=primary_checkpoints, observed_checkpoints=observed_checkpoints)
             if operation in ("seal", "append"):
                 db.commit()
             return True
@@ -10121,6 +10133,118 @@ def append_v289_recovery_decision(recovery, journal, ledger, **anchors):
 def verify_v289_tribunal_journal(recovery, journal, ledger, **anchors):
     """Audit the sealed journal and exact externally anchored tribunal history."""
     return _v289_run(recovery, journal, ledger, operation="verify", **anchors)
+
+
+
+# v290: independently pinned recovery-authority checkpoints, never execution authority.
+def v290_checkpoint_context(tribunal_context, pins, origin):
+    if (type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (tribunal_context, origin, *pins)) or pins[0] >= pins[1]):
+        raise ValueError("invalid recovery checkpoint context")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-AUTHORITY-CHECKPOINT-CONTEXT:v290\x00" +
+                            tribunal_context + origin + b"".join(pins)).digest()
+
+
+def v290_checkpoint_message(context, head, epoch, roster_digest, evidence_digest, predecessor):
+    if (not _v286_anchor(head) or head[0] < 1
+            or type(epoch) is not int or not 1 <= epoch <= 1025
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, roster_digest, evidence_digest, predecessor))):
+        raise ValueError("invalid recovery authority checkpoint")
+    return (b"PALACO-PP:RECOVERY-AUTHORITY-CHECKPOINT:v290\x00" + context +
+            head[0].to_bytes(8, "big") + head[1] + epoch.to_bytes(8, "big") +
+            roster_digest + evidence_digest + predecessor)
+
+
+def v290_checkpoint_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid recovery checkpoint receipt")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-AUTHORITY-RECEIPT:v290\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v290_view(context, origin, pins, records):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if type(records) is not tuple or not 1 <= len(records) <= 4096:
+        return None
+    previous = origin
+    result = []
+    for sequence, record in enumerate(records, start=1):
+        if type(record) is not tuple or len(record) != 7:
+            return None
+        head, epoch, roster, evidence, predecessor, keys, signatures = record
+        if not _v286_anchor(head) or head[0] != sequence or predecessor != previous:
+            return None
+        message = v290_checkpoint_message(context, head, epoch, roster, evidence, predecessor)
+        digest = v290_checkpoint_digest(message, keys, signatures)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return None
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        result.append((head, epoch, roster, evidence, digest))
+        previous = digest
+    return tuple(result)
+
+
+def v290_evidence_digest(initial_roster_digest, transitions):
+    if (type(initial_roster_digest) is not bytes or len(initial_roster_digest) != 32
+            or type(transitions) is not tuple or len(transitions) > 1024):
+        raise ValueError("invalid tribunal evidence")
+    digest = hashlib.sha256(b"PALACO-PP:TRIBUNAL-EVIDENCE-ROOT:v290\x00" +
+                            initial_roster_digest).digest()
+    for transition in transitions:
+        digest = _v290_evidence_step(digest, transition)
+    return digest
+
+
+def _v290_evidence_step(digest, transition):
+    evidence = _v282_transition_bytes(transition)
+    if len(evidence) > 4096:
+        raise ValueError("tribunal evidence bound")
+    return hashlib.sha256(b"PALACO-PP:TRIBUNAL-EVIDENCE-STEP:v290\x00" +
+                           digest + len(evidence).to_bytes(4, "big") + evidence).digest()
+
+
+def _v290_checkpoints_locked(db, *, context, witnesses, transitions,
+        checkpoint_pins, checkpoint_origin, expected_checkpoint_digest,
+        primary_checkpoints, observed_checkpoints):
+    """Compare signed views only after validating the primary against locked custody."""
+    if type(expected_checkpoint_digest) is not bytes or len(expected_checkpoint_digest) != 32:
+        return "DENY"
+    context = v290_checkpoint_context(context, checkpoint_pins, checkpoint_origin)
+    primary = _v290_view(context, checkpoint_origin, checkpoint_pins, primary_checkpoints)
+    observed = _v290_view(context, checkpoint_origin, checkpoint_pins, observed_checkpoints)
+    if primary is None or observed is None or primary[-1][4] != expected_checkpoint_digest:
+        return "DENY"
+    rows = db.execute("SELECT sequence,digest FROM main.recovery_history "
+                      "ORDER BY sequence LIMIT 4097").fetchall()
+    if len(rows) != len(primary):
+        return "DENY"
+    index = 0
+    evidence = v290_evidence_digest(witnesses[0][2], ())
+    for row, claim in zip(rows, primary):
+        while index+1 < len(witnesses) and witnesses[index+1][3] <= row[0]:
+            evidence = _v290_evidence_step(evidence, transitions[index])
+            index += 1
+        if claim[:4] != (tuple(row), witnesses[index][0], witnesses[index][2], evidence):
+            return "DENY"
+    # A shorter or longer observation is not itself equivocation.
+    if any(a[:4] != b[:4] for a, b in zip(primary, observed)):
+        return "QUARANTINE"
+    if len(primary) != len(observed) or observed[-1][4] != expected_checkpoint_digest:
+        return "DENY"
+    return "VERIFIED"
+
+
+def audit_v290_recovery_checkpoints(recovery, journal, ledger, **anchors):
+    """Read-only audit under all three writer reservations; never releases quarantine."""
+    verdict = _v289_run(recovery, journal, ledger, operation="checkpoint", **anchors)
+    return verdict if verdict in ("VERIFIED", "QUARANTINE") else "DENY"
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
