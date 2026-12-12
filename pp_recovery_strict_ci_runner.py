@@ -9972,14 +9972,15 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         primary_checkpoints=None, observed_checkpoints=None,
         expected_conflict_digest=None, custody_pins=None, custody_keys=None,
         custody_signatures=None, expected_custody_digest=None,
-        runtime_evidence=None, **anchors):
+        runtime_evidence=None, challenge_ledger=None, challenge_origin=None,
+        expected_challenge_head=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
-                                 "external_conflict_restore", "runtime_conflict_verify")
+                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10089,13 +10090,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
-                                            "external_conflict_verify", "runtime_conflict_verify"), **common)
+                                            "external_conflict_verify", "runtime_conflict_verify",
+                                            "runtime_challenge_consume"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
-                             "runtime_conflict_verify"):
+                             "runtime_conflict_verify", "runtime_challenge_consume"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10103,7 +10105,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
-                                 "runtime_conflict_verify"):
+                                 "runtime_conflict_verify", "runtime_challenge_consume"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10111,13 +10113,17 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             custody_signatures, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
-                if operation == "runtime_conflict_verify":
+                if operation in ("runtime_conflict_verify", "runtime_challenge_consume"):
+                    if type(runtime_evidence) is not dict:
+                        return "DENY"
+                    runtime_evidence = dict(runtime_evidence)
                     forbidden.update(custody_pins)
                     if (type(runtime_evidence) is not dict or not verify_v294_runtime_attestation(
                             checkpoint_context, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify",
+                                 "runtime_challenge_consume"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10138,6 +10144,29 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
+                if operation == "runtime_challenge_consume":
+                    if type(challenge_ledger) is not str or not challenge_ledger:
+                        return "DENY"
+                    cpath = Path(challenge_ledger).resolve(strict=True)
+                    if any(cpath.samefile(p) for p in (j, l, path)):
+                        return "DENY"
+                    # All three source reservations remain held through the
+                    # fourth database's single durable append.
+                    cdb = sqlite3.connect(cpath.as_uri() + "?mode=rw", uri=True,
+                                          timeout=5, isolation_level=None)
+                    stack.callback(cdb.close)
+                    cdb.execute("PRAGMA trusted_schema=OFF")
+                    cdb.execute("PRAGMA synchronous=FULL")
+                    cdb.execute("PRAGMA recursive_triggers=ON")
+                    cdb.execute("BEGIN IMMEDIATE")
+                    stack.callback(cdb.rollback)
+                    result = _v295_consume_locked(cdb, checkpoint_context,
+                        challenge_origin, expected_challenge_head,
+                        runtime_evidence["challenge"], runtime_evidence["expected_digest"])
+                    if result is None:
+                        return "DENY"
+                    cdb.commit()
+                    return result
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
                     return "QUARANTINE"
                 evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
@@ -10505,6 +10534,8 @@ _V294_FENCE_FUNCTIONS = (
     "evaluate_v293_recovery_fence", "verify_v292_custody_receipt",
     "audit_v292_external_conflict", "verify_v294_runtime_attestation",
     "_v294_active_source_matches", "evaluate_v294_attested_recovery_fence",
+    "_v295_consume_locked", "_v295_replay_locked",
+    "consume_v295_runtime_challenge",
 )
 
 
@@ -10601,6 +10632,123 @@ def evaluate_v294_attested_recovery_fence(recovery, journal, ledger, **anchors):
         return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
     except Exception:
         return "DENY"
+
+
+
+# v295: separately anchored, append-only local challenge consumption.
+# The trusted expected head must be retained outside this database; a hash
+# chain alone cannot detect rollback of both the ledger and its trust inputs.
+_V295_SQL = (
+    "CREATE TABLE runtime_challenge_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, origin BLOB NOT NULL)",
+    "CREATE TABLE runtime_challenge_history (sequence INTEGER PRIMARY KEY, challenge BLOB NOT NULL UNIQUE, attestation BLOB NOT NULL, predecessor BLOB NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_challenge_root_no_replace BEFORE INSERT ON runtime_challenge_root WHEN EXISTS (SELECT 1 FROM runtime_challenge_root) BEGIN SELECT RAISE(ABORT, 'immutable challenge root'); END",
+    "CREATE TRIGGER runtime_challenge_history_no_replace BEFORE INSERT ON runtime_challenge_history WHEN EXISTS (SELECT 1 FROM runtime_challenge_history WHERE sequence=NEW.sequence OR challenge=NEW.challenge) BEGIN SELECT RAISE(ABORT, 'challenge replay'); END",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable challenge history'); END"
+    for table in ("runtime_challenge_root", "runtime_challenge_history")
+    for op in ("UPDATE", "DELETE")
+)
+
+
+def _v295_catalog(db):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V295_SQL]
+    expected.append(("index", "sqlite_autoindex_runtime_challenge_history_1", None))
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall())
+
+
+def v295_challenge_genesis(context, origin):
+    if any(type(d) is not bytes or len(d) != 32 for d in (context, origin)):
+        raise ValueError("invalid challenge root")
+    return hashlib.sha256(b"PALACO-PP:RUNTIME-CHALLENGE-ROOT:v295\x00" +
+                          context + origin).digest()
+
+
+def v295_challenge_receipt(context, sequence, predecessor, challenge, attestation):
+    if (type(sequence) is not int or not 1 <= sequence <= 4096
+            or any(type(d) is not bytes or len(d) != 32
+                   for d in (context, predecessor, challenge, attestation))
+            or challenge == bytes(32)):
+        raise ValueError("invalid challenge receipt")
+    return hashlib.sha256(b"PALACO-PP:RUNTIME-CHALLENGE-CONSUMPTION:v295\x00" +
+        context + sequence.to_bytes(8, "big") + predecessor + challenge + attestation).digest()
+
+
+def initialize_v295_challenge_ledger(challenge_ledger, *, context, origin):
+    """Explicit synthetic bootstrap; never creates a recovery or authority record."""
+    try:
+        if type(challenge_ledger) is not str or not challenge_ledger or challenge_ledger == ":memory:":
+            return False
+        v295_challenge_genesis(context, origin)
+        with contextlib.closing(sqlite3.connect(
+                Path(challenge_ledger).resolve().as_uri() + "?mode=rwc", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V295_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_challenge_root VALUES (1,?,?)",
+                       (context, origin))
+            if not _v295_catalog(db):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def _v295_replay_locked(db, context, origin, expected_head):
+    if (not _v286_anchor(expected_head) or not _v295_catalog(db)
+            or db.execute("SELECT * FROM main.runtime_challenge_root LIMIT 2").fetchall()
+               != [(1, context, origin)]):
+        return None
+    head = (0, v295_challenge_genesis(context, origin))
+    seen = set()
+    for seq, challenge, attestation, predecessor, digest in db.execute(
+            "SELECT sequence,challenge,attestation,predecessor,digest "
+            "FROM main.runtime_challenge_history ORDER BY sequence LIMIT 4097"):
+        if (seq != head[0]+1 or predecessor != head[1]
+                or challenge in seen or not _v286_anchor((seq, digest))
+                or digest != v295_challenge_receipt(context, seq, predecessor, challenge, attestation)):
+            return None
+        seen.add(challenge)
+        head = (seq, digest)
+    return seen if head == expected_head else None
+
+
+def _v295_consume_locked(db, context, origin, expected_head, challenge, attestation):
+    if not db.in_transaction:
+        return None
+    seen = _v295_replay_locked(db, context, origin, expected_head)
+    if seen is None or challenge in seen or expected_head[0] >= 4096:
+        return None
+    seq = expected_head[0]+1
+    digest = v295_challenge_receipt(context, seq, expected_head[1], challenge, attestation)
+    db.execute("INSERT INTO main.runtime_challenge_history VALUES (?,?,?,?,?)",
+               (seq, challenge, attestation, expected_head[1], digest))
+    head = (seq, digest)
+    if _v295_replay_locked(db, context, origin, head) != seen | {challenge}:
+        return None
+    return head
+
+
+def consume_v295_runtime_challenge(recovery, journal, ledger, **anchors):
+    """Consume only a fully verified conflict attestation, never authorize writes.
+
+    A successful result is a receipt head for independent retention. It is
+    not a release token. Read-only v294 audits remain non-consuming.
+    """
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_challenge_consume",
+                           **anchors)
+        return result if _v286_anchor(result) else None
+    except Exception:
+        return None
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
