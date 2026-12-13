@@ -22242,6 +22242,7 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
 
 # v303 candidate regressions run in the existing Python CI matrix.
 from test_pp_v303_checkpoint_conflict import CheckpointConflictV303Tests
+from test_pp_v305_conflict_publication import ConflictPublicationV305Tests
 
 if __name__ == "__main__":
     unittest.main()
