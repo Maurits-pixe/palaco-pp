@@ -9976,15 +9976,20 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         expected_challenge_head=None, publication_ledger=None, publication_origin=None,
         publication_pins=None, expected_publication_head=None, publication_receipt=None,
         minimum_publication_head=None, observed_publications=None,
-        expected_observed_head=None, expected_publication_conflict=None, **anchors):
+        expected_observed_head=None, expected_publication_conflict=None,
+        publication_status=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
+        if operation == "runtime_challenge_consume" and _v298_legacy_consumption_enabled() is not True:
+            return False
+        if operation == "fenced_challenge_consume" and _v298_legacy_consumption_enabled() is not False:
+            return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
                                  "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume",
-                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit")
+                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10095,14 +10100,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
                                             "external_conflict_verify", "runtime_conflict_verify",
-                                            "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit"), **common)
+                                            "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
                              "runtime_conflict_verify", "runtime_challenge_consume",
-                             "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit"):
+                             "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10111,7 +10116,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
                                  "runtime_conflict_verify", "runtime_challenge_consume",
-                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit"):
+                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10120,7 +10125,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
                 if operation in ("runtime_conflict_verify", "runtime_challenge_consume",
-                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit"):
+                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume"):
                     if type(runtime_evidence) is not dict:
                         return "DENY"
                     runtime_evidence = dict(runtime_evidence)
@@ -10130,7 +10135,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify",
-                                 "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit"):
+                                 "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10153,7 +10158,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return "DENY"
                 if operation in ("runtime_challenge_consume", "challenge_publish",
                                  "challenge_publication_audit", "publication_split_review",
-                                 "publication_split_audit"):
+                                 "publication_split_audit", "fenced_challenge_consume"):
                     if type(challenge_ledger) is not str or not challenge_ledger:
                         return "DENY"
                     cpath = Path(challenge_ledger).resolve(strict=True)
@@ -10169,7 +10174,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     cdb.execute("PRAGMA recursive_triggers=ON")
                     cdb.execute("BEGIN IMMEDIATE")
                     stack.callback(cdb.rollback)
-                    if operation in ("challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit"):
+                    if operation in ("challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume"):
                         forbidden.update(runtime_evidence["pins"])
                         if (not _v296_pins(publication_pins)
                                 or set(publication_pins).intersection(forbidden)
@@ -10189,6 +10194,29 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                         pdb.execute("PRAGMA recursive_triggers=ON")
                         pdb.execute("BEGIN IMMEDIATE")
                         stack.callback(pdb.rollback)
+                        if operation == "fenced_challenge_consume":
+                            if (expected_publication_conflict is not None
+                                    or not _v286_anchor(expected_publication_head)
+                                    or expected_publication_head[0] != expected_challenge_head[0]
+                                    or _v296_publication_locked(cdb, pdb, checkpoint_context,
+                                        challenge_origin, publication_origin, publication_pins,
+                                        expected_publication_head, None, append=False) != expected_publication_head):
+                                return "DENY"
+                            forbidden.update(publication_pins)
+                            if (type(publication_status) is not dict
+                                    or not verify_v298_publication_status(
+                                        checkpoint_context, challenge_origin, publication_origin,
+                                        publication_pins, expected_challenge_head, expected_publication_head,
+                                        runtime_evidence["expected_digest"],
+                                        forbidden_pins=tuple(sorted(forbidden)), **publication_status)):
+                                return "DENY"
+                            result = _v295_consume_locked(cdb, checkpoint_context,
+                                challenge_origin, expected_challenge_head,
+                                runtime_evidence["challenge"], runtime_evidence["expected_digest"])
+                            if result is None:
+                                return "DENY"
+                            cdb.commit()
+                            return result
                         if operation in ("publication_split_review", "publication_split_audit"):
                             result = _v297_split_locked(cdb, pdb, checkpoint_context,
                                 challenge_origin, publication_origin, publication_pins,
@@ -10587,7 +10615,8 @@ _V294_FENCE_FUNCTIONS = (
     "_v296_verify_receipt", "record_v296_challenge_publication",
     "audit_v296_challenge_publications", "_v297_split_locked",
     "_v297_publication_view", "review_v297_publication_split",
-    "audit_v297_publication_conflict",
+    "audit_v297_publication_conflict", "verify_v298_publication_status",
+    "consume_v298_fenced_runtime_challenge", "v298_publication_status_message",
 )
 
 
@@ -11115,6 +11144,72 @@ def audit_v297_publication_conflict(recovery, journal, ledger, **anchors):
         return "QUARANTINE" if result == "QUARANTINE" else "DENY"
     except Exception:
         return "DENY"
+
+
+
+# v298: publication continuity is mandatory before a new challenge is consumed.
+def _v298_legacy_consumption_enabled():
+    """No production configuration or caller input can enable the old route."""
+    return False
+
+
+def v298_publication_status_message(context, challenge_origin, publication_origin,
+        publication_pins, challenge_head, publication_head, attestation_digest, pins):
+    root = v296_publication_genesis(context, challenge_origin, publication_origin,
+                                     publication_pins)
+    if (not _v286_anchor(challenge_head) or not _v286_anchor(publication_head)
+            or challenge_head[0] != publication_head[0] or not _v296_pins(pins)
+            or type(attestation_digest) is not bytes or len(attestation_digest) != 32):
+        raise ValueError("invalid publication status")
+    return (b"PALACO-PP:PUBLICATION-NO-CONFLICT-OBSERVED:v298\x00" + root +
+            challenge_head[0].to_bytes(8, "big") + challenge_head[1] +
+            publication_head[1] + attestation_digest + b"".join(pins))
+
+
+def v298_publication_status_digest(message, keys, signatures):
+    # Reuse the strict receipt shape with an additional domain separator.
+    return hashlib.sha256(b"PALACO-PP:PUBLICATION-STATUS-RECEIPT:v298\x00" +
+        v296_publication_digest(message, keys, signatures)).digest()
+
+
+def verify_v298_publication_status(context, challenge_origin, publication_origin,
+        publication_pins, challenge_head, publication_head, attestation_digest, *,
+        pins, keys, signatures, expected_digest, forbidden_pins):
+    """Verify independent observations, not a release or general write permission.
+
+    The caller must obtain current trust inputs from independent custody.
+    A valid but stale observation and rolled-back local files are not enough
+    to guarantee global freshness; no online witness service is implemented.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        message = v298_publication_status_message(context, challenge_origin,
+            publication_origin, publication_pins, challenge_head, publication_head,
+            attestation_digest, pins)
+        if (type(expected_digest) is not bytes or len(expected_digest) != 32
+                or type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or v298_publication_status_digest(message, keys, signatures) != expected_digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def consume_v298_fenced_runtime_challenge(recovery, journal, ledger, **anchors):
+    """Consume only after exact publication reconciliation under five reservations."""
+    try:
+        if _v298_legacy_consumption_enabled() is not False:
+            return None
+        result = _v289_run(recovery, journal, ledger, operation="fenced_challenge_consume",
+                           **anchors)
+        return result if _v286_anchor(result) else None
+    except Exception:
+        return None
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
