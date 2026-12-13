@@ -21996,6 +21996,43 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.assertTrue(initialize(self.fence_path, genesis=self.genesis[1],
             pins=self.pins, witnesses=self.fence_pins, minimum=self.genesis,
             expected=self.fence_anchor))
+        import pp_v305_conflict_publication as pub
+        self.intent_keys = self.rotation.new_keys()
+        self.intent_pins = self.rotation.pins(self.intent_keys)
+        self.intent_path = str(Path(self.path).with_name("v307-intents.sqlite"))
+        self.intent_roles = tuple(sorted(set(self.pins+self.fence_pins)))
+        self.intent_root = pub.genesis(self.fence_anchor,self.fence_anchor,
+            self.intent_pins,self.intent_roles)
+        self.intent_initial = self.intent_head = (0,self.intent_root)
+        self.intent_nonce = None
+        self.assertTrue(pub.initialize(self.intent_path,scope=self.fence_anchor,
+            empty=self.fence_anchor,pins=self.intent_pins,forbidden=self.intent_roles,
+            expected=self.intent_initial))
+
+    def publish_intent(self, head, receipt):
+        from pp_v307_checkpoint_intent import intent_challenge
+        from pp_v306_publication_reconciliation import reconcile_and_consume
+        import pp_v305_conflict_publication as pub
+        nonce = intent_challenge(self.genesis[1],head,receipt[3])
+        if nonce != self.intent_nonce:
+            status = self.fence(head)
+            msg = pub.message(self.intent_root,self.intent_head,head,nonce,
+                              False,self.fence_anchor,self.fence_anchor)
+            signed = (nonce,False,self.fence_anchor,self.rotation.raw(self.intent_keys),
+                      tuple(k.sign(msg) for k in self.intent_keys))
+            result,next_head = reconcile_and_consume(conflict_path=self.fence_path,
+                publication_path=self.intent_path,genesis=self.genesis[1],
+                writer_pins=self.pins,custody_pins=self.fence_pins,
+                publication_pins=self.intent_pins,forbidden_pins=(),
+                checkpoint=head,expected_conflict_anchor=self.fence_anchor,
+                expected_publication_head=self.intent_head,
+                minimum_publication_head=self.intent_initial,challenge=nonce,
+                receipt=signed,custody_status=(status["witness_keys"],status["signatures"]))
+            if result != "CONSUMED_OBSERVATION":
+                return None
+            self.intent_head,self.intent_nonce = next_head,nonce
+        return dict(path=self.intent_path,pins=self.intent_pins,
+                    minimum=self.intent_initial,expected=self.intent_head)
 
     def fence(self, head=None):
         from pp_v304_checkpoint_fence import status_message
@@ -22029,6 +22066,13 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
                 args["checkpoint_fence_v304"] = self.fence(head)
             except ValueError:
                 args["checkpoint_fence_v304"] = None
+        if ("checkpoint_receipt_v302" in changes and
+                "checkpoint_intent_v307" not in changes and args.get("checkpoint_fence_v304")):
+            try:
+                args["checkpoint_intent_v307"] = self.publish_intent(
+                    head,changes["checkpoint_receipt_v302"])
+            except (ValueError,TypeError,IndexError):
+                args["checkpoint_intent_v307"] = None
         args.update(changes)
         return args
 
@@ -22238,6 +22282,63 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
             self.assertIsNone(self.append())
             replaced.assert_not_called()
         self.assertEqual(self.snapshot(), ())
+
+    def test_v307_missing_intent_denies_legacy_writer(self):
+        self.assertIsNone(self.append(checkpoint_intent_v307=None))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_v307_intent_bound_to_exact_receipt(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        alternate=self.receipt(observation=hashlib.sha256(b"alternate").digest())
+        self.assertIsNone(self.append(alternate,checkpoint_intent_v307=proof))
+        self.assertEqual(self.snapshot(), ())
+        self.assertIsNotNone(self.append(checkpoint_intent_v307=proof))
+
+    def test_v307_publication_alias_and_rollback_denied(self):
+        import sqlite3
+        from contextlib import closing
+        restored=str(Path(self.path).with_name("v307-before.sqlite"))
+        with closing(sqlite3.connect(self.intent_path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        proof=self.publish_intent(self.genesis,self.receipt())
+        for path in (self.path,self.fence_path,restored):
+            self.assertIsNone(self.append(checkpoint_intent_v307=dict(proof,path=path)))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_v307_eighth_reservation_and_interrupted_checkpoint_retry(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        real=sqlite3.connect
+        checkpoint_uri=Path(self.path).resolve().as_uri()+"?mode=rw"
+        observed=[]
+        path=self.intent_path
+        class InterruptedConnection(sqlite3.Connection):
+            def commit(connection):
+                with closing(real(path,timeout=0,isolation_level=None)) as probe:
+                    try:
+                        probe.execute("BEGIN IMMEDIATE")
+                    except sqlite3.OperationalError as exc:
+                        observed.append(getattr(exc,"sqlite_errorcode",None))
+                    else:
+                        observed.append(None)
+                        probe.rollback()
+                raise RuntimeError("synthetic precommit interruption")
+        def connect(database,*args,**kwargs):
+            if database==checkpoint_uri:
+                kwargs["factory"]=InterruptedConnection
+            return real(database,*args,**kwargs)
+        with patch.object(sqlite3,"connect",side_effect=connect):
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        self.assertEqual(observed,[sqlite3.SQLITE_BUSY])
+        self.assertEqual(self.snapshot(),())
+        with closing(real(self.intent_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM publication_history").fetchone()[0],1)
+        self.assertIsNotNone(self.append(checkpoint_intent_v307=proof))
+        self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        self.assertEqual(len(self.snapshot()),1)
 
 
 # v303 candidate regressions run in the existing Python CI matrix.
