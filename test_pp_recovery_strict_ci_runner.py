@@ -21728,5 +21728,150 @@ class PublicationWitnessSuccessionV299Tests(unittest.TestCase):
         self.assertIsNone(self.audit(expected_publication_conflict=conflict))
 
 
+
+class DurablePublicationSuccessionRegistryV300Tests(unittest.TestCase):
+    def setUp(self):
+        self.rotation = PublicationWitnessSuccessionV299Tests()
+        self.rotation.setUp()
+        self.addCleanup(self.rotation.doCleanups)
+        self.pub = self.rotation.pub
+        self.local = self.rotation.local
+        self.runner = self.rotation.runner
+        self.proof = self.rotation.proof
+        self.payload = self.runner._v300_encode_evidence(
+            self.proof["transitions"], self.proof["suffix"])
+        self.digest = self.runner.v300_succession_digest(self.rotation.root, self.payload)
+        self.anchors = {k: v for k, v in self.proof.items()
+                        if k not in ("transitions", "suffix")}
+
+    def args(self, seal, **changes):
+        args = self.pub.args(expected_challenge_head=self.rotation.third,
+                             expected_publication_head=self.rotation.base,
+                             publication_succession=self.proof if seal else self.anchors,
+                             expected_succession_digest=self.digest)
+        args.update(changes)
+        return args
+
+    def seal(self, **changes):
+        with self.local.runtime.fence.default_runtime():
+            return self.runner.seal_v300_succession_registry(**self.args(True, **changes))
+
+    def audit(self, **changes):
+        with self.local.runtime.fence.default_runtime():
+            return self.runner.audit_v300_succession_registry(**self.args(False, **changes))
+
+    def registry(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.pub.path)) as db:
+            return tuple(db.execute("SELECT * FROM publication_succession_registry"))
+
+    def test_durable_registry_replayed_without_supplied_transitions_or_receipts(self):
+        before = (self.pub.snapshot(), self.local.snapshot())
+        self.assertIsNone(self.audit())
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+        self.assertEqual(self.registry(), ((1, self.digest, self.payload),))
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+        self.assertEqual((self.pub.snapshot(), self.local.snapshot()), before)
+
+    def test_legacy_publication_and_consumption_routes_closed_after_installation(self):
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+        self.assertIsNone(self.pub.publish(expected_challenge_head=self.rotation.third,
+                                          expected_publication_head=self.rotation.base))
+        self.assertIsNone(self.rotation.audit())
+        self.assertIsNone(self.pub.audit(expected_challenge_head=self.rotation.third,
+                                        expected_publication_head=self.rotation.base))
+        with self.local.runtime.fence.default_runtime():
+            self.assertIsNone(self.runner.consume_v298_fenced_runtime_challenge(
+                **self.args(False)))
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+
+    def test_wrong_digest_or_invalid_transition_cannot_install(self):
+        before = self.pub.snapshot()
+        self.assertIsNone(self.seal(expected_succession_digest=bytes(32)))
+        first, second = self.proof["transitions"]
+        bad = first[:4] + ((bytes(64), first[4][1]),) + first[5:]
+        proof = dict(self.proof, transitions=(bad, second))
+        payload = self.runner._v300_encode_evidence(proof["transitions"], proof["suffix"])
+        self.assertIsNone(self.seal(publication_succession=proof,
+                                    expected_succession_digest=self.runner.v300_succession_digest(
+                                        self.rotation.root, payload)))
+        self.assertEqual(self.pub.snapshot(), before)
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+
+    def test_independent_minimum_final_and_digest_anchors_required(self):
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+        for changes in (dict(expected_succession_digest=None),
+                        dict(expected_succession_digest=bytes(32)),
+                        dict(publication_succession=dict(self.anchors, minimum_roster_digest=bytes(32))),
+                        dict(publication_succession=dict(self.anchors, final_roster_digest=bytes(32))),
+                        dict(publication_succession=self.proof),
+                        dict(expected_challenge_head=self.rotation.second)):
+            self.assertIsNone(self.audit(**changes))
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+
+    def test_duplicate_installation_and_direct_replacement_denied(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+        self.assertIsNone(self.seal())
+        with closing(sqlite3.connect(self.pub.path, isolation_level=None)) as db:
+            for sql in ("UPDATE publication_succession_registry SET digest=digest",
+                        "DELETE FROM publication_succession_registry",
+                        "INSERT OR REPLACE INTO publication_succession_registry SELECT * FROM publication_succession_registry",
+                        "INSERT OR REPLACE INTO challenge_publication_history SELECT * FROM challenge_publication_history"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+
+    def test_rollback_copy_without_registry_denied_against_external_anchor(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.pub.path).with_name("v300-before-registry.sqlite"))
+        with closing(sqlite3.connect(self.pub.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+        self.assertIsNone(self.audit(publication_ledger=restored))
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+
+    def test_publication_conflict_cannot_be_replaced_by_succession_registry(self):
+        alt = self.rotation.split.alternate()
+        conflict = self.rotation.split.review(expected_challenge_head=self.rotation.third,
+                    observed_publications=(alt,), expected_observed_head=(1, alt[3]))
+        self.assertIs(type(conflict), bytes)
+        self.assertIsNone(self.seal())
+        self.assertIsNone(self.seal(expected_publication_conflict=conflict))
+
+    def test_fixed_width_evidence_and_schema_tamper_detection(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertEqual(self.runner._v300_decode_evidence(self.payload),
+                         (self.proof["transitions"], self.proof["suffix"]))
+        for bad in (self.payload[:-1], self.payload + b"x", bytes(8)):
+            with self.assertRaises(ValueError):
+                self.runner._v300_decode_evidence(bad)
+        self.assertEqual(self.seal(), self.proof["expected_final_head"])
+        with closing(sqlite3.connect(self.pub.path, isolation_level=None)) as db:
+            db.execute("DROP TRIGGER v300_freeze_legacy_publication")
+        self.assertIsNone(self.audit())
+
+    def test_parallel_installation_only_one_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        args = self.args(True)
+        def submit():
+            barrier.wait()
+            return self.runner.seal_v300_succession_registry(**args)
+        with self.local.runtime.fence.default_runtime():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a, b = pool.submit(submit), pool.submit(submit)
+                results = (a.result(timeout=30), b.result(timeout=30))
+        self.assertEqual(sum(r == self.proof["expected_final_head"] for r in results), 1)
+        self.assertEqual(sum(r is None for r in results), 1)
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+
+
 if __name__ == "__main__":
     unittest.main()
