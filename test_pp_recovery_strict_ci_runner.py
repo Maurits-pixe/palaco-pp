@@ -21594,5 +21594,139 @@ class CrossLedgerConsumptionFenceV298Tests(unittest.TestCase):
         self.assertEqual(len(self.local.snapshot()), 2)
 
 
+
+class PublicationWitnessSuccessionV299Tests(unittest.TestCase):
+    def setUp(self):
+        self.split = PublicationSplitViewV297Tests()
+        self.split.setUp()
+        self.addCleanup(self.split.doCleanups)
+        self.pub = self.split.pub
+        self.local = self.pub.local
+        self.runner = self.pub.runner
+        self.base = self.split.first
+        self.root = self.runner.v299_succession_root(
+            self.pub.context, self.local.origin, self.pub.origin, self.pub.pins, self.base)
+        self.initial = self.runner.v299_roster_digest(
+            self.root, 1, self.pub.pins, bytes(32), self.base[0]+1, self.base[1])
+        with self.local.runtime.fence.default_runtime():
+            self.second = self.local.consume(head=self.pub.first, evidence=self.local.fresh())
+            self.third = self.local.consume(head=self.second, evidence=self.local.runtime.sign(
+                self.local.runtime.keys, challenge=hashlib.sha256(b"v299 third challenge").digest()))
+        self.assertIs(type(self.second), tuple)
+        self.assertIs(type(self.third), tuple)
+        self.next_keys = self.new_keys()
+        self.last_keys = self.new_keys()
+        self.proof = self.chain()
+
+    def new_keys(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        return tuple(sorted((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()),
+                     key=lambda k: hashlib.sha256(self.local.runtime.external.c.raw(k)).digest()))
+
+    def raw(self, keys):
+        return tuple(self.local.runtime.external.c.raw(k) for k in keys)
+
+    def pins(self, keys):
+        return tuple(hashlib.sha256(k).digest() for k in self.raw(keys))
+
+    def transition(self, old, new, epoch, roster, seq, predecessor):
+        pins = self.pins(new)
+        digest = self.runner.v299_roster_digest(self.root, epoch, pins, roster, seq, predecessor)
+        message = self.runner.v299_succession_message(self.root, epoch, roster, digest)
+        return (pins, seq, predecessor, self.raw(old), tuple(k.sign(message) for k in old),
+                self.raw(new), tuple(k.sign(message) for k in new)), digest
+
+    def receipt(self, keys, epoch, roster, consumed, predecessor):
+        seq, consumption = consumed
+        msg = self.runner.v299_publication_message(self.root, epoch, roster, seq,
+                                                    consumption, predecessor)
+        raw = self.raw(keys)
+        sigs = tuple(k.sign(msg) for k in keys)
+        digest = self.runner.v299_publication_digest(msg, raw, sigs)
+        return (seq, consumption, predecessor, digest, *raw, *sigs)
+
+    def chain(self, first_keys=None, final_keys=None, retired_receipt=False, rotate_twice=True):
+        first_keys = self.next_keys if first_keys is None else first_keys
+        final_keys = self.last_keys if final_keys is None else final_keys
+        t1, r1 = self.transition(self.pub.keys, first_keys, 2, self.initial, 2, self.base[1])
+        row1 = self.receipt(first_keys, 2, r1, self.second, self.base[1])
+        if rotate_twice:
+            t2, r2 = self.transition(first_keys, final_keys, 3, r1, 3, row1[3])
+            transitions, epoch, roster = (t1, t2), 3, r2
+            active = final_keys
+        else:
+            transitions, epoch, roster = (t1,), 2, r1
+            active = first_keys
+        row2 = self.receipt(self.pub.keys if retired_receipt else active,
+                            epoch, roster, self.third, row1[3])
+        return dict(initial_roster_digest=self.initial, transitions=transitions,
+                    suffix=(row1, row2), minimum_epoch=2, minimum_roster_digest=r1,
+                    final_epoch=epoch, final_roster_digest=roster,
+                    expected_final_head=(3, row2[3]))
+
+    def audit(self, proof=None, **changes):
+        args = self.pub.args(expected_challenge_head=self.third,
+                             expected_publication_head=self.base,
+                             publication_succession=self.proof if proof is None else proof)
+        args.update(changes)
+        with self.local.runtime.fence.default_runtime():
+            return self.runner.audit_v299_publication_succession(**args)
+
+    def test_two_rotations_reconciled_without_database_mutation(self):
+        before = (self.pub.snapshot(), self.local.snapshot())
+        self.assertEqual(self.audit(), self.proof["expected_final_head"])
+        self.assertEqual((self.pub.snapshot(), self.local.snapshot()), before)
+
+    def test_single_rotation_can_sign_multiple_consecutive_receipts(self):
+        proof = self.chain(rotate_twice=False)
+        self.assertEqual(self.audit(proof), proof["expected_final_head"])
+
+    def test_old_and_new_witness_signatures_both_mandatory(self):
+        first, second = self.proof["transitions"]
+        for field in (4, 6):
+            bad = list(first)
+            bad[field] = (bytes(64), bad[field][1])
+            self.assertIsNone(self.audit(dict(self.proof, transitions=(tuple(bad), second))))
+
+    def test_retired_keys_cannot_return_or_sign_successor_receipts(self):
+        self.assertIsNone(self.audit(self.chain(final_keys=self.pub.keys)))
+        self.assertIsNone(self.audit(self.chain(retired_receipt=True)))
+        self.assertIsNone(self.audit(self.chain(final_keys=self.next_keys)))
+
+    def test_role_overlap_and_minimum_anchor_rollback_denied(self):
+        self.assertIsNone(self.audit(self.chain(first_keys=self.local.runtime.keys)))
+        for changes in (dict(minimum_epoch=3), dict(minimum_roster_digest=bytes(32)),
+                        dict(final_roster_digest=bytes(32)), dict(initial_roster_digest=bytes(32))):
+            self.assertIsNone(self.audit(dict(self.proof, **changes)))
+        self.assertIsNone(self.audit(self.chain(rotate_twice=False) |
+                                    dict(minimum_epoch=3, minimum_roster_digest=self.proof["final_roster_digest"])))
+
+    def test_activation_predecessor_and_consumption_binding(self):
+        first, second = self.proof["transitions"]
+        for changed in (first[:1] + (3,) + first[2:], first[:2] + (bytes(32),) + first[3:]):
+            self.assertIsNone(self.audit(dict(self.proof, transitions=(changed, second))))
+        row1, row2 = self.proof["suffix"]
+        fake = self.receipt(self.last_keys, 3, self.proof["final_roster_digest"],
+                            (3, bytes(32)), row1[3])
+        self.assertIsNone(self.audit(dict(self.proof, suffix=(row1, fake),
+                                         expected_final_head=(3, fake[3]))))
+        self.assertIsNone(self.audit(dict(self.proof, suffix=(row1,))))
+
+    def test_external_tip_and_primary_anchors_required(self):
+        self.assertIsNone(self.audit(dict(self.proof, expected_final_head=(3, bytes(32)))))
+        self.assertIsNone(self.audit(expected_publication_head=None))
+        self.assertIsNone(self.audit(expected_challenge_head=self.second))
+        self.assertIsNone(self.audit(publication_succession=None))
+
+    def test_publication_conflict_blocks_successor_audit(self):
+        # The primary view is only a prefix, but an authentic split still freezes it.
+        alt = self.split.alternate()
+        conflict = self.split.review(expected_challenge_head=self.third,
+                    observed_publications=(alt,), expected_observed_head=(1, alt[3]))
+        self.assertIs(type(conflict), bytes)
+        self.assertIsNone(self.audit())
+        self.assertIsNone(self.audit(expected_publication_conflict=conflict))
+
+
 if __name__ == "__main__":
     unittest.main()
