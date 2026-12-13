@@ -21873,5 +21873,252 @@ class DurablePublicationSuccessionRegistryV300Tests(unittest.TestCase):
         self.assertEqual(self.audit(), self.proof["expected_final_head"])
 
 
+
+class IndependentSuccessionCheckpointV301Tests(unittest.TestCase):
+    def setUp(self):
+        self.registry = DurablePublicationSuccessionRegistryV300Tests()
+        self.registry.setUp()
+        self.addCleanup(self.registry.doCleanups)
+        self.runner = self.registry.runner
+        self.rotation = self.registry.rotation
+        self.assertEqual(self.registry.seal(), self.registry.proof["expected_final_head"])
+        self.keys = self.rotation.new_keys()
+        self.retired = tuple(sorted(set(self.rotation.pub.pins).union(
+            *(set(t[0]) for t in self.registry.proof["transitions"][:-1]))))
+        self.active = self.registry.proof["transitions"][-1][0]
+        self.checkpoint = self.sign()
+
+    def sign(self, keys=None, **changes):
+        keys = self.keys if keys is None else keys
+        raw = self.rotation.raw(keys)
+        pins = self.rotation.pins(keys)
+        fields = dict(root=self.rotation.root, registry_digest=self.registry.digest,
+                      challenge_head=self.rotation.third,
+                      successor_head=self.registry.proof["expected_final_head"],
+                      epoch=self.registry.proof["final_epoch"],
+                      roster_digest=self.registry.proof["final_roster_digest"],
+                      retired=self.retired, active=self.active, pins=pins)
+        fields.update(changes)
+        message = self.runner.v301_succession_checkpoint_message(**fields)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(pins=pins, keys=raw, signatures=signatures,
+                    expected_digest=self.runner.v301_succession_checkpoint_digest(
+                        message, raw, signatures))
+
+    def audit(self, **changes):
+        args = self.registry.args(False, succession_checkpoint=self.checkpoint)
+        args.update(changes)
+        with self.registry.local.runtime.fence.default_runtime():
+            return self.runner.audit_v301_succession_checkpoint(**args)
+
+    def test_exact_checkpoint_and_registry_reconciled_without_mutation(self):
+        before = (self.registry.registry(), self.registry.pub.snapshot(),
+                  self.registry.local.snapshot())
+        self.assertEqual(self.audit(), self.registry.proof["expected_final_head"])
+        self.assertEqual((self.registry.registry(), self.registry.pub.snapshot(),
+                          self.registry.local.snapshot()), before)
+
+    def test_missing_checkpoint_and_both_signatures_denied(self):
+        self.assertIsNone(self.audit(succession_checkpoint=None))
+        for index in range(2):
+            bad = list(self.checkpoint["signatures"])
+            bad[index] = bytes(64)
+            self.assertIsNone(self.audit(succession_checkpoint=dict(
+                self.checkpoint, signatures=tuple(bad))))
+        self.assertIsNone(self.audit(succession_checkpoint=dict(
+            self.checkpoint, expected_digest=bytes(32))))
+
+    def test_checkpoint_binds_registry_roster_and_both_end_anchors(self):
+        for changes in (dict(root=bytes(32)), dict(registry_digest=bytes(32)),
+                        dict(challenge_head=(3, bytes(32))),
+                        dict(successor_head=(3, bytes(32))),
+                        dict(roster_digest=bytes(32))):
+            self.assertIsNone(self.audit(succession_checkpoint=self.sign(**changes)))
+
+    def test_retired_active_and_runtime_witnesses_cannot_attest(self):
+        for keys in (self.rotation.pub.keys, self.rotation.next_keys,
+                     self.rotation.last_keys, self.registry.local.runtime.keys):
+            self.assertIsNone(self.audit(succession_checkpoint=self.sign(keys)))
+
+    def test_signed_incorrect_retirement_set_rejected(self):
+        alternate = tuple(sorted(set(self.retired[2:]) |
+                                 set(self.rotation.pins(self.rotation.new_keys()))))
+        self.assertEqual(len(alternate), len(self.retired))
+        self.assertIsNone(self.audit(succession_checkpoint=self.sign(retired=alternate)))
+        with self.assertRaises(ValueError):
+            self.runner.v301_retirement_digest(self.retired[:1], self.active)
+        with self.assertRaises(ValueError):
+            self.runner.v301_retirement_digest(tuple(sorted(self.retired + self.active)),
+                                               self.active)
+
+    def test_external_registry_and_roster_anchors_remain_mandatory(self):
+        for changes in (dict(expected_succession_digest=None),
+                        dict(expected_challenge_head=self.rotation.second),
+                        dict(publication_succession=dict(self.registry.anchors,
+                             minimum_roster_digest=bytes(32)))):
+            self.assertIsNone(self.audit(**changes))
+        self.assertEqual(self.audit(), self.registry.proof["expected_final_head"])
+
+    def test_tampered_registry_catalog_denied_even_with_valid_checkpoint(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.registry.pub.path, isolation_level=None)) as db:
+            db.execute("DROP TRIGGER v300_freeze_legacy_publication")
+        self.assertIsNone(self.audit())
+
+
+
+class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = IndependentSuccessionCheckpointV301Tests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.runner = self.fixture.runner
+        self.registry = self.fixture.registry
+        self.rotation = self.fixture.rotation
+        self.keys = self.rotation.new_keys()
+        self.pins = self.rotation.pins(self.keys)
+        self.origin = hashlib.sha256(b"v302 independent custody origin").digest()
+        self.path = str(Path(self.registry.pub.path).with_name("v302-checkpoints.sqlite"))
+        self.genesis = (0, self.runner.v302_checkpoint_genesis(
+            self.rotation.root, self.registry.digest, self.fixture.checkpoint["expected_digest"],
+            self.origin, self.pins))
+        self.assertIs(self.runner.initialize_v302_checkpoint_ledger(
+            self.path, root=self.rotation.root, registry=self.registry.digest,
+            checkpoint=self.fixture.checkpoint["expected_digest"],
+            origin=self.origin, pins=self.pins), True)
+
+    def receipt(self, head=None, observation=None, keys=None, genesis=None):
+        head = self.genesis if head is None else head
+        keys = self.keys if keys is None else keys
+        observation = hashlib.sha256(b"v302 first observation").digest() if observation is None else observation
+        genesis = self.genesis[1] if genesis is None else genesis
+        message = self.runner.v302_checkpoint_message(genesis, head[0]+1, head[1], observation)
+        raw = self.rotation.raw(keys)
+        signatures = tuple(k.sign(message) for k in keys)
+        return (observation, raw, signatures, self.runner.v302_checkpoint_digest(
+            message, raw, signatures))
+
+    def args(self, **changes):
+        args = self.registry.args(False, succession_checkpoint=self.fixture.checkpoint,
+            checkpoint_ledger=self.path, checkpoint_origin_v302=self.origin,
+            checkpoint_pins_v302=self.pins, minimum_checkpoint_head=self.genesis,
+            expected_checkpoint_head_v302=self.genesis)
+        args.update(changes)
+        return args
+
+    def append(self, receipt=None, **changes):
+        with self.registry.local.runtime.fence.default_runtime():
+            return self.runner.append_v302_checkpoint_ledger(**self.args(
+                checkpoint_receipt_v302=self.receipt() if receipt is None else receipt, **changes))
+
+    def audit(self, **changes):
+        with self.registry.local.runtime.fence.default_runtime():
+            return self.runner.audit_v302_checkpoint_ledger(**self.args(**changes))
+
+    def snapshot(self):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(db.execute("SELECT * FROM succession_checkpoint_history ORDER BY sequence"))
+
+    def test_signed_observation_chain_and_external_minimum(self):
+        self.assertEqual(self.audit(), self.genesis)
+        one = self.append()
+        self.assertEqual(one, (1, self.receipt()[3]))
+        two_receipt = self.receipt(one, hashlib.sha256(b"v302 second observation").digest())
+        two = self.append(two_receipt, expected_checkpoint_head_v302=one,
+                          minimum_checkpoint_head=one)
+        self.assertEqual(two, (2, two_receipt[3]))
+        self.assertEqual(self.audit(expected_checkpoint_head_v302=two,
+                                    minimum_checkpoint_head=one), two)
+        self.assertIsNone(self.audit(expected_checkpoint_head_v302=two,
+                                     minimum_checkpoint_head=(1, bytes(32))))
+        self.assertEqual(len(self.snapshot()), 2)
+
+    def test_stale_head_and_repeated_observation_denied(self):
+        one = self.append()
+        before = self.snapshot()
+        self.assertIsNone(self.append())
+        self.assertIsNone(self.append(self.receipt(one), expected_checkpoint_head_v302=one))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_invalid_signature_and_wrong_snapshot_binding_denied(self):
+        obs, keys, sigs, digest = self.receipt()
+        self.assertIsNone(self.append((obs, keys, (bytes(64), sigs[1]), digest)))
+        self.assertIsNone(self.append(self.receipt(genesis=bytes(32))))
+        self.assertIsNone(self.append(succession_checkpoint=None))
+        self.assertIsNone(self.append(expected_succession_digest=bytes(32)))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_checkpoint_custodians_independent_of_all_prior_roles(self):
+        for index, keys in enumerate((self.fixture.keys, self.rotation.pub.keys,
+                                      self.rotation.next_keys, self.rotation.last_keys,
+                                      self.registry.local.runtime.keys)):
+            pins = self.rotation.pins(keys)
+            other = str(Path(self.path).with_name("v302-overlap-%d.sqlite" % index))
+            self.assertIs(self.runner.initialize_v302_checkpoint_ledger(other,
+                root=self.rotation.root, registry=self.registry.digest,
+                checkpoint=self.fixture.checkpoint["expected_digest"], origin=self.origin,
+                pins=pins), True)
+            root = (0, self.runner.v302_checkpoint_genesis(self.rotation.root,
+                self.registry.digest, self.fixture.checkpoint["expected_digest"], self.origin, pins))
+            self.assertIsNone(self.append(self.receipt(head=root, keys=keys, genesis=root[1]),
+                checkpoint_ledger=other, checkpoint_pins_v302=pins,
+                expected_checkpoint_head_v302=root, minimum_checkpoint_head=root))
+
+    def test_rollback_copy_rejected_against_external_minimum(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.path).with_name("v302-before-append.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        one = self.append()
+        self.assertEqual(self.audit(expected_checkpoint_head_v302=one), one)
+        self.assertIsNone(self.audit(checkpoint_ledger=restored,
+                                     minimum_checkpoint_head=one,
+                                     expected_checkpoint_head_v302=one))
+
+    def test_immutable_receipts_and_catalog_tampering(self):
+        import sqlite3
+        from contextlib import closing
+        one = self.append()
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            for sql in ("UPDATE succession_checkpoint_history SET digest=digest",
+                        "DELETE FROM succession_checkpoint_history",
+                        "INSERT OR REPLACE INTO succession_checkpoint_history SELECT * FROM succession_checkpoint_history",
+                        "DELETE FROM succession_checkpoint_root"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+            db.execute("DROP TRIGGER succession_checkpoint_history_delete")
+        self.assertIsNone(self.audit(expected_checkpoint_head_v302=one))
+
+    def test_missing_anchors_and_database_aliases_denied(self):
+        for changes in (dict(minimum_checkpoint_head=None),
+                        dict(expected_checkpoint_head_v302=None),
+                        dict(checkpoint_ledger=self.registry.pub.path),
+                        dict(checkpoint_ledger=self.registry.local.path),
+                        dict(checkpoint_ledger=self.registry.local.runtime.external.args()["recovery"])):
+            self.assertIsNone(self.append(**changes))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_parallel_append_only_one_commit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        barrier = Barrier(2, timeout=10)
+        args = self.args(checkpoint_receipt_v302=self.receipt())
+        def submit():
+            barrier.wait()
+            return self.runner.append_v302_checkpoint_ledger(**args)
+        with self.registry.local.runtime.fence.default_runtime():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a, b = pool.submit(submit), pool.submit(submit)
+                results = (a.result(timeout=30), b.result(timeout=30))
+        self.assertEqual(sum(r is None for r in results), 1)
+        self.assertEqual(sum(type(r) is tuple for r in results), 1)
+        self.assertEqual(len(self.snapshot()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
