@@ -9982,7 +9982,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         checkpoint_ledger=None, checkpoint_origin_v302=None, checkpoint_pins_v302=None,
         minimum_checkpoint_head=None, expected_checkpoint_head_v302=None,
         checkpoint_receipt_v302=None, checkpoint_fence_v304=None,
-        checkpoint_intent_v307=None, **anchors):
+        checkpoint_intent_v307=None, checkpoint_recovery_v308=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
@@ -10244,7 +10244,15 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                     xdb.execute("PRAGMA recursive_triggers=ON")
                                     xdb.execute("BEGIN IMMEDIATE")
                                     stack.callback(xdb.rollback)
-                                    if operation == "checkpoint_ledger_append":
+                                    recovering = checkpoint_recovery_v308 is not None
+                                    if recovering and (operation != "checkpoint_ledger_audit"
+                                            or checkpoint_receipt_v302 is not None
+                                            or type(checkpoint_recovery_v308) is not tuple
+                                            or len(checkpoint_recovery_v308) != 2):
+                                        return "DENY"
+                                    intent_head, intent_receipt = (checkpoint_recovery_v308 if recovering
+                                        else (expected_checkpoint_head_v302, checkpoint_receipt_v302))
+                                    if operation == "checkpoint_ledger_append" or recovering:
                                         from pp_v304_checkpoint_fence import reserve_empty
                                         if (type(checkpoint_fence_v304) is not dict
                                                 or set(checkpoint_fence_v304) != {
@@ -10255,7 +10263,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                             expected_succession_digest, succession_checkpoint["expected_digest"],
                                             checkpoint_origin_v302, checkpoint_pins_v302)
                                         if not reserve_empty(stack, genesis=genesis_v304,
-                                                pins=checkpoint_pins_v302, head=expected_checkpoint_head_v302,
+                                                pins=checkpoint_pins_v302, head=intent_head,
                                                 forbidden_pins=tuple(sorted(forbidden)),
                                                 reserved_paths=(j, l, path, cpath, ppath, xpath),
                                                 **checkpoint_fence_v304):
@@ -10268,8 +10276,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                         if not reserve_intent(stack, genesis=genesis_v304,
                                                 writer_pins=checkpoint_pins_v302,
                                                 custody_pins=checkpoint_fence_v304["witness_pins"],
-                                                checkpoint=expected_checkpoint_head_v302,
-                                                receipt=checkpoint_receipt_v302,
+                                                checkpoint=intent_head,
+                                                receipt=intent_receipt,
                                                 forbidden_pins=tuple(sorted(forbidden)),
                                                 reserved_paths=(j,l,path,cpath,ppath,xpath,
                                                     Path(checkpoint_fence_v304["path"])),
@@ -10282,6 +10290,9 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                         append=operation == "checkpoint_ledger_append")
                                     if xhead is None:
                                         return "DENY"
+                                    if recovering:
+                                        return _v308_recover_locked(xdb, genesis_v304,
+                                            checkpoint_pins_v302, intent_head, intent_receipt, xhead)
                                     if operation == "checkpoint_ledger_append":
                                         xdb.commit()
                                     return xhead
@@ -10736,6 +10747,7 @@ _V294_FENCE_FUNCTIONS = (
     "v301_retirement_digest", "audit_v301_succession_checkpoint",
     "_v302_checkpoint_locked", "_v302_catalog", "v302_checkpoint_message",
     "append_v302_checkpoint_ledger", "audit_v302_checkpoint_ledger",
+    "_v308_recover_locked", "recover_v308_checkpoint_receipt",
 )
 
 
@@ -11822,6 +11834,56 @@ def audit_v302_checkpoint_ledger(recovery, journal, ledger, **anchors):
     try:
         result = _v289_run(recovery, journal, ledger, operation="checkpoint_ledger_audit", **anchors)
         return result if _v286_anchor(result) else None
+    except Exception:
+        return None
+
+
+def _v308_recover_locked(db, genesis, pins, predecessor, receipt, actual):
+    """Classify only an independently anchored, fully audited exact snapshot."""
+    try:
+        if (not db.in_transaction or not _v286_anchor(predecessor)
+                or predecessor[0] >= 4096 or not _v286_anchor(actual)
+                or type(receipt) is not tuple or len(receipt) != 4):
+            return None
+        observation, keys, signatures, digest = receipt
+        seq = predecessor[0]+1
+        message = v302_checkpoint_message(genesis, seq, predecessor[1], observation)
+        if (not _v299_verify_pair(message, pins, keys, signatures)
+                or v302_checkpoint_digest(message, keys, signatures) != digest):
+            return None
+        target = (seq,digest)
+        if actual == target:
+            row = db.execute("SELECT * FROM main.succession_checkpoint_history "
+                             "WHERE sequence=?", (seq,)).fetchone()
+            if row != (seq,predecessor[1],observation,digest,*keys,*signatures):
+                return None
+            return ("COMMITTED_OBSERVATION",target)
+        if actual == predecessor:
+            if db.execute("SELECT 1 FROM main.succession_checkpoint_history "
+                          "WHERE observation=? LIMIT 1",(observation,)).fetchone():
+                return None
+            return ("PENDING_OBSERVATION",predecessor)
+        return None
+    except Exception:
+        return None
+
+
+def recover_v308_checkpoint_receipt(recovery, journal, ledger, **anchors):
+    """Read-only recovery under all eight reservations; never retry a write.
+
+    External exact current head, historical minimum and latest publication
+    head are mandatory. Only the exact predecessor or successor is supported.
+    """
+    try:
+        if anchors.get("checkpoint_recovery_v308") is None:
+            return None
+        result = _v289_run(recovery, journal, ledger,
+                           operation="checkpoint_ledger_audit", **anchors)
+        if (type(result) is tuple and len(result) == 2
+                and result[0] in ("COMMITTED_OBSERVATION","PENDING_OBSERVATION")
+                and _v286_anchor(result[1])):
+            return result
+        return None
     except Exception:
         return None
 

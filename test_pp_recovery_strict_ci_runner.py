@@ -22340,6 +22340,70 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.assertIsNone(self.append(checkpoint_intent_v307=proof))
         self.assertEqual(len(self.snapshot()),1)
 
+    def recover_v308(self, proof, actual, receipt=None, **changes):
+        args=self.args(expected_checkpoint_head_v302=actual)
+        args.update(checkpoint_fence_v304=self.fence(self.genesis),
+                    checkpoint_intent_v307=proof,
+                    checkpoint_recovery_v308=(self.genesis,
+                        self.receipt() if receipt is None else receipt))
+        args.update(changes)
+        with self.registry.local.runtime.fence.default_runtime():
+            return self.runner.recover_v308_checkpoint_receipt(**args)
+
+    def test_v308_pending_observation_never_writes(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        self.assertEqual(self.recover_v308(proof,self.genesis),
+                         ("PENDING_OBSERVATION",self.genesis))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v308_lost_ack_after_actual_commit(self):
+        import sqlite3
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        real=sqlite3.connect
+        checkpoint_uri=Path(self.path).resolve().as_uri()+"?mode=rw"
+        class LostAckConnection(sqlite3.Connection):
+            def commit(connection):
+                super().commit()
+                raise RuntimeError("synthetic lost acknowledgement")
+        def connect(database,*args,**kwargs):
+            if database==checkpoint_uri:
+                kwargs["factory"]=LostAckConnection
+            return real(database,*args,**kwargs)
+        with patch.object(sqlite3,"connect",side_effect=connect):
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        target=(1,self.receipt()[3])
+        self.assertEqual(len(self.snapshot()),1)
+        self.assertIsNone(self.recover_v308(proof,self.genesis))
+        self.assertEqual(self.recover_v308(proof,target),
+                         ("COMMITTED_OBSERVATION",target))
+        self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        self.assertEqual(len(self.snapshot()),1)
+
+    def test_v308_wrong_intent_or_receipt_denied(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        other=self.receipt(observation=hashlib.sha256(b"v308 wrong").digest())
+        self.assertIsNone(self.recover_v308(proof,self.genesis,receipt=other))
+        self.assertIsNone(self.recover_v308(None,self.genesis))
+        obs,keys,sigs,digest=self.receipt()
+        self.assertIsNone(self.recover_v308(proof,self.genesis,
+            receipt=(obs,keys,(bytes(64),sigs[1]),digest)))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v308_stale_external_minimum_and_missing_fence_denied(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        self.assertIsNone(self.recover_v308(proof,self.genesis,
+            minimum_checkpoint_head=(0,bytes(32))))
+        self.assertIsNone(self.recover_v308(proof,self.genesis,
+            checkpoint_fence_v304=None))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v308_recovery_cannot_be_used_as_append(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        self.assertIsNone(self.append(checkpoint_intent_v307=proof,
+            checkpoint_recovery_v308=(self.genesis,self.receipt())))
+        self.assertEqual(self.snapshot(),())
+
 
 # v303 candidate regressions run in the existing Python CI matrix.
 from test_pp_v303_checkpoint_conflict import CheckpointConflictV303Tests
