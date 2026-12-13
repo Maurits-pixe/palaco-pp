@@ -22120,5 +22120,8 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.assertEqual(len(self.snapshot()), 1)
 
 
+# v303 candidate regressions run in the existing Python CI matrix.
+from test_pp_v303_checkpoint_conflict import CheckpointConflictV303Tests
+
 if __name__ == "__main__":
     unittest.main()
