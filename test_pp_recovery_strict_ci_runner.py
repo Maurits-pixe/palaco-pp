@@ -21987,6 +21987,25 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
             self.path, root=self.rotation.root, registry=self.registry.digest,
             checkpoint=self.fixture.checkpoint["expected_digest"],
             origin=self.origin, pins=self.pins), True)
+        from pp_v303_checkpoint_conflict import empty_anchor, initialize
+        self.fence_keys = self.rotation.new_keys()
+        self.fence_pins = self.rotation.pins(self.fence_keys)
+        self.fence_path = str(Path(self.path).with_name("v304-conflict.sqlite"))
+        self.fence_anchor = empty_anchor(self.genesis[1], self.pins,
+                                         self.fence_pins, self.genesis)
+        self.assertTrue(initialize(self.fence_path, genesis=self.genesis[1],
+            pins=self.pins, witnesses=self.fence_pins, minimum=self.genesis,
+            expected=self.fence_anchor))
+
+    def fence(self, head=None):
+        from pp_v304_checkpoint_fence import status_message
+        head = self.genesis if head is None else head
+        message = status_message(self.genesis[1], self.pins, self.fence_pins,
+                                 head, self.fence_anchor)
+        return dict(path=self.fence_path, witness_pins=self.fence_pins,
+            witness_keys=self.rotation.raw(self.fence_keys),
+            signatures=tuple(k.sign(message) for k in self.fence_keys),
+            expected_conflict_anchor=self.fence_anchor)
 
     def receipt(self, head=None, observation=None, keys=None, genesis=None):
         head = self.genesis if head is None else head
@@ -22004,6 +22023,12 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
             checkpoint_ledger=self.path, checkpoint_origin_v302=self.origin,
             checkpoint_pins_v302=self.pins, minimum_checkpoint_head=self.genesis,
             expected_checkpoint_head_v302=self.genesis)
+        head = changes.get("expected_checkpoint_head_v302", self.genesis)
+        if self.runner._v286_anchor(head):
+            try:
+                args["checkpoint_fence_v304"] = self.fence(head)
+            except ValueError:
+                args["checkpoint_fence_v304"] = None
         args.update(changes)
         return args
 
@@ -22118,6 +22143,101 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.assertEqual(sum(r is None for r in results), 1)
         self.assertEqual(sum(type(r) is tuple for r in results), 1)
         self.assertEqual(len(self.snapshot()), 1)
+
+    def test_v304_legacy_writer_without_fence_denied(self):
+        self.assertIsNone(self.append(checkpoint_fence_v304=None))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_v304_wrong_signature_and_alias_denied(self):
+        bad = self.fence()
+        bad["signatures"] = (bytes(64), bad["signatures"][1])
+        self.assertIsNone(self.append(checkpoint_fence_v304=bad))
+        bad = self.fence()
+        bad["path"] = self.path
+        self.assertIsNone(self.append(checkpoint_fence_v304=bad))
+        self.assertEqual(self.snapshot(), ())
+
+    def test_v304_stale_head_status_denied(self):
+        stale = self.fence()
+        one = self.append()
+        self.assertIsNotNone(one)
+        two = self.receipt(one, hashlib.sha256(b"v304 next").digest())
+        self.assertIsNone(self.append(two, expected_checkpoint_head_v302=one,
+                                     checkpoint_fence_v304=stale))
+        self.assertEqual(len(self.snapshot()), 1)
+
+    def test_v304_authenticated_conflict_blocks_writer(self):
+        from pp_v303_checkpoint_conflict import conflict_message, seal_message, custody
+        a = self.receipt()
+        b = self.receipt(observation=hashlib.sha256(b"v304 alternate").digest())
+        def packed(r):
+            return r[0] + r[3] + b"".join(r[1] + r[2])
+        left, right = packed(a), packed(b)
+        lh, rh = (1,a[3]), (1,b[3])
+        message = conflict_message(self.genesis[1], self.pins, self.genesis,
+                                   left,right,lh,rh)
+        sigs = tuple(k.sign(seal_message(self.fence_anchor,message)) for k in self.fence_keys)
+        status, seal = custody(self.fence_path, genesis=self.genesis[1], pins=self.pins,
+            witnesses=self.fence_pins, minimum=self.genesis, expected=self.fence_anchor,
+            left_head=lh, right_head=rh,
+            evidence=(left,right,self.rotation.raw(self.fence_keys),sigs))
+        self.assertEqual(status,"CONFLICT_FROZEN")
+        self.assertIsNotNone(seal)
+        self.assertIsNone(self.append())
+        self.assertEqual(self.snapshot(), ())
+
+    def test_v304_missing_conflict_database_denies_without_recreation(self):
+        Path(self.fence_path).unlink()
+        self.assertIsNone(self.append())
+        self.assertFalse(Path(self.fence_path).exists())
+
+    def test_v304_conflict_reservation_held_through_checkpoint_commit(self):
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        # Do not replace _v302_checkpoint_locked: v294 deliberately rejects
+        # changes to the attested function object before reaching the writer.
+        real_connect = sqlite3.connect
+        checkpoint_uri = Path(self.path).resolve().as_uri() + "?mode=rw"
+        observed = []
+        fixture = self
+
+        class ObservedConnection(sqlite3.Connection):
+            def commit(connection):
+                with closing(real_connect(fixture.fence_path, timeout=0,
+                                          isolation_level=None)) as probe:
+                    try:
+                        probe.execute("BEGIN IMMEDIATE")
+                    except sqlite3.OperationalError as exc:
+                        observed.append("locked" if
+                            getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+                            else "unexpected-error")
+                    else:
+                        observed.append("unlocked")
+                        probe.rollback()
+                return super().commit()
+
+        def instrument(database, *args, **kwargs):
+            if database == checkpoint_uri:
+                kwargs["factory"] = ObservedConnection
+            return real_connect(database, *args, **kwargs)
+
+        with patch.object(sqlite3, "connect", side_effect=instrument):
+            result = self.append()
+        self.assertIsNotNone(result)
+        self.assertEqual(observed, ["locked"])
+        self.assertEqual(len(self.snapshot()), 1)
+        with closing(real_connect(self.fence_path, timeout=0, isolation_level=None)) as probe:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.rollback()
+
+    def test_v304_attested_checkpoint_function_replacement_denied(self):
+        from unittest.mock import patch
+        with patch.object(self.runner, "_v302_checkpoint_locked",
+                          wraps=self.runner._v302_checkpoint_locked) as replaced:
+            self.assertIsNone(self.append())
+            replaced.assert_not_called()
+        self.assertEqual(self.snapshot(), ())
 
 
 # v303 candidate regressions run in the existing Python CI matrix.

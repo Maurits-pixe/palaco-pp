@@ -9981,7 +9981,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         expected_succession_digest=None, succession_checkpoint=None,
         checkpoint_ledger=None, checkpoint_origin_v302=None, checkpoint_pins_v302=None,
         minimum_checkpoint_head=None, expected_checkpoint_head_v302=None,
-        checkpoint_receipt_v302=None, **anchors):
+        checkpoint_receipt_v302=None, checkpoint_fence_v304=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
@@ -10243,6 +10243,22 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                     xdb.execute("PRAGMA recursive_triggers=ON")
                                     xdb.execute("BEGIN IMMEDIATE")
                                     stack.callback(xdb.rollback)
+                                    if operation == "checkpoint_ledger_append":
+                                        from pp_v304_checkpoint_fence import reserve_empty
+                                        if (type(checkpoint_fence_v304) is not dict
+                                                or set(checkpoint_fence_v304) != {
+                                                    "path", "witness_pins", "witness_keys",
+                                                    "signatures", "expected_conflict_anchor"}):
+                                            return "DENY"
+                                        genesis_v304 = v302_checkpoint_genesis(root,
+                                            expected_succession_digest, succession_checkpoint["expected_digest"],
+                                            checkpoint_origin_v302, checkpoint_pins_v302)
+                                        if not reserve_empty(stack, genesis=genesis_v304,
+                                                pins=checkpoint_pins_v302, head=expected_checkpoint_head_v302,
+                                                forbidden_pins=tuple(sorted(forbidden)),
+                                                reserved_paths=(j, l, path, cpath, ppath, xpath),
+                                                **checkpoint_fence_v304):
+                                            return "DENY"
                                     xhead = _v302_checkpoint_locked(xdb, root, expected_succession_digest,
                                         succession_checkpoint["expected_digest"], checkpoint_origin_v302,
                                         checkpoint_pins_v302, minimum_checkpoint_head,
