@@ -9978,7 +9978,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         minimum_publication_head=None, observed_publications=None,
         expected_observed_head=None, expected_publication_conflict=None,
         publication_status=None, publication_succession=None,
-        expected_succession_digest=None, **anchors):
+        expected_succession_digest=None, succession_checkpoint=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
@@ -9990,7 +9990,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
                                  "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume",
-                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit")
+                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10101,14 +10101,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
                                             "external_conflict_verify", "runtime_conflict_verify",
-                                            "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"), **common)
+                                            "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
                              "runtime_conflict_verify", "runtime_challenge_consume",
-                             "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"):
+                             "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10117,7 +10117,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
                                  "runtime_conflict_verify", "runtime_challenge_consume",
-                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"):
+                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10126,7 +10126,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
                 if operation in ("runtime_conflict_verify", "runtime_challenge_consume",
-                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"):
+                                 "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                     if type(runtime_evidence) is not dict:
                         return "DENY"
                     runtime_evidence = dict(runtime_evidence)
@@ -10136,7 +10136,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify",
-                                 "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"):
+                                 "runtime_challenge_consume", "challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10159,7 +10159,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return "DENY"
                 if operation in ("runtime_challenge_consume", "challenge_publish",
                                  "challenge_publication_audit", "publication_split_review",
-                                 "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"):
+                                 "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                     if type(challenge_ledger) is not str or not challenge_ledger:
                         return "DENY"
                     cpath = Path(challenge_ledger).resolve(strict=True)
@@ -10175,7 +10175,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     cdb.execute("PRAGMA recursive_triggers=ON")
                     cdb.execute("BEGIN IMMEDIATE")
                     stack.callback(cdb.rollback)
-                    if operation in ("challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit"):
+                    if operation in ("challenge_publish", "challenge_publication_audit", "publication_split_review", "publication_split_audit", "fenced_challenge_consume", "publication_succession_audit", "succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                         forbidden.update(runtime_evidence["pins"])
                         if (not _v296_pins(publication_pins)
                                 or set(publication_pins).intersection(forbidden)
@@ -10195,7 +10195,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                         pdb.execute("PRAGMA recursive_triggers=ON")
                         pdb.execute("BEGIN IMMEDIATE")
                         stack.callback(pdb.rollback)
-                        if operation in ("succession_registry_seal", "succession_registry_audit"):
+                        if operation in ("succession_registry_seal", "succession_registry_audit", "succession_checkpoint_audit"):
                             if expected_publication_conflict is not None:
                                 return "DENY"
                             result = _v300_registry_locked(cdb, pdb, checkpoint_context,
@@ -10205,6 +10205,24 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                 forbidden_pins=tuple(sorted(forbidden)))
                             if result is None:
                                 return "DENY"
+                            if operation == "succession_checkpoint_audit":
+                                rows = pdb.execute("SELECT evidence FROM main.publication_succession_registry "
+                                                   "WHERE singleton=1 LIMIT 2").fetchall()
+                                if len(rows) != 1 or type(succession_checkpoint) is not dict:
+                                    return "DENY"
+                                transitions, _ = _v300_decode_evidence(rows[0][0])
+                                retired = tuple(sorted(set(publication_pins).union(
+                                    *(set(t[0]) for t in transitions[:-1]))))
+                                active = transitions[-1][0]
+                                forbidden.update(retired)
+                                forbidden.update(active)
+                                root = v299_succession_root(checkpoint_context, challenge_origin,
+                                    publication_origin, publication_pins, expected_publication_head)
+                                if not verify_v301_succession_checkpoint(root, expected_succession_digest,
+                                        expected_challenge_head, result, publication_succession["final_epoch"],
+                                        publication_succession["final_roster_digest"], retired, active,
+                                        forbidden_pins=tuple(sorted(forbidden)), **succession_checkpoint):
+                                    return "DENY"
                             if operation == "succession_registry_seal":
                                 pdb.commit()
                             return result
@@ -10652,6 +10670,8 @@ _V294_FENCE_FUNCTIONS = (
     "audit_v299_publication_succession", "_v300_registry_locked",
     "_v300_encode_evidence", "_v300_decode_evidence", "v300_succession_digest",
     "seal_v300_succession_registry", "audit_v300_succession_registry",
+    "verify_v301_succession_checkpoint", "v301_succession_checkpoint_message",
+    "v301_retirement_digest", "audit_v301_succession_checkpoint",
 )
 
 
@@ -11533,6 +11553,73 @@ def audit_v300_succession_registry(recovery, journal, ledger, **anchors):
     """Replay stored evidence using independent digest and roster/head anchors."""
     try:
         result = _v289_run(recovery, journal, ledger, operation="succession_registry_audit", **anchors)
+        return result if _v286_anchor(result) else None
+    except Exception:
+        return None
+
+
+
+# v301: independent, read-only attestation of an installed v300 snapshot.
+# External pins and expected receipt digest must be supplied by trusted
+# custody; this does not contact witnesses or prove online freshness.
+def v301_retirement_digest(retired, active):
+    if (type(retired) is not tuple or not 2 <= len(retired) <= 2048
+            or len(retired) % 2 or not _v296_pins(active)
+            or any(type(p) is not bytes or len(p) != 32 for p in retired)
+            or tuple(sorted(set(retired))) != retired
+            or set(retired).intersection(active)):
+        raise ValueError("invalid retirement history")
+    return hashlib.sha256(b"PALACO-PP:PUBLICATION-RETIRED-KEYS:v301\x00" +
+        len(retired).to_bytes(4, "big") + b"".join(retired) + b"".join(active)).digest()
+
+
+def v301_succession_checkpoint_message(root, registry_digest, challenge_head,
+        successor_head, epoch, roster_digest, retired, active, pins):
+    retirement = v301_retirement_digest(retired, active)
+    if (not _v286_anchor(challenge_head) or not _v286_anchor(successor_head)
+            or challenge_head[0] != successor_head[0] or successor_head[0] < 1
+            or type(epoch) is not int or not 2 <= epoch <= 1025
+            or len(retired) != 2 * (epoch-1) or not _v296_pins(pins)
+            or any(type(d) is not bytes or len(d) != 32
+                   for d in (root, registry_digest, roster_digest))):
+        raise ValueError("invalid succession checkpoint")
+    return (b"PALACO-PP:INDEPENDENT-SUCCESSION-CHECKPOINT:v301\x00" +
+        root + registry_digest + challenge_head[0].to_bytes(8, "big") +
+        challenge_head[1] + successor_head[1] + epoch.to_bytes(4, "big") +
+        roster_digest + retirement + b"".join(pins))
+
+
+def v301_succession_checkpoint_digest(message, keys, signatures):
+    return hashlib.sha256(b"PALACO-PP:SUCCESSION-CHECKPOINT-RECEIPT:v301\x00" +
+        v296_publication_digest(message, keys, signatures)).digest()
+
+
+def verify_v301_succession_checkpoint(root, registry_digest, challenge_head,
+        successor_head, epoch, roster_digest, retired, active, *,
+        pins, keys, signatures, expected_digest, forbidden_pins):
+    try:
+        if (not _v296_pins(pins) or type(expected_digest) is not bytes
+                or len(expected_digest) != 32 or type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or set(pins).intersection(set(forbidden_pins) | set(retired) | set(active))):
+            return False
+        message = v301_succession_checkpoint_message(root, registry_digest,
+            challenge_head, successor_head, epoch, roster_digest, retired, active, pins)
+        return (_v299_verify_pair(message, pins, keys, signatures)
+                and v301_succession_checkpoint_digest(message, keys, signatures) == expected_digest)
+    except Exception:
+        return False
+
+
+def audit_v301_succession_checkpoint(recovery, journal, ledger, **anchors):
+    """Audit the stored registry and independent checkpoint under five reservations.
+
+    Missing or stale independently supplied anchors fail closed against the
+    supplied snapshot. No receipt is release authority.
+    """
+    try:
+        result = _v289_run(recovery, journal, ledger,
+                           operation="succession_checkpoint_audit", **anchors)
         return result if _v286_anchor(result) else None
     except Exception:
         return None
