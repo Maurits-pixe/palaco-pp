@@ -22195,20 +22195,49 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         import sqlite3
         from contextlib import closing
         from unittest.mock import patch
-        real = self.runner._v302_checkpoint_locked
+        # Do not replace _v302_checkpoint_locked: v294 deliberately rejects
+        # changes to the attested function object before reaching the writer.
+        real_connect = sqlite3.connect
+        checkpoint_uri = Path(self.path).resolve().as_uri() + "?mode=rw"
         observed = []
-        def check_lock(*args, **kwargs):
-            with closing(sqlite3.connect(self.fence_path, timeout=0, isolation_level=None)) as probe:
-                with self.assertRaises(sqlite3.OperationalError):
-                    probe.execute("BEGIN IMMEDIATE")
-                observed.append(True)
-            return real(*args, **kwargs)
-        with patch.object(self.runner, "_v302_checkpoint_locked", side_effect=check_lock):
-            self.assertIsNotNone(self.append())
-        self.assertTrue(observed)
-        with closing(sqlite3.connect(self.fence_path, timeout=0, isolation_level=None)) as probe:
+        fixture = self
+
+        class ObservedConnection(sqlite3.Connection):
+            def commit(connection):
+                with closing(real_connect(fixture.fence_path, timeout=0,
+                                          isolation_level=None)) as probe:
+                    try:
+                        probe.execute("BEGIN IMMEDIATE")
+                    except sqlite3.OperationalError as exc:
+                        observed.append("locked" if
+                            getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+                            else "unexpected-error")
+                    else:
+                        observed.append("unlocked")
+                        probe.rollback()
+                return super().commit()
+
+        def instrument(database, *args, **kwargs):
+            if database == checkpoint_uri:
+                kwargs["factory"] = ObservedConnection
+            return real_connect(database, *args, **kwargs)
+
+        with patch.object(sqlite3, "connect", side_effect=instrument):
+            result = self.append()
+        self.assertIsNotNone(result)
+        self.assertEqual(observed, ["locked"])
+        self.assertEqual(len(self.snapshot()), 1)
+        with closing(real_connect(self.fence_path, timeout=0, isolation_level=None)) as probe:
             probe.execute("BEGIN IMMEDIATE")
             probe.rollback()
+
+    def test_v304_attested_checkpoint_function_replacement_denied(self):
+        from unittest.mock import patch
+        with patch.object(self.runner, "_v302_checkpoint_locked",
+                          wraps=self.runner._v302_checkpoint_locked) as replaced:
+            self.assertIsNone(self.append())
+            replaced.assert_not_called()
+        self.assertEqual(self.snapshot(), ())
 
 
 # v303 candidate regressions run in the existing Python CI matrix.
