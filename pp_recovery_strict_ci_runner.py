@@ -10298,10 +10298,15 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                     if xhead is None:
                                         return "DENY"
                                     if recovering:
-                                        return _v308_recover_locked(xdb, genesis_v304,
+                                        result = _v308_recover_locked(xdb, genesis_v304,
                                             checkpoint_pins_v302, intent_head, intent_receipt, xhead,
                                             historical=checkpoint_historical_v309)
+                                        if not verify_v310_checkpoint_modules(checkpoint_manifest_v310):
+                                            return "DENY"
+                                        return result
                                     if operation == "checkpoint_ledger_append":
+                                        if not verify_v310_checkpoint_modules(checkpoint_manifest_v310):
+                                            return "DENY"
                                         xdb.commit()
                                     return xhead
                             if operation == "succession_registry_seal":
@@ -10757,6 +10762,7 @@ _V294_FENCE_FUNCTIONS = (
     "append_v302_checkpoint_ledger", "audit_v302_checkpoint_ledger",
     "_v308_recover_locked", "recover_v308_checkpoint_receipt",
     "recover_v309_historical_receipt", "verify_v310_checkpoint_modules",
+    "_v311_policy_value", "_v311_policy_equal",
 )
 
 
@@ -11920,12 +11926,50 @@ def recover_v309_historical_receipt(recovery, journal, ledger, **anchors):
         return None
 
 
+def _v311_policy_value(module_name, name, node):
+    """Reconstruct only literals and the exact supported v305 SQL expression.
+
+    Never evaluate or execute an arbitrary expression from source. Unknown
+    computed assignments fail closed until an explicit policy is added.
+    """
+    if module_name == "pp_v305_conflict_publication" and name == "_SQL":
+        expression = ('tuple("CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op + '
+                      '" ON " + table + " BEGIN SELECT RAISE(ABORT, \'immutable publication\'); END" '
+                      'for table in ("publication_root", "publication_history") for op in ("UPDATE", "DELETE"))')
+        if (type(node) is not ast.BinOp or type(node.op) is not ast.Add
+                or ast.dump(node.right, include_attributes=False)
+                != ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)):
+            raise ValueError("unsupported publication SQL expression")
+        prefix = ast.literal_eval(node.left)
+        if (type(prefix) is not tuple or len(prefix) != 4
+                or any(type(item) is not str for item in prefix)):
+            raise ValueError("invalid publication SQL prefix")
+        return prefix + tuple(
+            "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+            " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable publication'); END"
+            for table in ("publication_root", "publication_history")
+            for op in ("UPDATE", "DELETE"))
+    return ast.literal_eval(node)
+
+
+def _v311_policy_equal(live, expected):
+    """Compare exact immutable types recursively, rejecting custom equality."""
+    if type(live) is not type(expected):
+        return False
+    if type(expected) is tuple:
+        return (len(live) == len(expected)
+                and all(_v311_policy_equal(a,b) for a,b in zip(live,expected)))
+    if type(expected) not in (str, bytes, int, bool, type(None)):
+        return False
+    return live == expected
+
+
 def verify_v310_checkpoint_modules(expected_manifest):
     """Check a separately provisioned manifest, live code and import identities.
 
     This is a bounded in-process observation, not a sandbox or proof against
-    arbitrary concurrent process mutation. Standard library internals and
-    computed module globals are outside this candidate's assurance boundary.
+    arbitrary concurrent process mutation. Standard library internals remain
+    outside this candidate's assurance boundary; v311 reconstructs supported policy globals.
     """
     try:
         import importlib
@@ -11998,13 +12042,13 @@ def verify_v310_checkpoint_modules(expected_manifest):
                                    is not vars(target)[alias.name]):
                             return False
                 elif type(node) is ast.Assign and len(node.targets) == 1 and type(node.targets[0]) is ast.Name:
-                    try:
-                        value = ast.literal_eval(node.value)
-                    except (ValueError,TypeError):
-                        continue
-                    live = namespace.get(node.targets[0].id)
-                    if type(live) is not type(value) or live != value:
+                    target_name = node.targets[0].id
+                    value = _v311_policy_value(name,target_name,node.value)
+                    if target_name not in namespace or not _v311_policy_equal(
+                            namespace[target_name],value):
                         return False
+                elif isinstance(node,(ast.Assign,ast.AnnAssign,ast.AugAssign)):
+                    return False
             # Recheck source after inspecting the active objects.
             with path.open("rb") as stream:
                 if stream.read(262145) != source:

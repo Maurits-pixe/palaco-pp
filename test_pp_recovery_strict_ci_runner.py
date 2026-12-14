@@ -22532,6 +22532,95 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
                          ("COMMITTED_OBSERVATION",first))
         self.assertEqual(len(self.snapshot()),1)
 
+    def test_v311_computed_sql_policy_tampering_denied(self):
+        import pp_v305_conflict_publication as module
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        self.assertTrue(self.runner.verify_v310_checkpoint_modules(self.module_manifest))
+        with patch.object(module,"_SQL",module._SQL[:-1]):
+            self.assertFalse(self.runner.verify_v310_checkpoint_modules(self.module_manifest))
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v311_nested_policy_values_require_exact_types(self):
+        import pp_v303_checkpoint_conflict as module
+        from unittest.mock import patch
+        class Pretender(str):
+            pass
+        altered=(Pretender(module._SQL[0]),)+module._SQL[1:]
+        with patch.object(module,"_SQL",altered):
+            self.assertFalse(self.runner.verify_v310_checkpoint_modules(self.module_manifest))
+
+    def test_v311_unknown_computed_assignment_is_not_executed(self):
+        import ast
+        for expression in ("unknown()", "1+2", "tuple([1,2])"):
+            with self.assertRaises((ValueError,TypeError)):
+                self.runner._v311_policy_value("unknown","_SQL",
+                                              ast.parse(expression,mode="eval").body)
+
+    def test_v311_policy_change_after_insert_rolls_back(self):
+        import sqlite3
+        import pp_v305_conflict_publication as module
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        real=sqlite3.connect
+        checkpoint_uri=Path(self.path).resolve().as_uri()+"?mode=rw"
+        original=module._SQL
+        changed=[]
+        class ChangedPolicyConnection(sqlite3.Connection):
+            def execute(connection,sql,*args,**kwargs):
+                result=super().execute(sql,*args,**kwargs)
+                if sql.startswith("INSERT INTO main.succession_checkpoint_history"):
+                    module._SQL=original[:-1]
+                    changed.append(True)
+                return result
+        def connect(database,*args,**kwargs):
+            if database==checkpoint_uri:
+                kwargs["factory"]=ChangedPolicyConnection
+            return real(database,*args,**kwargs)
+        try:
+            with patch.object(sqlite3,"connect",side_effect=connect):
+                self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+            self.assertEqual(changed,[True])
+            self.assertEqual(self.snapshot(),())
+        finally:
+            module._SQL=original
+        self.assertIsNotNone(self.append(checkpoint_intent_v307=proof))
+
+    def test_v311_policy_change_during_recovery_denies_observation(self):
+        import sqlite3
+        import pp_v305_conflict_publication as module
+        from unittest.mock import patch
+        first=self.append()
+        self.assertIsNotNone(first)
+        proof=dict(path=self.intent_path,pins=self.intent_pins,
+                   minimum=self.intent_initial,expected=self.intent_head)
+        real=sqlite3.connect
+        checkpoint_uri=Path(self.path).resolve().as_uri()+"?mode=rw"
+        original=module._SQL
+        changed=[]
+        class ChangedPolicyConnection(sqlite3.Connection):
+            def execute(connection,sql,*args,**kwargs):
+                result=super().execute(sql,*args,**kwargs)
+                if sql.startswith("SELECT * FROM main.succession_checkpoint_history WHERE sequence="):
+                    module._SQL=original[:-1]
+                    changed.append(True)
+                return result
+        def connect(database,*args,**kwargs):
+            if database==checkpoint_uri:
+                kwargs["factory"]=ChangedPolicyConnection
+            return real(database,*args,**kwargs)
+        before=self.snapshot()
+        try:
+            with patch.object(sqlite3,"connect",side_effect=connect):
+                self.assertIsNone(self.historical_v309(proof,first))
+            self.assertEqual(changed,[True])
+            self.assertEqual(self.snapshot(),before)
+        finally:
+            module._SQL=original
+        self.assertEqual(self.historical_v309(proof,first),
+                         ("COMMITTED_OBSERVATION",first))
+
 
 # v303 candidate regressions run in the existing Python CI matrix.
 from test_pp_v303_checkpoint_conflict import CheckpointConflictV303Tests
