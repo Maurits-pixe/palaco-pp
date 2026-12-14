@@ -21,7 +21,8 @@ def intent_challenge(genesis, head, receipt_digest):
         genesis + head[0].to_bytes(8,"big") + head[1] + receipt_digest).digest()
 
 def reserve_intent(stack, *, path, genesis, writer_pins, custody_pins,
-        checkpoint, receipt, pins, minimum, expected, forbidden_pins, reserved_paths):
+        checkpoint, receipt, pins, minimum, expected, forbidden_pins, reserved_paths,
+        historical=False):
     """Hold the publication writer reservation until checkpoint commit exits."""
     try:
         if (type(path) is not str or not path or path == ":memory:"
@@ -43,10 +44,18 @@ def reserve_intent(stack, *, path, genesis, writer_pins, custody_pins,
         stack.callback(db.rollback)
         head,seen,prior,frozen,anchor = publication._locked(
             db,scope,scope,pins,forbidden,minimum,expected)
-        if frozen or anchor != scope or prior != checkpoint or head[0] < 1:
+        if (type(historical) is not bool or frozen or anchor != scope
+                or head[0] < 1 or challenge not in seen):
+            return False
+        if historical:
+            row = db.execute("SELECT checkpoint_sequence,checkpoint_digest,frozen,anchor "
+                             "FROM main.publication_history WHERE challenge=?",
+                             (challenge,)).fetchone()
+            return row == (*checkpoint,0,scope)
+        if prior != checkpoint:
             return False
         row = db.execute("SELECT challenge FROM main.publication_history "
                          "WHERE sequence=?",(head[0],)).fetchone()
-        return row == (challenge,) and challenge in seen
+        return row == (challenge,)
     except Exception:
         return False
