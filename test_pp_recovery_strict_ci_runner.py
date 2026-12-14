@@ -21260,5 +21260,138 @@ class IndependentChallengeAuthorityV296Tests(unittest.TestCase):
             self.assertEqual(sorted(v for v, _ in results), ["DENY", "QUARANTINE"])
 
 
+
+class DurableChallengeAuthorityEvidenceV297Tests(unittest.TestCase):
+    def setUp(self):
+        self.base = IndependentChallengeAuthorityV296Tests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.runner, self.fixture = self.base.runner, self.base.fixture
+        self.path = str(Path(self.base.local.directory.name) / "v297-evidence.sqlite")
+        Path(self.path).touch()
+        self.policy = (self.fixture.receipt["pins"], self.base.pins(self.base.anchor_keys),
+                       self.base.pins(self.base.issue_keys))
+        self.head = self.runner.initialize_v297_evidence_journal(self.path,
+            context=self.base.context, custody=self.base.custody, root=self.base.root, policy=self.policy)
+        self.assertEqual(self.head, self.base.head)
+
+    def fresh(self, label):
+        return self.fixture.sign(self.fixture.keys, challenge=hashlib.sha256(label).digest())
+
+    def args(self, head, evidence, **changes):
+        args = self.fixture.external.args(runtime_evidence=evidence, challenge_journal=self.path,
+            challenge_root=self.base.root, challenge_head=head, expected_challenge=evidence["challenge"],
+            challenge_authority=self.base.authority(head, evidence), challenge_policy=self.policy)
+        args.update(changes)
+        return args
+
+    def consume(self, head, evidence, **changes):
+        return self.runner.consume_v297_evidence_challenge(**self.args(head, evidence, **changes))
+
+    def audit(self, head, **changes):
+        args = dict(context=self.base.context, custody=self.base.custody, root=self.base.root,
+                    head=head, policy=self.policy)
+        args.update(changes)
+        return self.runner.audit_v297_evidence_journal(self.path, **args)
+
+    def observed(self, head):
+        other = (head[0], hashlib.sha256(b"conflicting authority view").digest())
+        return dict(head=other, receipt=self.base.anchor(other))
+
+    def test_full_evidence_replay_and_second_consumption(self):
+        import sqlite3
+        from contextlib import closing
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.consume(self.head, self.fixture.receipt)
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(self.audit(head), "QUARANTINE")
+            with closing(sqlite3.connect(self.path)) as db:
+                payload, = db.execute("SELECT evidence FROM runtime_authority_evidence").fetchone()
+            runtime, authority, observed = self.runner._v297_decode(payload)
+            self.assertEqual(runtime, self.fixture.receipt)
+            self.assertEqual(authority, self.base.authority(self.head, runtime))
+            self.assertIsNone(observed)
+            verdict, second = self.consume(head, self.fresh(b"v297 second"))
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(self.audit(second), "QUARANTINE")
+            self.assertEqual(self.audit(head), "DENY")
+
+    def test_authenticated_split_view_freezes_without_advancing_head(self):
+        import sqlite3
+        from contextlib import closing
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.consume(self.head, self.fixture.receipt)
+            self.assertEqual(verdict, "QUARANTINE")
+            fresh = self.fresh(b"v297 split")
+            self.assertEqual(self.consume(head, fresh, observed_challenge_anchor=self.observed(head)),
+                             ("CONFLICT", head))
+            self.assertEqual(self.audit(head), "CONFLICT")
+            self.assertEqual(self.consume(head, fresh), ("DENY", None))
+            with closing(sqlite3.connect(self.path)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM runtime_challenge").fetchone(), (1,))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM runtime_anchor_conflict")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("INSERT INTO runtime_challenge VALUES (2,?,?,?)",
+                               (bytes(32), bytes(32), bytes(32)))
+
+    def test_invalid_or_equal_observed_view_does_not_freeze(self):
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.head, self.fixture.receipt)
+            fresh = self.fresh(b"v297 invalid split")
+            bad = self.observed(head)
+            bad["receipt"]["expected_digest"] = bytes(32)
+            for observed in (bad, dict(head=head, receipt=self.base.anchor(head))):
+                self.assertEqual(self.consume(head, fresh, observed_challenge_anchor=observed),
+                                 ("DENY", None))
+                self.assertEqual(self.audit(head), "QUARANTINE")
+            self.assertEqual(self.consume(head, fresh)[0], "QUARANTINE")
+
+    def test_pinned_authorities_and_legacy_writers(self):
+        with self.fixture.fence.default_runtime():
+            args = self.args(self.head, self.fixture.receipt)
+            for fn in (self.runner.consume_v295_attested_recovery_challenge,
+                       self.runner.consume_v296_issued_recovery_challenge):
+                self.assertEqual(fn(**args), ("DENY", None))
+            wrong = (self.policy[0], self.policy[2], self.policy[1])
+            self.assertEqual(self.consume(self.head, self.fixture.receipt, challenge_policy=wrong),
+                             ("DENY", None))
+            self.assertEqual(self.consume(self.head, self.fixture.receipt)[0], "QUARANTINE")
+
+    def test_evidence_tampering_and_catalog_tampering_denied(self):
+        import sqlite3
+        from contextlib import closing
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.head, self.fixture.receipt)
+            with closing(sqlite3.connect(self.path)) as db:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE runtime_authority_evidence SET evidence=X'00'")
+                db.rollback()
+                db.execute("DROP TRIGGER runtime_evidence_no_update")
+                db.execute("UPDATE runtime_authority_evidence SET evidence=X'00'")
+                db.commit()
+            self.assertEqual(self.audit(head), "DENY")
+            self.assertEqual(self.consume(head, self.fresh(b"v297 tampered")), ("DENY", None))
+
+    def test_failed_post_audit_rolls_back_both_rows(self):
+        import sqlite3
+        from contextlib import closing
+        original = self.runner._v297_audit_locked
+        # Test storage-level rollback directly; live-source attestation correctly
+        # refuses patched runtime functions in the public route.
+        args = self.args(self.head, self.fixture.receipt)
+        def fail_after_insert(*a, **k):
+            result = original(*a, **k)
+            return None if result is not None and result[0][0] == 1 else result
+        with patch.object(self.runner, "_v297_audit_locked", side_effect=fail_after_insert):
+            self.assertIsNone(self.runner._v297_store_locked(self.path, self.base.root, self.head,
+                self.base.context, self.base.custody, self.fixture.receipt, args["challenge_authority"],
+                self.policy, None, (), ()))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM runtime_challenge").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM runtime_authority_evidence").fetchone(), (0,))
+        self.assertEqual(self.audit(self.head), "QUARANTINE")
+
+
 if __name__ == "__main__":
     unittest.main()
