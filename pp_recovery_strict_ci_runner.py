@@ -9972,14 +9972,15 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         primary_checkpoints=None, observed_checkpoints=None,
         expected_conflict_digest=None, custody_pins=None, custody_keys=None,
         custody_signatures=None, expected_custody_digest=None,
-        runtime_evidence=None, **anchors):
+        runtime_evidence=None, challenge_journal=None, challenge_root=None,
+        challenge_head=None, expected_challenge=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
-                                 "external_conflict_restore", "runtime_conflict_verify")
+                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10089,13 +10090,13 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
-                                            "external_conflict_verify", "runtime_conflict_verify"), **common)
+                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
-                             "runtime_conflict_verify"):
+                             "runtime_conflict_verify", "runtime_challenge_consume"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10103,7 +10104,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
-                                 "runtime_conflict_verify"):
+                                 "runtime_conflict_verify", "runtime_challenge_consume"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10111,13 +10112,20 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             custody_signatures, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
-                if operation == "runtime_conflict_verify":
+                if operation in ("runtime_conflict_verify", "runtime_challenge_consume"):
+                    if operation == "runtime_challenge_consume":
+                        if type(runtime_evidence) is not dict:
+                            return "DENY"
+                        runtime_evidence = dict(runtime_evidence)
+                        if (not _v295_bytes(expected_challenge)
+                                or runtime_evidence.get("challenge") != expected_challenge):
+                            return "DENY"
                     forbidden.update(custody_pins)
                     if (type(runtime_evidence) is not dict or not verify_v294_runtime_attestation(
                             checkpoint_context, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10138,6 +10146,9 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
+                if operation == "runtime_challenge_consume":
+                    return _v295_consume_locked(challenge_journal, challenge_root, challenge_head,
+                        expected_challenge, runtime_evidence["expected_digest"], (j, l, path))
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
                     return "QUARANTINE"
                 evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
@@ -10505,6 +10516,9 @@ _V294_FENCE_FUNCTIONS = (
     "evaluate_v293_recovery_fence", "verify_v292_custody_receipt",
     "audit_v292_external_conflict", "verify_v294_runtime_attestation",
     "_v294_active_source_matches", "evaluate_v294_attested_recovery_fence",
+    "_v295_bytes", "_v295_step", "_v295_challenge_head",
+    "initialize_v295_challenge_journal", "_v295_consume_locked",
+    "consume_v295_attested_recovery_challenge",
 )
 
 
@@ -10601,6 +10615,127 @@ def evaluate_v294_attested_recovery_fence(recovery, journal, ledger, **anchors):
         return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
     except Exception:
         return "DENY"
+
+
+
+# v295: durable one-use runtime challenge consumption, not authorization.
+_V295_SQL = (
+    "CREATE TABLE runtime_challenge_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE runtime_challenge (sequence INTEGER PRIMARY KEY, challenge BLOB NOT NULL UNIQUE, receipt BLOB NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_root_no_update BEFORE UPDATE ON runtime_challenge_root BEGIN SELECT RAISE(ABORT, 'immutable root'); END",
+    "CREATE TRIGGER runtime_root_no_delete BEFORE DELETE ON runtime_challenge_root BEGIN SELECT RAISE(ABORT, 'immutable root'); END",
+    "CREATE TRIGGER runtime_root_no_replace BEFORE INSERT ON runtime_challenge_root WHEN EXISTS (SELECT 1 FROM runtime_challenge_root) BEGIN SELECT RAISE(ABORT, 'immutable root'); END",
+    "CREATE TRIGGER runtime_challenge_no_update BEFORE UPDATE ON runtime_challenge BEGIN SELECT RAISE(ABORT, 'immutable challenge'); END",
+    "CREATE TRIGGER runtime_challenge_no_delete BEFORE DELETE ON runtime_challenge BEGIN SELECT RAISE(ABORT, 'immutable challenge'); END",
+    "CREATE TRIGGER runtime_challenge_no_replace BEFORE INSERT ON runtime_challenge WHEN EXISTS (SELECT 1 FROM runtime_challenge WHERE sequence=NEW.sequence OR challenge=NEW.challenge) BEGIN SELECT RAISE(ABORT, 'immutable challenge'); END",
+)
+
+
+def _v295_bytes(value):
+    return type(value) is bytes and len(value) == 32 and value != bytes(32)
+
+
+def _v295_step(previous, sequence, challenge, receipt):
+    return hashlib.sha256(b"PALACO-PP:RUNTIME-CHALLENGE-CONSUMPTION:v295\x00" +
+        previous + sequence.to_bytes(4, "big") + challenge + receipt).digest()
+
+
+def _v295_challenge_head(db, root):
+    if not _v295_bytes(root):
+        return None
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V295_SQL]
+    expected.append(("index", "sqlite_autoindex_runtime_challenge_1", None))
+    actual = db.execute("SELECT type,name,sql FROM main.sqlite_schema LIMIT 10").fetchall()
+    if sorted(expected) != sorted(actual):
+        return None
+    if db.execute("SELECT singleton,digest FROM main.runtime_challenge_root LIMIT 2").fetchall() != [(1, root)]:
+        return None
+    previous, sequence, seen = root, 0, set()
+    for seq, challenge, receipt, digest in db.execute(
+            "SELECT sequence,challenge,receipt,digest FROM main.runtime_challenge ORDER BY sequence LIMIT 4097"):
+        sequence += 1
+        if (sequence > 4096 or type(seq) is not int or seq != sequence
+                or not _v295_bytes(challenge) or not _v295_bytes(receipt)
+                or challenge in seen or digest != _v295_step(previous, seq, challenge, receipt)):
+            return None
+        seen.add(challenge)
+        previous = digest
+    return (sequence, previous)
+
+
+def initialize_v295_challenge_journal(journal, root):
+    """Provision only an existing empty file; never recreate a missing journal."""
+    try:
+        if type(journal) is not str or not journal or not _v295_bytes(root):
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or path.stat().st_size != 0:
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return None
+            for sql in _V295_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_challenge_root VALUES (1,?)", (root,))
+            if _v295_challenge_head(db, root) != (0, root):
+                return None
+            db.commit()
+            return (0, root)
+    except Exception:
+        return None
+
+
+def _v295_consume_locked(journal, root, head, challenge, receipt, reserved_paths):
+    """Consume only after the v294 audit under the three source reservations.
+
+    The latest journal head and challenge must be independently provisioned.
+    Local storage cannot detect rollback of both the journal and external head.
+    """
+    try:
+        if (type(journal) is not str or not journal or not _v295_bytes(root)
+                or not _v286_anchor(head) or head[0] >= 4096
+                or not _v295_bytes(challenge) or not _v295_bytes(receipt)):
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or any(path.samefile(p) for p in reserved_paths):
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if _v295_challenge_head(db, root) != head:
+                return None
+            if db.execute("SELECT 1 FROM main.runtime_challenge WHERE challenge=?", (challenge,)).fetchone():
+                return None
+            next_head = (head[0] + 1, _v295_step(head[1], head[0] + 1, challenge, receipt))
+            db.execute("INSERT INTO main.runtime_challenge VALUES (?,?,?,?)",
+                       (next_head[0], challenge, receipt, next_head[1]))
+            if _v295_challenge_head(db, root) != next_head:
+                return None
+            db.commit()
+            return next_head
+    except Exception:
+        return None
+
+
+def consume_v295_attested_recovery_challenge(recovery, journal, ledger, **anchors):
+    """Return a quarantine-only consumption receipt or DENY, never authorization."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_challenge_consume",
+                           **anchors)
+        if _v286_anchor(result):
+            return ("QUARANTINE", result)
+    except Exception:
+        pass
+    return ("DENY", None)
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.

@@ -21023,5 +21023,106 @@ class IndependentRuntimeFenceAttestationV294Tests(unittest.TestCase):
                 self.assertEqual(self.audit(self.receipt), "QUARANTINE")
 
 
+
+class DurableRuntimeChallengeV295Tests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = IndependentRuntimeFenceAttestationV294Tests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.runner = self.fixture.runner
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = str(Path(self.directory.name) / "runtime-challenges.sqlite")
+        Path(self.path).touch()
+        self.root = hashlib.sha256(b"synthetic independently provisioned journal root").digest()
+        self.head = self.runner.initialize_v295_challenge_journal(self.path, self.root)
+        self.assertEqual(self.head, (0, self.root))
+
+    def consume(self, evidence=None, **changes):
+        evidence = self.fixture.receipt if evidence is None else evidence
+        args = self.fixture.external.args(runtime_evidence=evidence,
+            challenge_journal=self.path, challenge_root=self.root,
+            challenge_head=self.head, expected_challenge=evidence["challenge"])
+        args.update(changes)
+        return self.runner.consume_v295_attested_recovery_challenge(**args)
+
+    def test_consumed_challenge_cannot_replay_even_with_current_head(self):
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.consume()
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(head[0], 1)
+            self.assertEqual(self.consume(), ("DENY", None))
+            self.assertEqual(self.consume(challenge_head=head), ("DENY", None))
+            fresh = self.fixture.sign(self.fixture.keys,
+                challenge=hashlib.sha256(b"new independent challenge").digest())
+            verdict, second = self.consume(fresh, challenge_head=head)
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(second[0], 2)
+            self.assertIs(self.runner.append_v293_recovery_decision(
+                **self.fixture.external.args()), False)
+
+    def test_invalid_evidence_or_external_challenge_does_not_consume(self):
+        with self.fixture.fence.default_runtime():
+            self.assertEqual(self.consume(expected_challenge=b"x"*32), ("DENY", None))
+            bad = dict(self.fixture.receipt, expected_digest=bytes(32))
+            self.assertEqual(self.consume(bad), ("DENY", None))
+            self.assertEqual(self.consume()[0], "QUARANTINE")
+
+    def test_rollback_copy_denied_against_current_external_head(self):
+        import sqlite3
+        from contextlib import closing
+        restored = str(Path(self.directory.name) / "rollback.sqlite")
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(restored)) as dst:
+                src.backup(dst)
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.consume()
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(self.consume(challenge_journal=restored, challenge_head=head),
+                             ("DENY", None))
+
+    def test_wrong_root_missing_file_and_alias_denied(self):
+        missing = str(Path(self.directory.name) / "missing.sqlite")
+        with self.fixture.fence.default_runtime():
+            for changes in (dict(challenge_root=b"x"*32),
+                            dict(challenge_journal=missing),
+                            dict(challenge_journal=self.fixture.external.args()["recovery"])):
+                self.assertEqual(self.consume(**changes), ("DENY", None))
+            self.assertFalse(Path(missing).exists())
+            self.assertEqual(self.consume()[0], "QUARANTINE")
+
+    def test_immutable_records_and_catalog_tampering(self):
+        import sqlite3
+        from contextlib import closing
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.consume()
+            self.assertEqual(verdict, "QUARANTINE")
+            with closing(sqlite3.connect(self.path)) as db:
+                for sql in ("UPDATE runtime_challenge SET receipt=receipt",
+                            "DELETE FROM runtime_challenge",
+                            "INSERT OR REPLACE INTO runtime_challenge SELECT * FROM runtime_challenge",
+                            "DELETE FROM runtime_challenge_root"):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(sql)
+                db.rollback()
+                db.execute("DROP TRIGGER runtime_challenge_no_delete")
+                db.commit()
+            fresh = self.fixture.sign(self.fixture.keys,
+                challenge=hashlib.sha256(b"after tampering").digest())
+            self.assertEqual(self.consume(fresh, challenge_head=head), ("DENY", None))
+
+    def test_competing_consumers_only_one_commits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with self.fixture.fence.default_runtime():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: self.consume(), (1, 2)))
+            self.assertEqual(sorted(v for v, _ in results), ["DENY", "QUARANTINE"])
+
+    def test_existing_journal_cannot_be_reinitialized(self):
+        self.assertIsNone(self.runner.initialize_v295_challenge_journal(self.path, self.root))
+        with self.fixture.fence.default_runtime():
+            self.assertEqual(self.consume()[0], "QUARANTINE")
+
+
 if __name__ == "__main__":
     unittest.main()
