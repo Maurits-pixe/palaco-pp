@@ -21393,5 +21393,135 @@ class DurableChallengeAuthorityEvidenceV297Tests(unittest.TestCase):
         self.assertEqual(self.audit(self.head), "QUARANTINE")
 
 
+
+class IndependentConflictCustodyV298Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.local = DurableChallengeAuthorityEvidenceV297Tests()
+        self.local.setUp()
+        self.addCleanup(self.local.doCleanups)
+        self.base, self.runner = self.local.base, self.local.runner
+        self.fixture = self.local.fixture
+        self.keys = self.base.sorted_keys((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()))
+        self.pins = self.base.pins(self.keys)
+        self.context = dict(context=self.base.context, custody=self.base.custody,
+                            root=self.base.root, policy=self.local.policy, forbidden=())
+
+    def snapshot(self, path=None):
+        return self.runner.snapshot_v298_evidence_journal(path or self.local.path, **self.context)
+
+    def signed(self, snapshot, keys=None, **changes):
+        keys = self.keys if keys is None else keys
+        fields = dict(self.context, snapshot=snapshot, pins=self.base.pins(keys))
+        fields.update(changes)
+        return self.base.signed(self.runner.v298_custody_message(**fields), keys)
+
+    def args(self, snapshot, seal=None, **changes):
+        seal = self.signed(snapshot) if seal is None else seal
+        args = dict(self.context, snapshot=snapshot, seal=seal,
+                    expected_pins=self.pins, expected_digest=seal["expected_digest"])
+        args.update(changes)
+        return args
+
+    def audit(self, snapshot, path=None, **changes):
+        return self.runner.audit_v298_external_custody(path or self.local.path,
+                                                        **self.args(snapshot, **changes))
+
+    def copy(self, name):
+        import sqlite3
+        from contextlib import closing
+        path = str(Path(self.base.local.directory.name) / name)
+        with closing(sqlite3.connect(self.local.path)) as src:
+            with closing(sqlite3.connect(path)) as dst:
+                src.backup(dst)
+        return path
+
+    def freeze(self):
+        import sqlite3
+        from contextlib import closing
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.local.consume(self.local.head, self.fixture.receipt)
+            self.assertEqual(verdict, "QUARANTINE")
+            old = self.copy("before-conflict.sqlite")
+            clean = self.snapshot()
+            fresh = self.local.fresh(b"v298 conflict")
+            self.assertEqual(self.local.consume(head, fresh,
+                observed_challenge_anchor=self.local.observed(head)), ("CONFLICT", head))
+        frozen = self.snapshot()
+        self.assertEqual(frozen[:2], clean[:2])
+        self.assertNotEqual(frozen[2], clean[2])
+        with closing(sqlite3.connect(self.local.path)) as db:
+            evidence, = db.execute("SELECT evidence FROM runtime_anchor_conflict").fetchone()
+        return old, clean, frozen, evidence
+
+    def test_external_seal_detects_rollback_at_same_height(self):
+        old, clean, frozen, evidence = self.freeze()
+        self.assertEqual(self.audit(frozen), "CONFLICT")
+        self.assertEqual(self.audit(frozen, old), "DENY")
+        self.assertEqual(self.audit(clean), "DENY")
+        self.assertEqual(self.audit(clean, old, expected_digest=self.signed(frozen)["expected_digest"]),
+                         "DENY")
+
+    def test_exact_restore_reinstates_freeze_and_is_idempotent(self):
+        old, clean, frozen, evidence = self.freeze()
+        args = self.args(frozen)
+        for _ in range(2):
+            self.assertEqual(self.runner.restore_v298_external_conflict(
+                old, evidence=evidence, **args), "CONFLICT")
+            self.assertEqual(self.audit(frozen, old), "CONFLICT")
+        with self.fixture.fence.default_runtime():
+            fresh = self.local.fresh(b"v298 after restore")
+            self.assertEqual(self.local.consume(frozen[0], fresh, challenge_journal=old),
+                             ("DENY", None))
+
+    def test_wrong_history_and_wrong_payload_cannot_restore(self):
+        older = self.copy("empty-history.sqlite")
+        old, clean, frozen, evidence = self.freeze()
+        args = self.args(frozen)
+        self.assertEqual(self.runner.restore_v298_external_conflict(
+            older, evidence=evidence, **args), "DENY")
+        self.assertEqual(self.runner.restore_v298_external_conflict(
+            old, evidence=evidence+b"x", **args), "DENY")
+        self.assertEqual(self.snapshot(old), clean)
+        self.assertEqual(self.audit(frozen, old), "DENY")
+
+    def test_independent_pins_and_exact_policy_required(self):
+        snapshot = self.snapshot()
+        for keys in (self.fixture.keys, self.base.anchor_keys, self.base.issue_keys):
+            seal = self.signed(snapshot, keys)
+            self.assertEqual(self.audit(snapshot, seal=seal, expected_pins=self.base.pins(keys)), "DENY")
+        wrong = (self.local.policy[0], self.local.policy[2], self.local.policy[1])
+        self.assertEqual(self.audit(snapshot, policy=wrong), "DENY")
+        self.assertEqual(self.audit(snapshot, expected_digest=bytes(32)), "DENY")
+        self.assertEqual(self.audit(snapshot), "QUARANTINE")
+
+    def test_modified_snapshot_or_signature_denied(self):
+        old, clean, frozen, evidence = self.freeze()
+        seal = self.signed(frozen)
+        self.assertEqual(self.audit((frozen[0], b"x"*32, frozen[2]), seal=seal), "DENY")
+        self.assertEqual(self.audit(frozen, seal=dict(seal, signatures=(bytes(64), seal["signatures"][1]))),
+                         "DENY")
+        self.assertEqual(self.audit(frozen, expected_pins=self.base.pins(self.base.anchor_keys)), "DENY")
+
+    def test_failed_restore_postcheck_rolls_back(self):
+        old, clean, frozen, evidence = self.freeze()
+        original = self.runner._v298_snapshot_locked
+        def fail_frozen(*a, **k):
+            result = original(*a, **k)
+            return None if result == frozen else result
+        with patch.object(self.runner, "_v298_snapshot_locked", side_effect=fail_frozen):
+            self.assertEqual(self.runner.restore_v298_external_conflict(
+                old, evidence=evidence, **self.args(frozen)), "DENY")
+        self.assertEqual(self.snapshot(old), clean)
+
+    def test_missing_journal_never_created(self):
+        missing = str(Path(self.base.local.directory.name) / "missing-v298.sqlite")
+        old, clean, frozen, evidence = self.freeze()
+        self.assertEqual(self.audit(frozen, missing), "DENY")
+        self.assertEqual(self.runner.restore_v298_external_conflict(
+            missing, evidence=evidence, **self.args(frozen)), "DENY")
+        self.assertFalse(Path(missing).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10539,6 +10539,9 @@ _V294_FENCE_FUNCTIONS = (
     "_v297_decode", "_v297_replay", "_v297_conflict_valid", "_v297_catalog",
     "_v297_audit_locked", "initialize_v297_evidence_journal", "_v297_store_locked",
     "consume_v297_evidence_challenge", "audit_v297_evidence_journal",
+    "_v298_policy_digest", "_v298_snapshot_locked", "v298_custody_message",
+    "_v298_verify_seal", "snapshot_v298_evidence_journal",
+    "audit_v298_external_custody", "restore_v298_external_conflict",
 )
 
 
@@ -11151,6 +11154,158 @@ def audit_v297_evidence_journal(journal, *, context, custody, root, head, policy
     except Exception:
         pass
     return "DENY"
+
+
+
+# v298: independent custody seal of the complete v297 evidence snapshot.
+# External pins and the latest receipt digest must come from trusted custody.
+# This is not a network freshness oracle or an authorization decision.
+def _v298_policy_digest(policy, forbidden):
+    if (type(forbidden) is not tuple or not all(_v295_bytes(p) for p in forbidden)
+            or len(forbidden) > 4096 or tuple(sorted(set(forbidden))) != forbidden
+            or not _v297_policy(policy, forbidden)):
+        raise ValueError("invalid custody policy")
+    return hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-POLICY:v298\x00" +
+        b"".join(policy[0] + policy[1] + policy[2]) +
+        len(forbidden).to_bytes(4, "big") + b"".join(forbidden)).digest()
+
+
+def _v298_snapshot_locked(db, context, custody, root, policy, forbidden):
+    """Return exact head, history commitment and conflict commitment after replay."""
+    result = _v297_audit_locked(db, context, custody, root, policy, forbidden)
+    if result is None:
+        return None
+    head, frozen = result
+    policy_digest = _v298_policy_digest(policy, forbidden)
+    history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-HISTORY:v298\x00" +
+        context + custody + root + policy_digest).digest()
+    for seq, challenge, receipt, digest, evidence in db.execute(
+            "SELECT c.sequence,c.challenge,c.receipt,c.digest,e.evidence "
+            "FROM main.runtime_challenge c JOIN main.runtime_authority_evidence e "
+            "ON c.sequence=e.sequence ORDER BY c.sequence LIMIT 4097"):
+        history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-ROW:v298\x00" +
+            history + seq.to_bytes(4, "big") + challenge + receipt + digest +
+            hashlib.sha256(evidence).digest()).digest()
+    conflict = bytes(32)
+    if frozen:
+        row = db.execute("SELECT evidence FROM main.runtime_anchor_conflict "
+                         "WHERE singleton=1").fetchone()
+        if row is None:
+            return None
+        conflict = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-CONFLICT:v298\x00" +
+                                  row[0]).digest()
+        if not _v295_bytes(conflict):
+            return None
+    return (head, history, conflict)
+
+
+def v298_custody_message(context, custody, root, policy, forbidden, snapshot, pins):
+    policy_digest = _v298_policy_digest(policy, forbidden)
+    if (not all(_v295_bytes(v) for v in (context, custody, root))
+            or type(snapshot) is not tuple or len(snapshot) != 3):
+        raise ValueError("invalid custody snapshot")
+    head, history, conflict = snapshot
+    if (not _v286_anchor(head) or not _v295_bytes(head[1])
+            or (head[0] == 0 and head[1] != root)
+            or not _v295_bytes(history) or type(conflict) is not bytes or len(conflict) != 32
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid custody statement")
+    return (b"PALACO-PP:CHALLENGE-CUSTODY-SEAL:v298\x00" + context + custody + root +
+            policy_digest + head[0].to_bytes(4, "big") + head[1] + history +
+            conflict + b"".join(pins))
+
+
+def _v298_verify_seal(context, custody, root, policy, forbidden, snapshot,
+                       seal, expected_pins, expected_digest):
+    try:
+        if (type(seal) is not dict or not _v295_bytes(expected_digest)
+                or seal.get("expected_digest") != expected_digest
+                or seal.get("pins") != expected_pins):
+            return False
+        message = v298_custody_message(context, custody, root, policy, forbidden,
+                                       snapshot, expected_pins)
+        prohibited = tuple(sorted(set(forbidden).union(*policy)))
+        return _v296_verify_authority(message, seal, prohibited)
+    except Exception:
+        return False
+
+
+def snapshot_v298_evidence_journal(journal, *, context, custody, root, policy, forbidden=()):
+    """Read-only candidate for external signing; does not establish freshness."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return _v298_snapshot_locked(db, context, custody, root, policy, forbidden)
+    except Exception:
+        return None
+
+
+def audit_v298_external_custody(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest):
+    """Compare local evidence with a separately provisioned latest signed seal."""
+    try:
+        if not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                snapshot, seal, expected_pins, expected_digest):
+            return "DENY"
+        local = snapshot_v298_evidence_journal(journal, context=context, custody=custody,
+                                               root=root, policy=policy, forbidden=forbidden)
+        if local != snapshot:
+            return "DENY"
+        return "CONFLICT" if snapshot[2] != bytes(32) else "QUARANTINE"
+    except Exception:
+        return "DENY"
+
+
+def restore_v298_external_conflict(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest, evidence):
+    """Restore only the exact independently sealed conflict onto identical history.
+
+    No history migration, replacement of an existing conflict, or recovery authority.
+    """
+    try:
+        if (not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                 snapshot, seal, expected_pins, expected_digest)
+                or not _v295_bytes(snapshot[2]) or type(evidence) is not bytes
+                or not 1 <= len(evidence) <= 8192
+                or hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-CONFLICT:v298\x00" +
+                                  evidence).digest() != snapshot[2]
+                or type(journal) is not str or not journal):
+            return "DENY"
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return "DENY"
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            local = _v298_snapshot_locked(db, context, custody, root, policy, forbidden)
+            if local == snapshot:
+                return "CONFLICT"
+            if local != (snapshot[0], snapshot[1], bytes(32)):
+                return "DENY"
+            runtime, authority, observed = _v297_decode(evidence)
+            if (_v297_replay(context, custody, root, snapshot[0], runtime,
+                            authority, policy, forbidden) is None
+                    or not _v297_conflict_valid(context, custody, root, snapshot[0],
+                                               observed, policy, forbidden)):
+                return "DENY"
+            db.execute("INSERT INTO main.runtime_anchor_conflict VALUES (1,?)", (evidence,))
+            if _v298_snapshot_locked(db, context, custody, root, policy, forbidden) != snapshot:
+                return "DENY"
+            db.commit()
+            return "CONFLICT"
+    except Exception:
+        return "DENY"
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
