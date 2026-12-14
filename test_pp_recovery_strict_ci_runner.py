@@ -22013,6 +22013,9 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
             self.intent_pins,self.intent_roles)
         self.intent_initial = self.intent_head = (0,self.intent_root)
         self.intent_nonce = None
+        self.baseline_keys = self.rotation.new_keys()
+        self.baseline_profile = self.runner.v313_runtime_profile()
+        self.assertIsNotNone(self.baseline_profile)
         self.assertTrue(pub.initialize(self.intent_path,scope=self.fence_anchor,
             empty=self.fence_anchor,pins=self.intent_pins,forbidden=self.intent_roles,
             expected=self.intent_initial))
@@ -22082,6 +22085,8 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
             except (ValueError,TypeError,IndexError):
                 args["checkpoint_intent_v307"] = None
         args["checkpoint_manifest_v310"] = self.module_manifest
+        args["checkpoint_baseline_v313"] = self.baseline_proof(
+            args["runtime_evidence"]["expected_digest"])
         args.update(changes)
         return args
 
@@ -22700,6 +22705,71 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.assertEqual(self.snapshot(),before)
         self.assertEqual(self.historical_v309(proof,first),
                          ("COMMITTED_OBSERVATION",first))
+
+    def baseline_proof(self, runtime_receipt, keys=None, profile=None, manifest=None):
+        keys=self.baseline_keys if keys is None else keys
+        profile=self.baseline_profile if profile is None else profile
+        manifest=self.module_manifest if manifest is None else manifest
+        pins=self.rotation.pins(keys)
+        raw=self.rotation.raw(keys)
+        statement=self.runner.v313_baseline_message(self.genesis[1],manifest,
+                                                     runtime_receipt,profile,pins)
+        signatures=tuple(k.sign(statement) for k in keys)
+        digest=hashlib.sha256(b"PALACO-PP:RUNTIME-BASELINE-RECEIPT:v313\x00"+
+                              statement+b"".join(raw+signatures)).digest()
+        return dict(profile=profile,pins=pins,keys=raw,signatures=signatures,
+                    expected_digest=digest)
+
+    def test_v313_missing_baseline_denies_writer(self):
+        self.assertIsNone(self.append(checkpoint_baseline_v313=None))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v313_signed_wrong_runtime_profile_denied(self):
+        args=self.args()
+        proof=self.baseline_proof(args["runtime_evidence"]["expected_digest"],
+                                  profile=bytes(32))
+        self.assertIsNone(self.append(checkpoint_baseline_v313=proof))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v313_wrong_receipt_and_scope_denied(self):
+        args=self.args()
+        runtime=args["runtime_evidence"]["expected_digest"]
+        for proof in (self.baseline_proof(bytes(32)),
+                      self.baseline_proof(runtime,manifest=bytes(32)),
+                      dict(self.baseline_proof(runtime),expected_digest=bytes(32))):
+            self.assertIsNone(self.append(checkpoint_baseline_v313=proof))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v313_witness_role_overlap_and_signature_denied(self):
+        runtime=self.args()["runtime_evidence"]["expected_digest"]
+        for keys in (self.keys,self.fence_keys,self.intent_keys,self.fixture.keys):
+            self.assertIsNone(self.append(checkpoint_baseline_v313=self.baseline_proof(runtime,keys)))
+        proof=self.baseline_proof(runtime)
+        proof["signatures"]=(bytes(64),proof["signatures"][1])
+        self.assertIsNone(self.append(checkpoint_baseline_v313=proof))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v313_startup_register_replacement_denied(self):
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        args=self.args(checkpoint_receipt_v302=self.receipt(),checkpoint_intent_v307=proof)
+        original=self.runner._V312_STARTUP_REFERENCES
+        replacement=tuple(list(original))
+        self.assertIsNot(original,replacement)
+        with self.registry.local.runtime.fence.default_runtime():
+            with patch.object(self.runner,"_V312_STARTUP_REFERENCES",replacement):
+                self.assertIsNone(self.runner.append_v302_checkpoint_ledger(**args))
+        self.assertEqual(self.snapshot(),())
+        self.assertIsNotNone(self.append(checkpoint_intent_v307=proof))
+
+    def test_v313_historical_recovery_requires_baseline(self):
+        first=self.append()
+        self.assertIsNotNone(first)
+        proof=dict(path=self.intent_path,pins=self.intent_pins,
+                   minimum=self.intent_initial,expected=self.intent_head)
+        self.assertIsNone(self.historical_v309(proof,first,checkpoint_baseline_v313=None))
+        self.assertEqual(self.historical_v309(proof,first),("COMMITTED_OBSERVATION",first))
+        self.assertEqual(len(self.snapshot()),1)
 
 
 # v303 candidate regressions run in the existing Python CI matrix.

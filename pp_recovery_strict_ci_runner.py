@@ -9983,7 +9983,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         minimum_checkpoint_head=None, expected_checkpoint_head_v302=None,
         checkpoint_receipt_v302=None, checkpoint_fence_v304=None,
         checkpoint_intent_v307=None, checkpoint_recovery_v308=None,
-        checkpoint_historical_v309=False, checkpoint_manifest_v310=None, **anchors):
+        checkpoint_historical_v309=False, checkpoint_manifest_v310=None,
+        checkpoint_baseline_v313=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         checkpoint_dependencies = None
@@ -10298,6 +10299,16 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                                 historical=checkpoint_historical_v309,
                                                 **checkpoint_intent_v307):
                                             return "DENY"
+                                        if type(checkpoint_baseline_v313) is not dict:
+                                            return "DENY"
+                                        baseline_v313 = dict(checkpoint_baseline_v313)
+                                        roles_v313 = tuple(sorted(forbidden.union(
+                                            checkpoint_pins_v302, checkpoint_fence_v304["witness_pins"],
+                                            checkpoint_intent_v307["pins"])))
+                                        if not verify_v313_baseline(genesis_v304,
+                                                checkpoint_manifest_v310, runtime_evidence["expected_digest"],
+                                                forbidden_pins=roles_v313, **baseline_v313):
+                                            return "DENY"
                                     xhead = _v302_checkpoint_locked(xdb, root, expected_succession_digest,
                                         succession_checkpoint["expected_digest"], checkpoint_origin_v302,
                                         checkpoint_pins_v302, minimum_checkpoint_head,
@@ -10311,12 +10322,20 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                             historical=checkpoint_historical_v309)
                                         if (not _v312_dependencies_match(checkpoint_dependencies)
                                                 or not verify_v310_checkpoint_modules(checkpoint_manifest_v310)
+                                                or not _v312_dependencies_match(checkpoint_dependencies)
+                                                or not verify_v313_baseline(genesis_v304,
+                                                    checkpoint_manifest_v310, runtime_evidence["expected_digest"],
+                                                    forbidden_pins=roles_v313, **baseline_v313)
                                                 or not _v312_dependencies_match(checkpoint_dependencies)):
                                             return "DENY"
                                         return result
                                     if operation == "checkpoint_ledger_append":
                                         if (not _v312_dependencies_match(checkpoint_dependencies)
                                                 or not verify_v310_checkpoint_modules(checkpoint_manifest_v310)
+                                                or not _v312_dependencies_match(checkpoint_dependencies)
+                                                or not verify_v313_baseline(genesis_v304,
+                                                    checkpoint_manifest_v310, runtime_evidence["expected_digest"],
+                                                    forbidden_pins=roles_v313, **baseline_v313)
                                                 or not _v312_dependencies_match(checkpoint_dependencies)):
                                             return "DENY"
                                         xdb.commit()
@@ -10777,6 +10796,7 @@ _V294_FENCE_FUNCTIONS = (
     "_v311_policy_value", "_v311_policy_equal",
     "_v286_anchor", "_v296_pins", "v302_checkpoint_genesis", "v302_checkpoint_digest",
     "_v312_capture_dependencies", "_v312_dependencies_match", "_v312_begin_dependencies",
+    "v313_runtime_profile", "v313_baseline_message", "verify_v313_baseline",
 )
 
 
@@ -12005,12 +12025,15 @@ def _v312_capture_dependencies():
 _V312_STARTUP_CAPTURE = _v312_capture_dependencies()
 _V312_STARTUP_REFERENCES = (_V312_STARTUP_CAPTURE[:-1]
                             if type(_V312_STARTUP_CAPTURE) is tuple else None)
+_V313_STARTUP_REFERENCE_SEAL = _V312_STARTUP_REFERENCES
 
 
 def _v312_begin_dependencies():
     try:
         current = _v312_capture_dependencies()
         baseline = _V312_STARTUP_REFERENCES
+        if baseline is not _V313_STARTUP_REFERENCE_SEAL:
+            return None
         if (type(current) is not tuple or type(baseline) is not tuple
                 or len(current) != 25 or len(baseline) != 24
                 or any(a is not b for a,b in zip(current[:-1],baseline))):
@@ -12026,6 +12049,79 @@ def _v312_dependencies_match(snapshot):
         return (type(snapshot) is tuple and type(current) is tuple
                 and len(snapshot) == len(current) == 25
                 and all(a is b for a,b in zip(snapshot,current)))
+    except Exception:
+        return False
+
+
+def v313_runtime_profile():
+    """Bounded file observation, not an attestation of native execution.
+
+    The external witness must independently establish the expected profile.
+    This includes selected Python module files, not all transitive libraries
+    or native cryptography backend objects.
+    """
+    try:
+        import pathlib
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        modules = (hashlib,hmac,ast,contextlib,pathlib,types,sqlite3,ed25519)
+        identity = (sys.implementation.name + "\x00" + sys.version + "\x00" +
+                    sys.platform).encode("utf-8")
+        if not 1 <= len(identity) <= 4096:
+            return None
+        digest = hashlib.sha256(b"PALACO-PP:RUNTIME-PROFILE:v313\x00" +
+                                len(identity).to_bytes(4,"big") + identity)
+        seen = set()
+        for module in modules:
+            if (type(module) is not types.ModuleType
+                    or sys.modules.get(module.__name__) is not module):
+                return None
+            path = Path(module.__file__).resolve(strict=True)
+            if path in seen or not path.is_file():
+                return None
+            seen.add(path)
+            name = module.__name__.encode("ascii")
+            if not 1 <= len(name) <= 128:
+                return None
+            with path.open("rb") as stream:
+                source = stream.read(2097153)
+            if not 1 <= len(source) <= 2097152:
+                return None
+            digest.update(len(name).to_bytes(2,"big") + name +
+                          len(source).to_bytes(4,"big") + hashlib.sha256(source).digest())
+        return digest.digest()
+    except Exception:
+        return None
+
+
+def v313_baseline_message(genesis, manifest, runtime_receipt, profile, pins):
+    """Bind the baseline witness to the exact earlier attestation and scope."""
+    if (not _v296_pins(pins) or any(type(d) is not bytes or len(d)!=32
+            for d in (genesis,manifest,runtime_receipt,profile))):
+        raise ValueError("invalid runtime baseline")
+    return (b"PALACO-PP:RUNTIME-BASELINE:v313\x00" + genesis + manifest +
+            runtime_receipt + profile + b"".join(pins))
+
+
+def verify_v313_baseline(genesis, manifest, runtime_receipt, *, profile, pins,
+                          keys, signatures, expected_digest, forbidden_pins):
+    """Verify a separately provisioned two-witness profile; never authorize.
+
+    Pins and expected receipt digest must be independently retained.
+    No freshness service, backend attestation or external custody is installed.
+    """
+    try:
+        statement = v313_baseline_message(genesis,manifest,runtime_receipt,profile,pins)
+        if (type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p)!=32 for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or type(expected_digest) is not bytes or len(expected_digest)!=32
+                or not _v299_verify_pair(statement,pins,keys,signatures)):
+            return False
+        digest = hashlib.sha256(b"PALACO-PP:RUNTIME-BASELINE-RECEIPT:v313\x00" +
+                               statement + b"".join(keys+signatures)).digest()
+        return (hmac.compare_digest(digest,expected_digest)
+                and v313_runtime_profile() == profile
+                and _V312_STARTUP_REFERENCES is _V313_STARTUP_REFERENCE_SEAL)
     except Exception:
         return False
 
