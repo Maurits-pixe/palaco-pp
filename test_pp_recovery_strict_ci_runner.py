@@ -22404,6 +22404,79 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
             checkpoint_recovery_v308=(self.genesis,self.receipt())))
         self.assertEqual(self.snapshot(),())
 
+    def historical_v309(self, proof, actual, receipt=None, **changes):
+        args=self.args(expected_checkpoint_head_v302=actual)
+        args.update(checkpoint_fence_v304=self.fence(self.genesis),
+                    checkpoint_intent_v307=proof,
+                    checkpoint_recovery_v308=(self.genesis,
+                        self.receipt() if receipt is None else receipt))
+        args.update(changes)
+        with self.registry.local.runtime.fence.default_runtime():
+            return self.runner.recover_v309_historical_receipt(**args)
+
+    def test_v309_historical_receipt_after_later_checkpoint(self):
+        first=self.append()
+        self.assertIsNotNone(first)
+        old_proof=dict(path=self.intent_path,pins=self.intent_pins,
+                       minimum=self.intent_initial,expected=self.intent_head)
+        second=self.append(self.receipt(first,hashlib.sha256(b"v309 second").digest()),
+                           expected_checkpoint_head_v302=first)
+        self.assertIsNotNone(second)
+        proof=dict(old_proof,expected=self.intent_head)
+        before=self.snapshot()
+        self.assertEqual(self.historical_v309(proof,second),
+                         ("HISTORICAL_COMMITTED_OBSERVATION",first))
+        self.assertIsNone(self.historical_v309(old_proof,second))
+        self.assertIsNone(self.recover_v308(proof,second))
+        self.assertEqual(self.snapshot(),before)
+
+    def test_v309_pending_is_not_historical_commit(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        self.assertIsNone(self.historical_v309(proof,self.genesis))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v309_wrong_historical_intent_and_minimum(self):
+        first=self.append()
+        self.assertIsNotNone(first)
+        second=self.append(self.receipt(first,hashlib.sha256(b"v309 second").digest()),
+                           expected_checkpoint_head_v302=first)
+        self.assertIsNotNone(second)
+        proof=dict(path=self.intent_path,pins=self.intent_pins,
+                   minimum=self.intent_initial,expected=self.intent_head)
+        other=self.receipt(observation=hashlib.sha256(b"v309 absent").digest())
+        self.assertIsNone(self.historical_v309(proof,second,receipt=other))
+        self.assertIsNone(self.historical_v309(proof,second,
+            minimum_checkpoint_head=(1,bytes(32))))
+        self.assertEqual(len(self.snapshot()),2)
+
+    def test_v309_historical_flag_cannot_bypass_writer(self):
+        proof=self.publish_intent(self.genesis,self.receipt())
+        self.assertIsNone(self.append(checkpoint_intent_v307=proof,
+                                      checkpoint_historical_v309=True))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v309_current_conflict_blocks_historical_recovery(self):
+        first=self.append()
+        self.assertIsNotNone(first)
+        proof=dict(path=self.intent_path,pins=self.intent_pins,
+                   minimum=self.intent_initial,expected=self.intent_head)
+        from pp_v303_checkpoint_conflict import conflict_message, seal_message, custody
+        a=self.receipt()
+        b=self.receipt(observation=hashlib.sha256(b"v309 alternate").digest())
+        def packed(r):
+            return r[0]+r[3]+b"".join(r[1]+r[2])
+        left,right=packed(a),packed(b)
+        lh,rh=(1,a[3]),(1,b[3])
+        msg=conflict_message(self.genesis[1],self.pins,self.genesis,left,right,lh,rh)
+        sigs=tuple(k.sign(seal_message(self.fence_anchor,msg)) for k in self.fence_keys)
+        status,_=custody(self.fence_path,genesis=self.genesis[1],pins=self.pins,
+            witnesses=self.fence_pins,minimum=self.genesis,expected=self.fence_anchor,
+            left_head=lh,right_head=rh,evidence=(left,right,
+                self.rotation.raw(self.fence_keys),sigs))
+        self.assertEqual(status,"CONFLICT_FROZEN")
+        self.assertIsNone(self.historical_v309(proof,first))
+        self.assertEqual(len(self.snapshot()),1)
+
 
 # v303 candidate regressions run in the existing Python CI matrix.
 from test_pp_v303_checkpoint_conflict import CheckpointConflictV303Tests

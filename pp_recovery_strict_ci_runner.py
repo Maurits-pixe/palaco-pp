@@ -9982,7 +9982,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         checkpoint_ledger=None, checkpoint_origin_v302=None, checkpoint_pins_v302=None,
         minimum_checkpoint_head=None, expected_checkpoint_head_v302=None,
         checkpoint_receipt_v302=None, checkpoint_fence_v304=None,
-        checkpoint_intent_v307=None, checkpoint_recovery_v308=None, **anchors):
+        checkpoint_intent_v307=None, checkpoint_recovery_v308=None,
+        checkpoint_historical_v309=False, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
@@ -10245,6 +10246,9 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                     xdb.execute("BEGIN IMMEDIATE")
                                     stack.callback(xdb.rollback)
                                     recovering = checkpoint_recovery_v308 is not None
+                                    if (type(checkpoint_historical_v309) is not bool
+                                            or (checkpoint_historical_v309 and not recovering)):
+                                        return "DENY"
                                     if recovering and (operation != "checkpoint_ledger_audit"
                                             or checkpoint_receipt_v302 is not None
                                             or type(checkpoint_recovery_v308) is not tuple
@@ -10281,6 +10285,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                                 forbidden_pins=tuple(sorted(forbidden)),
                                                 reserved_paths=(j,l,path,cpath,ppath,xpath,
                                                     Path(checkpoint_fence_v304["path"])),
+                                                historical=checkpoint_historical_v309,
                                                 **checkpoint_intent_v307):
                                             return "DENY"
                                     xhead = _v302_checkpoint_locked(xdb, root, expected_succession_digest,
@@ -10292,7 +10297,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                         return "DENY"
                                     if recovering:
                                         return _v308_recover_locked(xdb, genesis_v304,
-                                            checkpoint_pins_v302, intent_head, intent_receipt, xhead)
+                                            checkpoint_pins_v302, intent_head, intent_receipt, xhead,
+                                            historical=checkpoint_historical_v309)
                                     if operation == "checkpoint_ledger_append":
                                         xdb.commit()
                                     return xhead
@@ -10748,6 +10754,7 @@ _V294_FENCE_FUNCTIONS = (
     "_v302_checkpoint_locked", "_v302_catalog", "v302_checkpoint_message",
     "append_v302_checkpoint_ledger", "audit_v302_checkpoint_ledger",
     "_v308_recover_locked", "recover_v308_checkpoint_receipt",
+    "recover_v309_historical_receipt",
 )
 
 
@@ -11838,7 +11845,7 @@ def audit_v302_checkpoint_ledger(recovery, journal, ledger, **anchors):
         return None
 
 
-def _v308_recover_locked(db, genesis, pins, predecessor, receipt, actual):
+def _v308_recover_locked(db, genesis, pins, predecessor, receipt, actual, *, historical=False):
     """Classify only an independently anchored, fully audited exact snapshot."""
     try:
         if (not db.in_transaction or not _v286_anchor(predecessor)
@@ -11852,12 +11859,13 @@ def _v308_recover_locked(db, genesis, pins, predecessor, receipt, actual):
                 or v302_checkpoint_digest(message, keys, signatures) != digest):
             return None
         target = (seq,digest)
-        if actual == target:
+        if actual == target or (historical is True and actual[0] > target[0]):
             row = db.execute("SELECT * FROM main.succession_checkpoint_history "
                              "WHERE sequence=?", (seq,)).fetchone()
             if row != (seq,predecessor[1],observation,digest,*keys,*signatures):
                 return None
-            return ("COMMITTED_OBSERVATION",target)
+            return ("HISTORICAL_COMMITTED_OBSERVATION" if actual != target
+                    else "COMMITTED_OBSERVATION",target)
         if actual == predecessor:
             if db.execute("SELECT 1 FROM main.succession_checkpoint_history "
                           "WHERE observation=? LIMIT 1",(observation,)).fetchone():
@@ -11875,12 +11883,34 @@ def recover_v308_checkpoint_receipt(recovery, journal, ledger, **anchors):
     head are mandatory. Only the exact predecessor or successor is supported.
     """
     try:
-        if anchors.get("checkpoint_recovery_v308") is None:
+        if (anchors.get("checkpoint_recovery_v308") is None
+                or anchors.get("checkpoint_historical_v309", False) is not False):
             return None
         result = _v289_run(recovery, journal, ledger,
                            operation="checkpoint_ledger_audit", **anchors)
         if (type(result) is tuple and len(result) == 2
                 and result[0] in ("COMMITTED_OBSERVATION","PENDING_OBSERVATION")
+                and _v286_anchor(result[1])):
+            return result
+        return None
+    except Exception:
+        return None
+
+
+def recover_v309_historical_receipt(recovery, journal, ledger, **anchors):
+    """Read-only reconstruction against independently retained current heads.
+
+    Historical intent and receipt must occur in the fully verified chains.
+    A frozen current publication or conflict still denies the recovery.
+    """
+    try:
+        if (anchors.get("checkpoint_recovery_v308") is None
+                or "checkpoint_historical_v309" in anchors):
+            return None
+        result = _v289_run(recovery, journal, ledger,
+            operation="checkpoint_ledger_audit", checkpoint_historical_v309=True, **anchors)
+        if (type(result) is tuple and len(result) == 2
+                and result[0] in ("COMMITTED_OBSERVATION","HISTORICAL_COMMITTED_OBSERVATION")
                 and _v286_anchor(result[1])):
             return result
         return None
