@@ -21124,5 +21124,141 @@ class DurableRuntimeChallengeV295Tests(unittest.TestCase):
             self.assertEqual(self.consume()[0], "QUARANTINE")
 
 
+
+class IndependentChallengeAuthorityV296Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.local = DurableRuntimeChallengeV295Tests()
+        self.local.setUp()
+        self.addCleanup(self.local.doCleanups)
+        self.fixture = self.local.fixture
+        self.runner = self.fixture.runner
+        self.context = self.fixture.external.c.context
+        self.custody = self.fixture.external.receipt["expected_custody_digest"]
+        self.root, self.head = self.local.root, self.local.head
+        self.raw = self.fixture.external.c.raw
+        self.anchor_keys = self.sorted_keys((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()))
+        self.issue_keys = self.sorted_keys((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()))
+
+    def sorted_keys(self, keys):
+        return tuple(sorted(keys, key=lambda k: hashlib.sha256(self.raw(k)).digest()))
+
+    def pins(self, keys):
+        return tuple(hashlib.sha256(self.raw(k)).digest() for k in keys)
+
+    def signed(self, message, keys):
+        raw = tuple(self.raw(k) for k in keys)
+        signatures = tuple(k.sign(message) for k in keys)
+        return dict(pins=self.pins(keys), keys=raw, signatures=signatures,
+                    expected_digest=self.runner.v296_authority_digest(message, raw, signatures))
+
+    def anchor(self, head, keys=None, root=None):
+        keys = self.anchor_keys if keys is None else keys
+        root = self.root if root is None else root
+        return self.signed(self.runner.v296_anchor_message(
+            self.context, self.custody, root, head, self.pins(keys)), keys)
+
+    def authority(self, head, evidence, anchor_keys=None, issue_keys=None):
+        anchor = self.anchor(head, anchor_keys)
+        keys = self.issue_keys if issue_keys is None else issue_keys
+        runtime_message = self.runner.v294_runtime_message(self.context, self.custody,
+            **{k: evidence[k] for k in ("revision", "protocol", "source_digest", "challenge", "pins")})
+        issue = self.signed(self.runner.v296_issuance_message(self.context, self.custody,
+            self.root, head, anchor["expected_digest"], runtime_message, self.pins(keys)), keys)
+        return dict(anchor=anchor, issuance=issue)
+
+    def consume(self, evidence=None, head=None, **changes):
+        evidence = self.fixture.receipt if evidence is None else evidence
+        head = self.head if head is None else head
+        args = self.fixture.external.args(runtime_evidence=evidence,
+            challenge_journal=self.local.path, challenge_root=self.root,
+            challenge_head=head, expected_challenge=evidence["challenge"],
+            challenge_authority=self.authority(head, evidence))
+        args.update(changes)
+        return self.runner.consume_v296_issued_recovery_challenge(**args)
+
+    def audit(self, head, anchor):
+        return self.runner.audit_v296_published_challenge_head(self.local.path,
+            context=self.context, custody_digest=self.custody, root=self.root,
+            head=head, anchor=anchor, forbidden_pins=self.fixture.receipt["pins"])
+
+    def test_signed_issuance_consumption_and_external_head_reconciliation(self):
+        with self.fixture.fence.default_runtime():
+            evidence = self.fixture.receipt
+            authority = self.authority(self.head, evidence)
+            verdict, head = self.consume(challenge_authority=authority)
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(head[0], 1)
+            combined = hashlib.sha256(b"PALACO-PP:ISSUED-CHALLENGE-CONSUMPTION:v296\x00" +
+                authority["anchor"]["expected_digest"] + authority["issuance"]["expected_digest"] +
+                evidence["expected_digest"]).digest()
+            self.assertEqual(head[1], self.runner._v295_step(
+                self.root, 1, evidence["challenge"], combined))
+            self.assertIs(self.audit(head, self.anchor(head)), True)
+            self.assertIs(self.audit(self.head, self.anchor(self.head)), False)
+            self.assertEqual(self.consume(), ("DENY", None))
+            self.assertIs(self.runner.append_v293_recovery_decision(
+                **self.fixture.external.args()), False)
+
+    def test_missing_and_modified_authority_denied_without_consumption(self):
+        evidence = self.fixture.receipt
+        authority = self.authority(self.head, evidence)
+        with self.fixture.fence.default_runtime():
+            for value in (None, {}, dict(authority, issuance=None),
+                          dict(authority, anchor=dict(authority["anchor"], expected_digest=bytes(32))),
+                          dict(authority, issuance=dict(authority["issuance"],
+                              signatures=(bytes(64), authority["issuance"]["signatures"][1])))):
+                self.assertEqual(self.consume(challenge_authority=value), ("DENY", None))
+            self.assertIs(self.audit(self.head, self.anchor(self.head)), True)
+
+    def test_issuance_cannot_be_substituted_between_runtime_challenges(self):
+        authority = self.authority(self.head, self.fixture.receipt)
+        fresh = self.fixture.sign(self.fixture.keys,
+            challenge=hashlib.sha256(b"v296 distinct challenge").digest())
+        with self.fixture.fence.default_runtime():
+            self.assertEqual(self.consume(fresh, challenge_authority=authority), ("DENY", None))
+            self.assertEqual(self.consume(fresh)[0], "QUARANTINE")
+
+    def test_all_new_authorities_independent_of_existing_roles_and_each_other(self):
+        with self.fixture.fence.default_runtime():
+            for keys in (self.fixture.keys, self.fixture.external.keys, self.fixture.external.c.keys):
+                self.assertEqual(self.consume(challenge_authority=self.authority(
+                    self.head, self.fixture.receipt, anchor_keys=keys)), ("DENY", None))
+                self.assertEqual(self.consume(challenge_authority=self.authority(
+                    self.head, self.fixture.receipt, issue_keys=keys)), ("DENY", None))
+            self.assertEqual(self.consume(challenge_authority=self.authority(
+                self.head, self.fixture.receipt, issue_keys=self.anchor_keys)), ("DENY", None))
+
+    def test_previous_signed_head_cannot_be_reused_after_advancement(self):
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.consume()
+            self.assertEqual(verdict, "QUARANTINE")
+            fresh = self.fixture.sign(self.fixture.keys,
+                challenge=hashlib.sha256(b"v296 next challenge").digest())
+            old = self.authority(self.head, fresh)
+            self.assertEqual(self.consume(fresh, head=head, challenge_authority=old), ("DENY", None))
+            self.assertEqual(self.consume(fresh, head=head)[0], "QUARANTINE")
+
+    def test_publication_anchor_wrong_context_root_or_signature_denied(self):
+        anchor = self.anchor(self.head)
+        self.assertIs(self.audit(self.head, dict(anchor, expected_digest=bytes(32))), False)
+        other_root = hashlib.sha256(b"foreign journal root").digest()
+        other_head = (0, other_root)
+        self.assertIs(self.audit(self.head, self.anchor(other_head, root=other_root)), False)
+        self.assertIs(self.runner.audit_v296_published_challenge_head(self.local.path,
+            context=b"x"*32, custody_digest=self.custody, root=self.root, head=self.head,
+            anchor=anchor, forbidden_pins=()), False)
+        self.assertIs(self.audit(self.head, anchor), True)
+
+    def test_competing_signed_issuance_only_one_consumes_same_head(self):
+        from concurrent.futures import ThreadPoolExecutor
+        fresh = self.fixture.sign(self.fixture.keys,
+            challenge=hashlib.sha256(b"v296 concurrent challenge").digest())
+        with self.fixture.fence.default_runtime():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(self.consume, (self.fixture.receipt, fresh)))
+            self.assertEqual(sorted(v for v, _ in results), ["DENY", "QUARANTINE"])
+
+
 if __name__ == "__main__":
     unittest.main()

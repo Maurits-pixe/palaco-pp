@@ -9973,14 +9973,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         expected_conflict_digest=None, custody_pins=None, custody_keys=None,
         custody_signatures=None, expected_custody_digest=None,
         runtime_evidence=None, challenge_journal=None, challenge_root=None,
-        challenge_head=None, expected_challenge=None, **anchors):
+        challenge_head=None, expected_challenge=None, challenge_authority=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
-                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume")
+                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10090,13 +10090,13 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
-                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume"), **common)
+                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
-                             "runtime_conflict_verify", "runtime_challenge_consume"):
+                             "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10104,7 +10104,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
-                                 "runtime_conflict_verify", "runtime_challenge_consume"):
+                                 "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10112,8 +10112,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             custody_signatures, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
-                if operation in ("runtime_conflict_verify", "runtime_challenge_consume"):
-                    if operation == "runtime_challenge_consume":
+                if operation in ("runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume"):
+                    if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume"):
                         if type(runtime_evidence) is not dict:
                             return "DENY"
                         runtime_evidence = dict(runtime_evidence)
@@ -10125,7 +10125,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             checkpoint_context, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume"):
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10146,9 +10146,16 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
-                if operation == "runtime_challenge_consume":
+                if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume"):
+                    receipt = runtime_evidence["expected_digest"]
+                    if operation == "runtime_issued_challenge_consume":
+                        receipt = _v296_bound_consumption(checkpoint_context, expected_custody_digest,
+                            challenge_root, challenge_head, runtime_evidence, challenge_authority,
+                            tuple(sorted(forbidden)))
+                        if receipt is None:
+                            return "DENY"
                     return _v295_consume_locked(challenge_journal, challenge_root, challenge_head,
-                        expected_challenge, runtime_evidence["expected_digest"], (j, l, path))
+                        expected_challenge, receipt, (j, l, path))
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
                     return "QUARANTINE"
                 evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
@@ -10519,6 +10526,9 @@ _V294_FENCE_FUNCTIONS = (
     "_v295_bytes", "_v295_step", "_v295_challenge_head",
     "initialize_v295_challenge_journal", "_v295_consume_locked",
     "consume_v295_attested_recovery_challenge",
+    "v296_anchor_message", "v296_issuance_message", "v296_authority_digest",
+    "_v296_verify_authority", "_v296_bound_consumption",
+    "consume_v296_issued_recovery_challenge", "audit_v296_published_challenge_head",
 )
 
 
@@ -10736,6 +10746,138 @@ def consume_v295_attested_recovery_challenge(recovery, journal, ledger, **anchor
     except Exception:
         pass
     return ("DENY", None)
+
+
+
+# v296: independent signed prior consumption head and challenge issuance.
+# All expected digests and pinned rosters are external trust inputs. A valid
+# signature does not establish that the external head is the latest published one.
+def v296_anchor_message(context, custody_digest, root, head, pins):
+    if (not all(_v295_bytes(v) for v in (context, custody_digest, root))
+            or not _v286_anchor(head) or not _v295_bytes(head[1])
+            or (head[0] == 0 and head[1] != root)
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid external challenge head")
+    return (b"PALACO-PP:CHALLENGE-ANCHOR:v296\x00" + context + custody_digest +
+            root + head[0].to_bytes(4, "big") + head[1] + b"".join(pins))
+
+
+def v296_issuance_message(context, custody_digest, root, head, anchor_digest,
+                          runtime_message, pins):
+    # Reuse the anchor field validator, then bind the exact intended runtime message.
+    v296_anchor_message(context, custody_digest, root, head, pins)
+    if (head[0] >= 4096 or not _v295_bytes(anchor_digest)
+            or type(runtime_message) is not bytes or not 1 <= len(runtime_message) <= 1024):
+        raise ValueError("invalid challenge issuance")
+    return (b"PALACO-PP:CHALLENGE-ISSUANCE:v296\x00" + context + custody_digest +
+            root + head[0].to_bytes(4, "big") + head[1] + anchor_digest +
+            hashlib.sha256(runtime_message).digest() + b"".join(pins))
+
+
+def v296_authority_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or not all(_v295_bytes(k) for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid challenge authority receipt")
+    return hashlib.sha256(b"PALACO-PP:CHALLENGE-AUTHORITY-RECEIPT:v296\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v296_verify_authority(message, evidence, forbidden_pins):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(evidence) is not dict or set(evidence) !=
+                {"pins", "keys", "signatures", "expected_digest"}):
+            return False
+        pins, keys, signatures, expected = (evidence[k] for k in
+            ("pins", "keys", "signatures", "expected_digest"))
+        if (type(pins) is not tuple or len(pins) != 2
+                or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]
+                or type(forbidden_pins) is not tuple
+                or not all(_v295_bytes(p) for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or not _v295_bytes(expected)
+                or v296_authority_digest(message, keys, signatures) != expected
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def _v296_bound_consumption(context, custody_digest, root, head,
+                            runtime_evidence, authority, forbidden_pins):
+    """Bind the issued challenge, prior signed head and runtime receipt to one digest."""
+    try:
+        if (type(authority) is not dict or set(authority) != {"anchor", "issuance"}
+                or type(runtime_evidence) is not dict):
+            return None
+        anchor, issuance = authority["anchor"], authority["issuance"]
+        if type(anchor) is not dict or type(issuance) is not dict:
+            return None
+        anchor, issuance = dict(anchor), dict(issuance)
+        runtime_pins = runtime_evidence["pins"]
+        prohibited = tuple(sorted(set(forbidden_pins).union(runtime_pins)))
+        anchor_message = v296_anchor_message(context, custody_digest, root, head, anchor["pins"])
+        if not _v296_verify_authority(anchor_message, anchor, prohibited):
+            return None
+        runtime_message = v294_runtime_message(context, custody_digest,
+            **{name: runtime_evidence[name] for name in
+               ("revision", "protocol", "source_digest", "challenge", "pins")})
+        issued_message = v296_issuance_message(context, custody_digest, root, head,
+            anchor["expected_digest"], runtime_message, issuance["pins"])
+        if not _v296_verify_authority(issued_message, issuance,
+                tuple(sorted(set(prohibited).union(anchor["pins"])))):
+            return None
+        receipt = runtime_evidence["expected_digest"]
+        if not _v295_bytes(receipt):
+            return None
+        return hashlib.sha256(b"PALACO-PP:ISSUED-CHALLENGE-CONSUMPTION:v296\x00" +
+            anchor["expected_digest"] + issuance["expected_digest"] + receipt).digest()
+    except Exception:
+        return None
+
+
+def consume_v296_issued_recovery_challenge(recovery, journal, ledger, **anchors):
+    """Require independent signed issuance and prior head; never authorize recovery."""
+    try:
+        result = _v289_run(recovery, journal, ledger,
+            operation="runtime_issued_challenge_consume", **anchors)
+        if _v286_anchor(result):
+            return ("QUARANTINE", result)
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+def audit_v296_published_challenge_head(journal, *, context, custody_digest,
+        root, head, anchor, forbidden_pins):
+    """Read-only reconciliation of an externally pinned, signed head.
+
+    This is not a network publication service or a freshness oracle.
+    """
+    try:
+        if type(journal) is not str or not journal or type(anchor) is not dict:
+            return False
+        anchor = dict(anchor)
+        message = v296_anchor_message(context, custody_digest, root, head, anchor["pins"])
+        if not _v296_verify_authority(message, anchor, forbidden_pins):
+            return False
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return _v295_challenge_head(db, root) == head
+    except Exception:
+        return False
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
