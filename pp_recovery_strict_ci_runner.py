@@ -9983,7 +9983,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         minimum_checkpoint_head=None, expected_checkpoint_head_v302=None,
         checkpoint_receipt_v302=None, checkpoint_fence_v304=None,
         checkpoint_intent_v307=None, checkpoint_recovery_v308=None,
-        checkpoint_historical_v309=False, **anchors):
+        checkpoint_historical_v309=False, checkpoint_manifest_v310=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
@@ -10257,6 +10257,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                     intent_head, intent_receipt = (checkpoint_recovery_v308 if recovering
                                         else (expected_checkpoint_head_v302, checkpoint_receipt_v302))
                                     if operation == "checkpoint_ledger_append" or recovering:
+                                        if not verify_v310_checkpoint_modules(checkpoint_manifest_v310):
+                                            return "DENY"
                                         from pp_v304_checkpoint_fence import reserve_empty
                                         if (type(checkpoint_fence_v304) is not dict
                                                 or set(checkpoint_fence_v304) != {
@@ -10754,7 +10756,7 @@ _V294_FENCE_FUNCTIONS = (
     "_v302_checkpoint_locked", "_v302_catalog", "v302_checkpoint_message",
     "append_v302_checkpoint_ledger", "audit_v302_checkpoint_ledger",
     "_v308_recover_locked", "recover_v308_checkpoint_receipt",
-    "recover_v309_historical_receipt",
+    "recover_v309_historical_receipt", "verify_v310_checkpoint_modules",
 )
 
 
@@ -11916,6 +11918,100 @@ def recover_v309_historical_receipt(recovery, journal, ledger, **anchors):
         return None
     except Exception:
         return None
+
+
+def verify_v310_checkpoint_modules(expected_manifest):
+    """Check a separately provisioned manifest, live code and import identities.
+
+    This is a bounded in-process observation, not a sandbox or proof against
+    arbitrary concurrent process mutation. Standard library internals and
+    computed module globals are outside this candidate's assurance boundary.
+    """
+    try:
+        import importlib
+        if type(expected_manifest) is not bytes or len(expected_manifest) != 32:
+            return False
+        names = (
+            "pp_v303_checkpoint_conflict",
+            "pp_v304_checkpoint_fence",
+            "pp_v305_conflict_publication",
+            "pp_v306_publication_reconciliation",
+            "pp_v307_checkpoint_intent",
+        )
+        directory = Path(__file__).resolve(strict=True).parent
+        digest = hashlib.sha256(b"PALACO-PP:CHECKPOINT-MODULES:v310\x00")
+        sources = []
+        for name in names:
+            path = directory / (name + ".py")
+            if path.is_symlink() or path.resolve(strict=True) != path:
+                return False
+            with path.open("rb") as stream:
+                source = stream.read(262145)
+            if not 1 <= len(source) <= 262144:
+                return False
+            digest.update(name.encode("ascii") + b"\x00" + hashlib.sha256(source).digest())
+            sources.append((name,path,source))
+        if not hmac.compare_digest(digest.digest(),expected_manifest):
+            return False
+        # Import only after checking all source bytes against the trusted digest.
+        modules = {name: importlib.import_module(name) for name in names}
+        for name,path,source in sources:
+            module = modules[name]
+            if (type(module) is not types.ModuleType or sys.modules.get(name) is not module
+                    or module.__name__ != name
+                    or Path(module.__file__).resolve(strict=True) != path):
+                return False
+            namespace = vars(module)
+            compiled = compile(source,str(path),"exec",dont_inherit=True,optimize=sys.flags.optimize)
+            syntax = ast.parse(source,filename=str(path))
+            for node in syntax.body:
+                if type(node) is ast.FunctionDef:
+                    fn = namespace.get(node.name)
+                    codes = [c for c in compiled.co_consts
+                             if type(c) is types.CodeType and c.co_name == node.name]
+                    if (len(codes) != 1 or type(fn) is not types.FunctionType
+                            or fn.__globals__ is not namespace or fn.__closure__ is not None
+                            or Path(fn.__code__.co_filename).resolve() != path
+                            or fn.__code__ != codes[0]):
+                        return False
+                    args = node.args
+                    defaults = tuple(ast.literal_eval(d) for d in args.defaults) or None
+                    kwdefaults = {a.arg:ast.literal_eval(d) for a,d in
+                        zip(args.kwonlyargs,args.kw_defaults) if d is not None} or None
+                    if fn.__defaults__ != defaults or fn.__kwdefaults__ != kwdefaults:
+                        return False
+                elif type(node) is ast.Import:
+                    for alias in node.names:
+                        if "." in alias.name:
+                            return False
+                        target = sys.modules.get(alias.name)
+                        if (type(target) is not types.ModuleType
+                                or namespace.get(alias.asname or alias.name) is not target):
+                            return False
+                elif type(node) is ast.ImportFrom:
+                    target = sys.modules.get(node.module)
+                    if node.level or type(target) is not types.ModuleType:
+                        return False
+                    for alias in node.names:
+                        if (alias.name == "*" or alias.name not in vars(target)
+                                or namespace.get(alias.asname or alias.name)
+                                   is not vars(target)[alias.name]):
+                            return False
+                elif type(node) is ast.Assign and len(node.targets) == 1 and type(node.targets[0]) is ast.Name:
+                    try:
+                        value = ast.literal_eval(node.value)
+                    except (ValueError,TypeError):
+                        continue
+                    live = namespace.get(node.targets[0].id)
+                    if type(live) is not type(value) or live != value:
+                        return False
+            # Recheck source after inspecting the active objects.
+            with path.open("rb") as stream:
+                if stream.read(262145) != source:
+                    return False
+        return True
+    except Exception:
+        return False
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.

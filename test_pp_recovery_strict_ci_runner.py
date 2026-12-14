@@ -21974,6 +21974,14 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         self.runner = self.fixture.runner
+        # Synthetic local reference only; production requires external custody.
+        manifest = hashlib.sha256(b"PALACO-PP:CHECKPOINT-MODULES:v310\x00")
+        for name in ("pp_v303_checkpoint_conflict","pp_v304_checkpoint_fence",
+                     "pp_v305_conflict_publication","pp_v306_publication_reconciliation",
+                     "pp_v307_checkpoint_intent"):
+            source = (Path(self.runner.__file__).resolve().parent/(name+".py")).read_bytes()
+            manifest.update(name.encode("ascii")+b"\x00"+hashlib.sha256(source).digest())
+        self.module_manifest = manifest.digest()
         self.registry = self.fixture.registry
         self.rotation = self.fixture.rotation
         self.keys = self.rotation.new_keys()
@@ -22073,6 +22081,7 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
                     head,changes["checkpoint_receipt_v302"])
             except (ValueError,TypeError,IndexError):
                 args["checkpoint_intent_v307"] = None
+        args["checkpoint_manifest_v310"] = self.module_manifest
         args.update(changes)
         return args
 
@@ -22475,6 +22484,52 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
                 self.rotation.raw(self.fence_keys),sigs))
         self.assertEqual(status,"CONFLICT_FROZEN")
         self.assertIsNone(self.historical_v309(proof,first))
+        self.assertEqual(len(self.snapshot()),1)
+
+    def test_v310_manifest_and_live_modules_match(self):
+        self.assertTrue(self.runner.verify_v310_checkpoint_modules(self.module_manifest))
+        self.assertFalse(self.runner.verify_v310_checkpoint_modules(bytes(32)))
+
+    def test_v310_missing_or_wrong_manifest_denies_writer(self):
+        for manifest in (None,bytes(32),"invalid"):
+            self.assertIsNone(self.append(checkpoint_manifest_v310=manifest))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v310_replaced_fence_function_denied_before_use(self):
+        import pp_v304_checkpoint_fence as module
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        with patch.object(module,"reserve_empty",return_value=True) as substitute:
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+            substitute.assert_not_called()
+        self.assertEqual(self.snapshot(),())
+
+    def test_v310_replaced_import_reference_denied(self):
+        import pp_v307_checkpoint_intent as module
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        with patch.object(module,"_v286_anchor",return_value=True) as substitute:
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+            substitute.assert_not_called()
+        self.assertEqual(self.snapshot(),())
+
+    def test_v310_changed_literal_policy_denied(self):
+        import pp_v303_checkpoint_conflict as module
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        with patch.object(module,"_LIMIT",4097):
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        self.assertEqual(self.snapshot(),())
+
+    def test_v310_historical_recovery_requires_current_manifest(self):
+        first=self.append()
+        self.assertIsNotNone(first)
+        proof=dict(path=self.intent_path,pins=self.intent_pins,
+                   minimum=self.intent_initial,expected=self.intent_head)
+        self.assertIsNone(self.historical_v309(proof,first,
+                                             checkpoint_manifest_v310=bytes(32)))
+        self.assertEqual(self.historical_v309(proof,first),
+                         ("COMMITTED_OBSERVATION",first))
         self.assertEqual(len(self.snapshot()),1)
 
 
