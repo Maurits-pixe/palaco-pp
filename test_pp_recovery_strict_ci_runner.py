@@ -21523,5 +21523,137 @@ class IndependentConflictCustodyV298Tests(unittest.TestCase):
         self.assertFalse(Path(missing).exists())
 
 
+
+class MandatoryExternalCustodyGateV299Tests(unittest.TestCase):
+    def setUp(self):
+        self.base = IndependentConflictCustodyV298Tests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.local, self.runner = self.base.local, self.base.runner
+        self.fixture, self.path = self.local.fixture, self.local.path
+        self.head = self.local.head
+        # Capture the actual derived historical role exclusions from the dispatcher,
+        # without allowing the mocked attestation to verify or write anything.
+        with self.fixture.fence.default_runtime():
+            with patch.object(self.runner, "verify_v294_runtime_attestation", return_value=False) as probe:
+                self.assertEqual(self.local.consume(self.head, self.fixture.receipt), ("DENY", None))
+                probe.assert_called_once()
+                forbidden = probe.call_args.kwargs["forbidden_pins"]
+        self.context = dict(self.base.context, forbidden=forbidden)
+        self.pins = self.base.pins
+
+    def snapshot(self, gated=False, path=None):
+        fn = self.runner.snapshot_v299_custody_journal if gated else self.runner.snapshot_v298_evidence_journal
+        args = dict(self.context)
+        if gated:
+            args["expected_pins"] = self.pins
+        return fn(path or self.path, **args)
+
+    def gate(self, snapshot):
+        seal = self.base.signed(snapshot, forbidden=self.context["forbidden"])
+        return dict(snapshot=snapshot, seal=seal, expected_pins=self.pins,
+                    expected_digest=seal["expected_digest"])
+
+    def migrate(self, gate, path=None):
+        return self.runner.migrate_v299_custody_gate(path or self.path, **self.context, **gate)
+
+    def consume(self, head, evidence, gate, **changes):
+        args = self.local.args(head, evidence, external_challenge_custody=gate)
+        args.update(changes)
+        return self.runner.consume_v299_custody_challenge(**args)
+
+    def audit(self, gate, path=None):
+        return self.runner.audit_v299_custody_journal(path or self.path, **self.context, **gate)
+
+    def test_exact_migration_preserves_existing_history_and_denies_legacy_paths(self):
+        with self.fixture.fence.default_runtime():
+            verdict, head = self.local.consume(self.head, self.fixture.receipt)
+            self.assertEqual(verdict, "QUARANTINE")
+            snap = self.snapshot()
+            gate = self.gate(snap)
+            self.assertIs(self.migrate(gate), True)
+            self.assertIs(self.migrate(gate), False)
+            self.assertEqual(self.snapshot(True), snap)
+            self.assertEqual(self.audit(gate), "QUARANTINE")
+            fresh = self.local.fresh(b"v299 legacy denied")
+            args = self.local.args(head, fresh)
+            for fn in (self.runner.consume_v295_attested_recovery_challenge,
+                       self.runner.consume_v296_issued_recovery_challenge,
+                       self.runner.consume_v297_evidence_challenge):
+                self.assertEqual(fn(**args), ("DENY", None))
+            self.assertEqual(self.consume(head, fresh, gate)[0], "QUARANTINE")
+
+    def test_missing_wrong_and_stale_seals_fail_closed(self):
+        gate = self.gate(self.snapshot())
+        self.assertIs(self.migrate(gate), True)
+        with self.fixture.fence.default_runtime():
+            for wrong in (None, {}, dict(gate, expected_digest=bytes(32)),
+                          dict(gate, expected_pins=self.local.policy[0])):
+                self.assertEqual(self.consume(self.head, self.fixture.receipt, wrong), ("DENY", None))
+            verdict, head = self.consume(self.head, self.fixture.receipt, gate)
+            self.assertEqual(verdict, "QUARANTINE")
+            fresh = self.local.fresh(b"v299 fresh")
+            self.assertEqual(self.consume(head, fresh, gate), ("DENY", None))
+            current = self.gate(self.snapshot(True))
+            self.assertEqual(self.consume(head, fresh, current)[0], "QUARANTINE")
+
+    def test_unmigrated_and_rollback_copy_refused(self):
+        gate = self.gate(self.snapshot())
+        old = self.base.copy("v299-pre-migration.sqlite")
+        with self.fixture.fence.default_runtime():
+            self.assertEqual(self.consume(self.head, self.fixture.receipt, gate), ("DENY", None))
+            self.assertIs(self.migrate(gate), True)
+            older = self.base.copy("v299-post-migration.sqlite")
+            verdict, head = self.consume(self.head, self.fixture.receipt, gate)
+            self.assertEqual(verdict, "QUARANTINE")
+            latest = self.gate(self.snapshot(True))
+            self.assertEqual(self.audit(latest, old), "DENY")
+            self.assertEqual(self.audit(latest, older), "DENY")
+            self.assertEqual(self.consume(head, self.local.fresh(b"v299 rollback"),
+                latest, challenge_journal=older), ("DENY", None))
+
+    def test_frozen_profile_remains_frozen_even_with_signed_latest_seal(self):
+        gate = self.gate(self.snapshot())
+        self.assertIs(self.migrate(gate), True)
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.head, self.fixture.receipt, gate)
+            current = self.gate(self.snapshot(True))
+            fresh = self.local.fresh(b"v299 split")
+            self.assertEqual(self.consume(head, fresh, current,
+                observed_challenge_anchor=self.local.observed(head)), ("CONFLICT", head))
+            frozen = self.gate(self.snapshot(True))
+            self.assertEqual(self.audit(frozen), "CONFLICT")
+            self.assertEqual(self.audit(current), "DENY")
+            self.assertEqual(self.consume(head, fresh, frozen), ("DENY", None))
+
+    def test_migration_rollback_on_postcheck_failure_and_immutable_marker(self):
+        import sqlite3
+        from contextlib import closing
+        snap = self.snapshot()
+        gate = self.gate(snap)
+        original = self.runner._v298_snapshot_locked
+        def fail_gated(*a, **k):
+            return None if k.get("gated") else original(*a, **k)
+        with patch.object(self.runner, "_v298_snapshot_locked", side_effect=fail_gated):
+            self.assertIs(self.migrate(gate), False)
+        self.assertEqual(self.snapshot(), snap)
+        self.assertIs(self.migrate(gate), True)
+        with closing(sqlite3.connect(self.path)) as db:
+            for sql in ("UPDATE runtime_custody_gate SET binding=binding",
+                        "DELETE FROM runtime_custody_gate",
+                        "INSERT OR REPLACE INTO runtime_custody_gate SELECT * FROM runtime_custody_gate"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+        self.assertEqual(self.audit(gate), "QUARANTINE")
+
+    def test_invalid_migration_preserves_legacy_profile(self):
+        snap = self.snapshot()
+        gate = self.gate(snap)
+        self.assertIs(self.migrate(dict(gate, expected_digest=bytes(32))), False)
+        self.assertIs(self.migrate(dict(gate, expected_pins=self.local.policy[0])), False)
+        self.assertEqual(self.snapshot(), snap)
+        self.assertIsNone(self.snapshot(True))
+
+
 if __name__ == "__main__":
     unittest.main()

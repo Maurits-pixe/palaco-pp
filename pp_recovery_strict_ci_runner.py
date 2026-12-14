@@ -9974,14 +9974,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         custody_signatures=None, expected_custody_digest=None,
         runtime_evidence=None, challenge_journal=None, challenge_root=None,
         challenge_head=None, expected_challenge=None, challenge_authority=None, challenge_policy=None,
-        observed_challenge_anchor=None, **anchors):
+        observed_challenge_anchor=None, external_challenge_custody=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
-                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume")
+                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10091,13 +10091,13 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
-                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"), **common)
+                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
-                             "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"):
+                             "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10105,7 +10105,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
-                                 "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"):
+                                 "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10113,8 +10113,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             custody_signatures, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
-                if operation in ("runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"):
-                    if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"):
+                if operation in ("runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
+                    if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
                         if type(runtime_evidence) is not dict:
                             return "DENY"
                         runtime_evidence = dict(runtime_evidence)
@@ -10126,7 +10126,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             checkpoint_context, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"):
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10147,7 +10147,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
-                if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume"):
+                if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
                     receipt = runtime_evidence["expected_digest"]
                     if operation == "runtime_issued_challenge_consume":
                         receipt = _v296_bound_consumption(checkpoint_context, expected_custody_digest,
@@ -10155,11 +10155,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             tuple(sorted(forbidden)))
                         if receipt is None:
                             return "DENY"
-                    if operation == "runtime_evidence_consume":
+                    if operation in ("runtime_evidence_consume", "runtime_custody_consume"):
+                        if operation == "runtime_custody_consume" and type(external_challenge_custody) is not dict:
+                            return "DENY"
                         return _v297_store_locked(challenge_journal, challenge_root, challenge_head,
                             checkpoint_context, expected_custody_digest, runtime_evidence,
                             challenge_authority, challenge_policy, observed_challenge_anchor,
-                            tuple(sorted(forbidden)), (j, l, path))
+                            tuple(sorted(forbidden)), (j, l, path),
+                            custody_gate=external_challenge_custody if operation == "runtime_custody_consume" else None)
                     return _v295_consume_locked(challenge_journal, challenge_root, challenge_head,
                         expected_challenge, receipt, (j, l, path))
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
@@ -10542,6 +10545,9 @@ _V294_FENCE_FUNCTIONS = (
     "_v298_policy_digest", "_v298_snapshot_locked", "v298_custody_message",
     "_v298_verify_seal", "snapshot_v298_evidence_journal",
     "audit_v298_external_custody", "restore_v298_external_conflict",
+    "_v299_binding", "_v299_marker_locked", "_v299_gate_locked",
+    "migrate_v299_custody_gate", "snapshot_v299_custody_journal",
+    "audit_v299_custody_journal", "consume_v299_custody_challenge",
 )
 
 
@@ -11005,16 +11011,16 @@ def _v297_conflict_valid(context, custody, root, head, observed, policy, forbidd
         return False
 
 
-def _v297_catalog(db):
+def _v297_catalog(db, *, gated=False):
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
-                 sql.split()[2], sql) for sql in _V295_SQL + _V297_SQL]
+                 sql.split()[2], sql) for sql in _V295_SQL + _V297_SQL + (_V299_SQL if gated else ())]
     expected.append(("index", "sqlite_autoindex_runtime_challenge_1", None))
     return sorted(expected) == sorted(db.execute(
-        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 19").fetchall())
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 32").fetchall())
 
 
-def _v297_audit_locked(db, context, custody, root, policy, forbidden):
-    if not _v297_catalog(db) or not _v297_policy(policy, forbidden):
+def _v297_audit_locked(db, context, custody, root, policy, forbidden, *, gated=False):
+    if not _v297_catalog(db, gated=gated) or not _v297_policy(policy, forbidden):
         return None
     if not all(_v295_bytes(v) for v in (context, custody, root)):
         return None
@@ -11077,7 +11083,7 @@ def initialize_v297_evidence_journal(journal, *, context, custody, root, policy,
 
 
 def _v297_store_locked(journal, root, head, context, custody, runtime, authority,
-                        policy, observed, forbidden, reserved_paths):
+                        policy, observed, forbidden, reserved_paths, *, custody_gate=None):
     try:
         if type(journal) is not str or not journal or not _v286_anchor(head):
             return None
@@ -11096,13 +11102,16 @@ def _v297_store_locked(journal, root, head, context, custody, runtime, authority
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA recursive_triggers=ON")
             db.execute("BEGIN IMMEDIATE")
-            if _v297_audit_locked(db, context, custody, root, policy, forbidden) != (head, False):
+            gated = custody_gate is not None
+            if gated and not _v299_gate_locked(db, context, custody, root, policy, forbidden, head, custody_gate):
+                return None
+            if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (head, False):
                 return None
             if observed is not None:
                 if not _v297_conflict_valid(context, custody, root, head, observed, policy, forbidden):
                     return None
                 db.execute("INSERT INTO main.runtime_anchor_conflict VALUES (1,?)", (evidence,))
-                if _v297_audit_locked(db, context, custody, root, policy, forbidden) != (head, True):
+                if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (head, True):
                     return None
                 db.commit()
                 return ("CONFLICT", head)
@@ -11114,7 +11123,7 @@ def _v297_store_locked(journal, root, head, context, custody, runtime, authority
                 (next_head[0], runtime["challenge"], combined, next_head[1]))
             db.execute("INSERT INTO main.runtime_authority_evidence VALUES (?,?)",
                 (next_head[0], evidence))
-            if _v297_audit_locked(db, context, custody, root, policy, forbidden) != (next_head, False):
+            if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (next_head, False):
                 return None
             db.commit()
             return ("QUARANTINE", next_head)
@@ -11170,9 +11179,9 @@ def _v298_policy_digest(policy, forbidden):
         len(forbidden).to_bytes(4, "big") + b"".join(forbidden)).digest()
 
 
-def _v298_snapshot_locked(db, context, custody, root, policy, forbidden):
+def _v298_snapshot_locked(db, context, custody, root, policy, forbidden, *, gated=False):
     """Return exact head, history commitment and conflict commitment after replay."""
-    result = _v297_audit_locked(db, context, custody, root, policy, forbidden)
+    result = _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated)
     if result is None:
         return None
     head, frozen = result
@@ -11306,6 +11315,139 @@ def restore_v298_external_conflict(journal, *, context, custody, root, policy, f
             return "CONFLICT"
     except Exception:
         return "DENY"
+
+
+
+# v299: versioned custody gate, with a signed, exact v297-to-v299 migration.
+_V299_SQL = (
+    "CREATE TABLE runtime_custody_gate (singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding BLOB NOT NULL, migration_seal BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_custody_gate_no_update BEFORE UPDATE ON runtime_custody_gate BEGIN SELECT RAISE(ABORT, 'immutable custody gate'); END",
+    "CREATE TRIGGER runtime_custody_gate_no_delete BEFORE DELETE ON runtime_custody_gate BEGIN SELECT RAISE(ABORT, 'immutable custody gate'); END",
+    "CREATE TRIGGER runtime_custody_gate_no_replace BEFORE INSERT ON runtime_custody_gate WHEN EXISTS (SELECT 1 FROM runtime_custody_gate) BEGIN SELECT RAISE(ABORT, 'immutable custody gate'); END",
+)
+
+
+def _v299_binding(context, custody, root, policy, forbidden, pins):
+    if (not all(_v295_bytes(x) for x in (context, custody, root))
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]
+            or set(pins).intersection(set(forbidden).union(*policy))):
+        raise ValueError("invalid gated custody profile")
+    return hashlib.sha256(b"PALACO-PP:MANDATORY-CUSTODY-GATE:v299\x00" +
+        context + custody + root + _v298_policy_digest(policy, forbidden) + b"".join(pins)).digest()
+
+
+def _v299_marker_locked(db, binding):
+    if not _v297_catalog(db, gated=True):
+        return False
+    rows = db.execute("SELECT singleton,binding,migration_seal FROM main.runtime_custody_gate LIMIT 2").fetchall()
+    return (len(rows) == 1 and rows[0][:2] == (1, binding)
+            and _v295_bytes(rows[0][2]))
+
+
+def _v299_gate_locked(db, context, custody, root, policy, forbidden, head, gate):
+    """Check exact latest external seal inside the same writer reservation."""
+    try:
+        if type(gate) is not dict or set(gate) != {"snapshot", "seal", "expected_pins", "expected_digest"}:
+            return False
+        gate = dict(gate)
+        snapshot = gate["snapshot"]
+        seal = gate["seal"]
+        if type(seal) is not dict:
+            return False
+        seal = dict(seal)
+        binding = _v299_binding(context, custody, root, policy, forbidden, gate["expected_pins"])
+        if (not _v299_marker_locked(db, binding)
+                or not _v298_verify_seal(context, custody, root, policy, forbidden,
+                    snapshot, seal, gate["expected_pins"], gate["expected_digest"])
+                or snapshot[0] != head or snapshot[2] != bytes(32)):
+            return False
+        return _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated=True) == snapshot
+    except Exception:
+        return False
+
+
+def migrate_v299_custody_gate(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest):
+    """Seal the existing exact v297 history without deleting or rewriting any evidence."""
+    try:
+        if (type(journal) is not str or not journal or type(seal) is not dict):
+            return False
+        seal = dict(seal)
+        if not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                snapshot, seal, expected_pins, expected_digest):
+            return False
+        binding = _v299_binding(context, custody, root, policy, forbidden, expected_pins)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if _v298_snapshot_locked(db, context, custody, root, policy, forbidden) != snapshot:
+                return False
+            for sql in _V299_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_custody_gate VALUES (1,?,?)",
+                       (binding, expected_digest))
+            if (not _v299_marker_locked(db, binding)
+                    or _v298_snapshot_locked(db, context, custody, root, policy, forbidden,
+                                             gated=True) != snapshot):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def snapshot_v299_custody_journal(journal, *, context, custody, root, policy, forbidden, expected_pins):
+    """Read-only candidate for external sealing, not evidence of publication."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        binding = _v299_binding(context, custody, root, policy, forbidden, expected_pins)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if not _v299_marker_locked(db, binding):
+                return None
+            return _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated=True)
+    except Exception:
+        return None
+
+
+def audit_v299_custody_journal(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest):
+    try:
+        if not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                snapshot, seal, expected_pins, expected_digest):
+            return "DENY"
+        local = snapshot_v299_custody_journal(journal, context=context, custody=custody,
+            root=root, policy=policy, forbidden=forbidden, expected_pins=expected_pins)
+        if local != snapshot:
+            return "DENY"
+        return "CONFLICT" if snapshot[2] != bytes(32) else "QUARANTINE"
+    except Exception:
+        return "DENY"
+
+
+def consume_v299_custody_challenge(recovery, journal, ledger, **anchors):
+    """Mandatory prior custody seal; returns quarantine/conflict only, never authorization."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_custody_consume", **anchors)
+        if (type(result) is tuple and len(result) == 2 and
+                result[0] in ("CONFLICT", "QUARANTINE") and _v286_anchor(result[1])):
+            return result
+    except Exception:
+        pass
+    return ("DENY", None)
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
