@@ -22621,6 +22621,86 @@ class DurableSuccessionCheckpointLedgerV302Tests(unittest.TestCase):
         self.assertEqual(self.historical_v309(proof,first),
                          ("COMMITTED_OBSERVATION",first))
 
+    def test_v312_startup_dependencies_match(self):
+        snapshot=self.runner._v312_begin_dependencies()
+        self.assertIsNotNone(snapshot)
+        self.assertTrue(self.runner._v312_dependencies_match(snapshot))
+        self.assertFalse(self.runner._v312_dependencies_match(snapshot[:-1]))
+
+    def test_v312_hash_dependency_replaced_before_dispatch_denied(self):
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        args=self.args(checkpoint_receipt_v302=self.receipt(),checkpoint_intent_v307=proof)
+        with self.registry.local.runtime.fence.default_runtime():
+            with patch.object(hashlib,"sha256",wraps=hashlib.sha256) as substitute:
+                self.assertIsNone(self.runner.append_v302_checkpoint_ledger(**args))
+                substitute.assert_not_called()
+        self.assertEqual(self.snapshot(),())
+
+    def test_v312_ed25519_method_replacement_denied(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        args=self.args(checkpoint_receipt_v302=self.receipt(),checkpoint_intent_v307=proof)
+        with self.registry.local.runtime.fence.default_runtime():
+            with patch.object(Ed25519PublicKey,"from_public_bytes") as substitute:
+                self.assertIsNone(self.runner.append_v302_checkpoint_ledger(**args))
+                substitute.assert_not_called()
+        self.assertEqual(self.snapshot(),())
+
+    def test_v312_connection_reference_change_after_insert_rolls_back(self):
+        import sqlite3
+        from unittest.mock import patch
+        proof=self.publish_intent(self.genesis,self.receipt())
+        real=sqlite3.connect
+        checkpoint_uri=Path(self.path).resolve().as_uri()+"?mode=rw"
+        changed=[]
+        class ChangedReferenceConnection(sqlite3.Connection):
+            def execute(connection,sql,*args,**kwargs):
+                result=super().execute(sql,*args,**kwargs)
+                if sql.startswith("INSERT INTO main.succession_checkpoint_history"):
+                    sqlite3.connect=real
+                    changed.append(True)
+                return result
+        def connect(database,*args,**kwargs):
+            if database==checkpoint_uri:
+                kwargs["factory"]=ChangedReferenceConnection
+            return real(database,*args,**kwargs)
+        with patch.object(sqlite3,"connect",side_effect=connect):
+            self.assertIsNone(self.append(checkpoint_intent_v307=proof))
+        self.assertEqual(changed,[True])
+        self.assertEqual(self.snapshot(),())
+        self.assertIsNotNone(self.append(checkpoint_intent_v307=proof))
+
+    def test_v312_reference_change_during_recovery_denies_observation(self):
+        import sqlite3
+        from unittest.mock import patch
+        first=self.append()
+        self.assertIsNotNone(first)
+        proof=dict(path=self.intent_path,pins=self.intent_pins,
+                   minimum=self.intent_initial,expected=self.intent_head)
+        real=sqlite3.connect
+        checkpoint_uri=Path(self.path).resolve().as_uri()+"?mode=rw"
+        changed=[]
+        class ChangedReferenceConnection(sqlite3.Connection):
+            def execute(connection,sql,*args,**kwargs):
+                result=super().execute(sql,*args,**kwargs)
+                if sql.startswith("SELECT * FROM main.succession_checkpoint_history WHERE sequence="):
+                    sqlite3.connect=real
+                    changed.append(True)
+                return result
+        def connect(database,*args,**kwargs):
+            if database==checkpoint_uri:
+                kwargs["factory"]=ChangedReferenceConnection
+            return real(database,*args,**kwargs)
+        before=self.snapshot()
+        with patch.object(sqlite3,"connect",side_effect=connect):
+            self.assertIsNone(self.historical_v309(proof,first))
+        self.assertEqual(changed,[True])
+        self.assertEqual(self.snapshot(),before)
+        self.assertEqual(self.historical_v309(proof,first),
+                         ("COMMITTED_OBSERVATION",first))
+
 
 # v303 candidate regressions run in the existing Python CI matrix.
 from test_pp_v303_checkpoint_conflict import CheckpointConflictV303Tests

@@ -9986,6 +9986,12 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         checkpoint_historical_v309=False, checkpoint_manifest_v310=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
+        checkpoint_dependencies = None
+        if (operation == "checkpoint_ledger_append" or
+                (operation == "checkpoint_ledger_audit" and checkpoint_recovery_v308 is not None)):
+            checkpoint_dependencies = _v312_begin_dependencies()
+            if checkpoint_dependencies is None:
+                return "DENY"
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if operation == "runtime_challenge_consume" and _v298_legacy_consumption_enabled() is not True:
@@ -10257,7 +10263,9 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                     intent_head, intent_receipt = (checkpoint_recovery_v308 if recovering
                                         else (expected_checkpoint_head_v302, checkpoint_receipt_v302))
                                     if operation == "checkpoint_ledger_append" or recovering:
-                                        if not verify_v310_checkpoint_modules(checkpoint_manifest_v310):
+                                        if (not _v312_dependencies_match(checkpoint_dependencies)
+                                                or not verify_v310_checkpoint_modules(checkpoint_manifest_v310)
+                                                or not _v312_dependencies_match(checkpoint_dependencies)):
                                             return "DENY"
                                         from pp_v304_checkpoint_fence import reserve_empty
                                         if (type(checkpoint_fence_v304) is not dict
@@ -10301,11 +10309,15 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                                         result = _v308_recover_locked(xdb, genesis_v304,
                                             checkpoint_pins_v302, intent_head, intent_receipt, xhead,
                                             historical=checkpoint_historical_v309)
-                                        if not verify_v310_checkpoint_modules(checkpoint_manifest_v310):
+                                        if (not _v312_dependencies_match(checkpoint_dependencies)
+                                                or not verify_v310_checkpoint_modules(checkpoint_manifest_v310)
+                                                or not _v312_dependencies_match(checkpoint_dependencies)):
                                             return "DENY"
                                         return result
                                     if operation == "checkpoint_ledger_append":
-                                        if not verify_v310_checkpoint_modules(checkpoint_manifest_v310):
+                                        if (not _v312_dependencies_match(checkpoint_dependencies)
+                                                or not verify_v310_checkpoint_modules(checkpoint_manifest_v310)
+                                                or not _v312_dependencies_match(checkpoint_dependencies)):
                                             return "DENY"
                                         xdb.commit()
                                     return xhead
@@ -10763,6 +10775,8 @@ _V294_FENCE_FUNCTIONS = (
     "_v308_recover_locked", "recover_v308_checkpoint_receipt",
     "recover_v309_historical_receipt", "verify_v310_checkpoint_modules",
     "_v311_policy_value", "_v311_policy_equal",
+    "_v286_anchor", "_v296_pins", "v302_checkpoint_genesis", "v302_checkpoint_digest",
+    "_v312_capture_dependencies", "_v312_dependencies_match", "_v312_begin_dependencies",
 )
 
 
@@ -11962,6 +11976,58 @@ def _v311_policy_equal(live, expected):
     if type(expected) not in (str, bytes, int, bool, type(None)):
         return False
     return live == expected
+
+
+def _v312_capture_dependencies():
+    """Capture selected active dependency objects without invoking them.
+
+    The optional Ed25519 backend is required for checkpoint operations only.
+    A process-local reference is not independently authenticated provenance.
+    SQLite connect is deliberately last: continuity is checked per operation
+    so existing synthetic connection instrumentation remains possible.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        key = ed25519.Ed25519PublicKey
+        return (hashlib, hashlib.sha256, hmac, hmac.compare_digest,
+                ast, ast.parse, ast.literal_eval, ast.dump,
+                contextlib, contextlib.closing, contextlib.ExitStack,
+                Path, Path.resolve, Path.open, Path.samefile, Path.is_symlink,
+                Path.is_file, types, types.FunctionType,
+                ed25519, key, vars(key)["from_public_bytes"], vars(key)["verify"],
+                sqlite3, sqlite3.connect)
+    except Exception:
+        return None
+
+
+# Local startup observation only. A compromised process can replace this
+# baseline too; independently authenticated runtime provenance is still open.
+_V312_STARTUP_CAPTURE = _v312_capture_dependencies()
+_V312_STARTUP_REFERENCES = (_V312_STARTUP_CAPTURE[:-1]
+                            if type(_V312_STARTUP_CAPTURE) is tuple else None)
+
+
+def _v312_begin_dependencies():
+    try:
+        current = _v312_capture_dependencies()
+        baseline = _V312_STARTUP_REFERENCES
+        if (type(current) is not tuple or type(baseline) is not tuple
+                or len(current) != 25 or len(baseline) != 24
+                or any(a is not b for a,b in zip(current[:-1],baseline))):
+            return None
+        return current
+    except Exception:
+        return None
+
+
+def _v312_dependencies_match(snapshot):
+    try:
+        current = _v312_begin_dependencies()
+        return (type(snapshot) is tuple and type(current) is tuple
+                and len(snapshot) == len(current) == 25
+                and all(a is b for a,b in zip(snapshot,current)))
+    except Exception:
+        return False
 
 
 def verify_v310_checkpoint_modules(expected_manifest):
