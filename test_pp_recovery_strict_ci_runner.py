@@ -21655,5 +21655,127 @@ class MandatoryExternalCustodyGateV299Tests(unittest.TestCase):
         self.assertIsNone(self.snapshot(True))
 
 
+
+class ConstitutionalCustodyContinuityV300Tests(unittest.TestCase):
+    def setUp(self):
+        self.base = MandatoryExternalCustodyGateV299Tests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.runner, self.local = self.base.runner, self.base.local
+        self.fixture, self.path = self.base.fixture, self.base.path
+        self.context, self.pins = self.base.context, self.base.pins
+        initial = self.base.snapshot()
+        old = self.base.gate(initial)
+        self.assertIs(self.base.migrate(old), True)
+        self.migration = old["expected_digest"]
+        self.first = self.gate(initial, 1, self.migration)
+
+    def gate(self, snapshot, generation, previous):
+        message = self.runner.v300_custody_message(**self.context, snapshot=snapshot,
+            pins=self.pins, migration=self.migration, generation=generation, previous=previous)
+        seal = self.base.base.base.signed(message, self.base.base.keys)
+        return dict(record=dict(generation=generation, previous=previous, snapshot=snapshot, seal=seal),
+                    expected_pins=self.pins, migration=self.migration, expected_digest=seal["expected_digest"])
+
+    def migrate(self, gate=None):
+        return self.runner.migrate_v300_custody_continuity(self.path, **self.context,
+            gate=self.first if gate is None else gate)
+
+    def state(self, path=None):
+        return self.runner.snapshot_v300_custody_continuity(path or self.path, **self.context,
+            expected_pins=self.pins, migration=self.migration)
+
+    def audit(self, gate, path=None):
+        return self.runner.audit_v300_custody_continuity(path or self.path, **self.context,
+            expected_pins=self.pins, migration=self.migration, expected_digest=gate["expected_digest"])
+
+    def consume(self, head, evidence, gate, **changes):
+        args = self.local.args(head, evidence, continuity_custody=gate)
+        args.update(changes)
+        return self.runner.consume_v300_continuity_challenge(**args)
+
+    def publish(self, gate):
+        return self.runner.record_v300_custody_successor(self.path, **self.context, gate=gate)
+
+    def test_migration_and_legacy_writer_denial(self):
+        with self.fixture.fence.default_runtime():
+            self.assertIs(self.migrate(), True)
+            self.assertIs(self.migrate(), False)
+            self.assertEqual(self.audit(self.first), "QUARANTINE")
+            old = self.base.gate(self.first["record"]["snapshot"])
+            self.assertEqual(self.base.consume(self.base.head, self.fixture.receipt, old), ("DENY", None))
+            self.assertEqual(self.consume(self.base.head, self.fixture.receipt, None), ("DENY", None))
+            verdict, head = self.consume(self.base.head, self.fixture.receipt, self.first)
+            self.assertEqual(verdict, "QUARANTINE")
+            self.assertEqual(head[0], 1)
+            self.assertEqual(self.audit(self.first), "DENY")
+
+    def test_successor_publication_and_replay(self):
+        self.assertIs(self.migrate(), True)
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.base.head, self.fixture.receipt, self.first)
+            second = self.gate(self.state()[3], 2, self.first["expected_digest"])
+            self.assertIs(self.publish(second), True)
+            self.assertIs(self.publish(second), True)
+            self.assertEqual(self.audit(second), "QUARANTINE")
+            self.assertIs(self.publish(self.first), False)
+            fresh = self.local.fresh(b"v300 next")
+            self.assertEqual(self.consume(head, fresh, second)[0], "QUARANTINE")
+
+    def test_wrong_predecessor_and_generation_denied(self):
+        self.assertIs(self.migrate(), True)
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.base.head, self.fixture.receipt, self.first)
+            fresh = self.local.fresh(b"v300 bad predecessor")
+            snap = self.state()[3]
+            for bad in (self.gate(snap, 2, b"x"*32),
+                        self.gate(snap, 3, self.first["expected_digest"])):
+                self.assertIs(self.publish(bad), False)
+                self.assertEqual(self.consume(head, fresh, bad), ("DENY", None))
+            self.assertEqual(self.state()[0], 1)
+
+    def test_terminal_conflict_seal_and_rollback_detection(self):
+        self.assertIs(self.migrate(), True)
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.base.head, self.fixture.receipt, self.first)
+            second = self.gate(self.state()[3], 2, self.first["expected_digest"])
+            self.assertIs(self.publish(second), True)
+            old = self.base.base.copy("v300-before-conflict.sqlite")
+            fresh = self.local.fresh(b"v300 conflict")
+            self.assertEqual(self.consume(head, fresh, second,
+                observed_challenge_anchor=self.local.observed(head)), ("CONFLICT", head))
+            final = self.gate(self.state()[3], 3, second["expected_digest"])
+            self.assertIs(self.publish(final), True)
+            self.assertEqual(self.audit(final), "CONFLICT")
+            self.assertEqual(self.audit(final, old), "DENY")
+            self.assertIs(self.publish(second), False)
+            self.assertEqual(self.consume(head, fresh, final), ("DENY", None))
+
+    def test_migration_identity_and_history_immutable(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.migrate(dict(self.first, migration=b"x"*32)), False)
+        self.assertIs(self.migrate(), True)
+        with closing(sqlite3.connect(self.path)) as db:
+            for sql in ("UPDATE runtime_custody_history SET evidence=X'00'",
+                        "DELETE FROM runtime_custody_history",
+                        "INSERT OR REPLACE INTO runtime_custody_history SELECT * FROM runtime_custody_history"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+            db.rollback()
+            db.execute("DROP TRIGGER runtime_custody_history_no_update")
+            db.commit()
+        self.assertEqual(self.audit(self.first), "DENY")
+
+    def test_invalid_operation_rolls_back_new_seal(self):
+        self.assertIs(self.migrate(), True)
+        with self.fixture.fence.default_runtime():
+            _, head = self.consume(self.base.head, self.fixture.receipt, self.first)
+            second = self.gate(self.state()[3], 2, self.first["expected_digest"])
+            self.assertEqual(self.consume(head, self.fixture.receipt, second), ("DENY", None))
+            self.assertEqual(self.state()[0], 1)
+            self.assertIs(self.publish(second), True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9974,14 +9974,14 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
         custody_signatures=None, expected_custody_digest=None,
         runtime_evidence=None, challenge_journal=None, challenge_root=None,
         challenge_head=None, expected_challenge=None, challenge_authority=None, challenge_policy=None,
-        observed_challenge_anchor=None, external_challenge_custody=None, **anchors):
+        observed_challenge_anchor=None, external_challenge_custody=None, continuity_custody=None, **anchors):
     """Verify or persist tribunal authority under three local writer reservations."""
     try:
         if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
             return False
         if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
                                  "conflict_record", "conflict_verify", "external_conflict_verify",
-                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume")
+                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume")
                 or type(recovery) is not str or not recovery or recovery == ":memory:"):
             return False
         j, l = _v280_paths(journal, ledger)
@@ -10091,13 +10091,13 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return False
             if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
                                         succession=True, conflict=operation in ("conflict_verify",
-                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"), **common)
+                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"), **common)
                     or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
                                                 tribunal_transitions)):
                 return False
             if operation in ("checkpoint", "conflict_record", "conflict_verify",
                              "external_conflict_verify", "external_conflict_restore",
-                             "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
+                             "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
                 for entry in witnesses:
                     forbidden.update(entry[1])
                 if set(checkpoint_pins).intersection(forbidden):
@@ -10105,7 +10105,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                 checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
                                                               checkpoint_origin)
                 if operation in ("external_conflict_verify", "external_conflict_restore",
-                                 "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
+                                 "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
                     forbidden.update(checkpoint_pins)
                     if not verify_v292_custody_receipt(
                             checkpoint_context, head, expected_checkpoint_digest,
@@ -10113,8 +10113,8 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             custody_signatures, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden))):
                         return "DENY"
-                if operation in ("runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
-                    if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
+                if operation in ("runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                    if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
                         if type(runtime_evidence) is not dict:
                             return "DENY"
                         runtime_evidence = dict(runtime_evidence)
@@ -10126,7 +10126,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             checkpoint_context, expected_custody_digest,
                             forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
                         return "DENY"
-                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
                     if (type(expected_conflict_digest) is not bytes
                             or len(expected_conflict_digest) != 32):
                         return "DENY"
@@ -10147,7 +10147,7 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                     return verdict
                 if verdict != "QUARANTINE":
                     return "DENY"
-                if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume"):
+                if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
                     receipt = runtime_evidence["expected_digest"]
                     if operation == "runtime_issued_challenge_consume":
                         receipt = _v296_bound_consumption(checkpoint_context, expected_custody_digest,
@@ -10155,14 +10155,17 @@ def _v289_run(recovery, journal, ledger, *, decision_origin, operation,
                             tuple(sorted(forbidden)))
                         if receipt is None:
                             return "DENY"
-                    if operation in ("runtime_evidence_consume", "runtime_custody_consume"):
+                    if operation in ("runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
                         if operation == "runtime_custody_consume" and type(external_challenge_custody) is not dict:
+                            return "DENY"
+                        if operation == "runtime_continuity_consume" and type(continuity_custody) is not dict:
                             return "DENY"
                         return _v297_store_locked(challenge_journal, challenge_root, challenge_head,
                             checkpoint_context, expected_custody_digest, runtime_evidence,
                             challenge_authority, challenge_policy, observed_challenge_anchor,
                             tuple(sorted(forbidden)), (j, l, path),
-                            custody_gate=external_challenge_custody if operation == "runtime_custody_consume" else None)
+                            custody_gate=external_challenge_custody if operation == "runtime_custody_consume" else None,
+                            continuity_gate=continuity_custody if operation == "runtime_continuity_consume" else None)
                     return _v295_consume_locked(challenge_journal, challenge_root, challenge_head,
                         expected_challenge, receipt, (j, l, path))
                 if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
@@ -10548,6 +10551,11 @@ _V294_FENCE_FUNCTIONS = (
     "_v299_binding", "_v299_marker_locked", "_v299_gate_locked",
     "migrate_v299_custody_gate", "snapshot_v299_custody_journal",
     "audit_v299_custody_journal", "consume_v299_custody_challenge",
+    "v300_custody_message", "_v300_encode", "_v300_decode", "_v300_record_valid",
+    "_v300_progress", "_v300_prefixes_locked", "_v300_history_locked", "_v300_accept_locked",
+    "migrate_v300_custody_continuity", "snapshot_v300_custody_continuity",
+    "audit_v300_custody_continuity", "record_v300_custody_successor",
+    "consume_v300_continuity_challenge",
 )
 
 
@@ -11013,10 +11021,10 @@ def _v297_conflict_valid(context, custody, root, head, observed, policy, forbidd
 
 def _v297_catalog(db, *, gated=False):
     expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
-                 sql.split()[2], sql) for sql in _V295_SQL + _V297_SQL + (_V299_SQL if gated else ())]
+                 sql.split()[2], sql) for sql in _V295_SQL + _V297_SQL + (_V299_SQL if gated else ()) + (_V300_SQL if gated == "v300" else ())]
     expected.append(("index", "sqlite_autoindex_runtime_challenge_1", None))
     return sorted(expected) == sorted(db.execute(
-        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 32").fetchall())
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 40").fetchall())
 
 
 def _v297_audit_locked(db, context, custody, root, policy, forbidden, *, gated=False):
@@ -11083,7 +11091,7 @@ def initialize_v297_evidence_journal(journal, *, context, custody, root, policy,
 
 
 def _v297_store_locked(journal, root, head, context, custody, runtime, authority,
-                        policy, observed, forbidden, reserved_paths, *, custody_gate=None):
+                        policy, observed, forbidden, reserved_paths, *, custody_gate=None, continuity_gate=None):
     try:
         if type(journal) is not str or not journal or not _v286_anchor(head):
             return None
@@ -11102,8 +11110,10 @@ def _v297_store_locked(journal, root, head, context, custody, runtime, authority
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA recursive_triggers=ON")
             db.execute("BEGIN IMMEDIATE")
-            gated = custody_gate is not None
-            if gated and not _v299_gate_locked(db, context, custody, root, policy, forbidden, head, custody_gate):
+            gated = "v300" if continuity_gate is not None else custody_gate is not None
+            if gated == "v300" and not _v300_accept_locked(db, context, custody, root, policy, forbidden, continuity_gate, writing=True):
+                return None
+            if gated is True and not _v299_gate_locked(db, context, custody, root, policy, forbidden, head, custody_gate):
                 return None
             if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (head, False):
                 return None
@@ -11442,6 +11452,252 @@ def consume_v299_custody_challenge(recovery, journal, ledger, **anchors):
     """Mandatory prior custody seal; returns quarantine/conflict only, never authorization."""
     try:
         result = _v289_run(recovery, journal, ledger, operation="runtime_custody_consume", **anchors)
+        if (type(result) is tuple and len(result) == 2 and
+                result[0] in ("CONFLICT", "QUARANTINE") and _v286_anchor(result[1])):
+            return result
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+
+# v300: independently signed, immutable custody succession over v299 history.
+# Fixed roster for this version; all latest digests remain external trust inputs.
+_V300_SQL = (
+    "CREATE TABLE runtime_custody_history (generation INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_custody_history_no_update BEFORE UPDATE ON runtime_custody_history BEGIN SELECT RAISE(ABORT, 'immutable custody history'); END",
+    "CREATE TRIGGER runtime_custody_history_no_delete BEFORE DELETE ON runtime_custody_history BEGIN SELECT RAISE(ABORT, 'immutable custody history'); END",
+    "CREATE TRIGGER runtime_custody_history_no_replace BEFORE INSERT ON runtime_custody_history WHEN EXISTS (SELECT 1 FROM runtime_custody_history WHERE generation=NEW.generation) BEGIN SELECT RAISE(ABORT, 'immutable custody history'); END",
+)
+
+
+def v300_custody_message(context, custody, root, policy, forbidden, snapshot, pins,
+                         migration, generation, previous):
+    if (not _v295_bytes(migration) or not _v295_bytes(previous)
+            or type(generation) is not int or not 1 <= generation <= 4098
+            or (generation == 1 and previous != migration)):
+        raise ValueError("invalid custody lineage")
+    base = v298_custody_message(context, custody, root, policy, forbidden, snapshot, pins)
+    return (b"PALACO-PP:CONSTITUTIONAL-CUSTODY-CONTINUITY:v300\x00" +
+            generation.to_bytes(4, "big") + migration + previous + hashlib.sha256(base).digest())
+
+
+def _v300_encode(record):
+    if type(record) is not dict or set(record) != {"generation", "previous", "snapshot", "seal"}:
+        raise ValueError("custody record fields")
+    head, history, conflict = record["snapshot"]
+    fields = [record["generation"], record["previous"].hex(), head[0], head[1].hex(),
+              history.hex(), conflict.hex(), _v297_pack_receipt(record["seal"])]
+    result = json.dumps(fields, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(result) > 4096:
+        raise ValueError("custody record size")
+    return result
+
+
+def _v300_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 4096:
+        raise ValueError("custody evidence size")
+    f = json.loads(payload)
+    if type(f) is not list or len(f) != 7:
+        raise ValueError("custody evidence fields")
+    record = dict(generation=f[0], previous=bytes.fromhex(f[1]),
+        snapshot=((f[2], bytes.fromhex(f[3])), bytes.fromhex(f[4]), bytes.fromhex(f[5])),
+        seal=_v297_unpack_receipt(f[6]))
+    if _v300_encode(record) != payload:
+        raise ValueError("noncanonical custody evidence")
+    return record
+
+
+def _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record):
+    try:
+        if record["seal"]["pins"] != pins:
+            return False
+        message = v300_custody_message(context, custody, root, policy, forbidden,
+            record["snapshot"], pins, migration, record["generation"], record["previous"])
+        return _v296_verify_authority(message, record["seal"],
+            tuple(sorted(set(forbidden).union(*policy))))
+    except Exception:
+        return False
+
+
+def _v300_progress(prior, current):
+    if prior[2] != bytes(32):
+        return False
+    if current[0][0] == prior[0][0]+1:
+        return current[2] == bytes(32)
+    return current[:2] == prior[:2] and _v295_bytes(current[2])
+
+
+def _v300_prefixes_locked(db, context, custody, root, policy, forbidden):
+    history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-HISTORY:v298\x00" +
+        context + custody + root + _v298_policy_digest(policy, forbidden)).digest()
+    prefixes = {0: ((0, root), history)}
+    for seq, challenge, receipt, digest, evidence in db.execute(
+            "SELECT c.sequence,c.challenge,c.receipt,c.digest,e.evidence "
+            "FROM main.runtime_challenge c JOIN main.runtime_authority_evidence e "
+            "ON c.sequence=e.sequence ORDER BY c.sequence LIMIT 4097"):
+        history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-ROW:v298\x00" +
+            history + seq.to_bytes(4, "big") + challenge + receipt + digest +
+            hashlib.sha256(evidence).digest()).digest()
+        prefixes[seq] = ((seq, digest), history)
+    return prefixes
+
+
+def _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration):
+    """Verify every signed predecessor against the actual immutable evidence prefix."""
+    binding = _v299_binding(context, custody, root, policy, forbidden, pins)
+    if not _v297_catalog(db, gated="v300"):
+        return None
+    if db.execute("SELECT singleton,binding,migration_seal FROM main.runtime_custody_gate LIMIT 2").fetchall() != [(1, binding, migration)]:
+        return None
+    local = _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated="v300")
+    if local is None:
+        return None
+    prefixes = _v300_prefixes_locked(db, context, custody, root, policy, forbidden)
+    previous, prior, count = migration, None, 0
+    for generation, evidence in db.execute(
+            "SELECT generation,evidence FROM main.runtime_custody_history ORDER BY generation LIMIT 4099"):
+        count += 1
+        if generation != count or count > 4098:
+            return None
+        record = _v300_decode(evidence)
+        snap = record["snapshot"]
+        if (record["generation"] != count or record["previous"] != previous
+                or not _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record)
+                or prefixes.get(snap[0][0]) != snap[:2]
+                or (snap[2] != bytes(32) and snap != local)
+                or (prior is not None and not _v300_progress(prior, snap))):
+            return None
+        prior, previous = snap, record["seal"]["expected_digest"]
+    if prior is None or (prior != local and not _v300_progress(prior, local)):
+        return None
+    return (count, previous, prior, local)
+
+
+def _v300_accept_locked(db, context, custody, root, policy, forbidden, gate, *, writing):
+    """Require the externally pinned exact latest record, append before consumption."""
+    try:
+        if type(gate) is not dict or set(gate) != {"record", "expected_pins", "expected_digest", "migration"}:
+            return False
+        pins, migration = gate["expected_pins"], gate["migration"]
+        payload = _v300_encode(gate["record"])
+        record = _v300_decode(payload)
+        digest = record["seal"]["expected_digest"]
+        if (not _v295_bytes(gate["expected_digest"]) or digest != gate["expected_digest"]
+                or not _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record)):
+            return False
+        state = _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration)
+        if state is None:
+            return False
+        count, previous, prior, local = state
+        if record["snapshot"] != local or (writing and local[2] != bytes(32)):
+            return False
+        if record["generation"] == count:
+            return digest == previous and prior == local
+        if (record["generation"] != count+1 or record["previous"] != previous
+                or not _v300_progress(prior, local)):
+            return False
+        db.execute("INSERT INTO main.runtime_custody_history VALUES (?,?)", (count+1, payload))
+        return _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration) == (
+            count+1, digest, local, local)
+    except Exception:
+        return False
+
+
+def migrate_v300_custody_continuity(journal, *, context, custody, root, policy, forbidden, gate):
+    """Preserve v299 rows; independently sign its migration identity and current snapshot."""
+    try:
+        if type(journal) is not str or not journal or type(gate) is not dict or set(gate) != {
+                "record", "expected_pins", "expected_digest", "migration"}:
+            return False
+        pins, migration = gate["expected_pins"], gate["migration"]
+        payload = _v300_encode(gate["record"])
+        record = _v300_decode(payload)
+        if (record["generation"] != 1 or record["previous"] != migration
+                or record["seal"]["expected_digest"] != gate["expected_digest"]
+                or not _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record)):
+            return False
+        binding = _v299_binding(context, custody, root, policy, forbidden, pins)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if (not _v299_marker_locked(db, binding)
+                    or db.execute("SELECT migration_seal FROM main.runtime_custody_gate").fetchone() != (migration,)
+                    or _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated=True) != record["snapshot"]):
+                return False
+            for sql in _V300_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_custody_history VALUES (1,?)", (payload,))
+            state = _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration)
+            if state != (1, gate["expected_digest"], record["snapshot"], record["snapshot"]):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def snapshot_v300_custody_continuity(journal, *, context, custody, root, policy, forbidden,
+                                     expected_pins, migration):
+    """Return chain tip and local candidate, which can be one transition ahead."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return _v300_history_locked(db, context, custody, root, policy, forbidden,
+                                        expected_pins, migration)
+    except Exception:
+        return None
+
+
+def audit_v300_custody_continuity(journal, *, context, custody, root, policy, forbidden,
+                                  expected_pins, migration, expected_digest):
+    state = snapshot_v300_custody_continuity(journal, context=context, custody=custody,
+        root=root, policy=policy, forbidden=forbidden, expected_pins=expected_pins, migration=migration)
+    if (state is None or not _v295_bytes(expected_digest) or state[1] != expected_digest
+            or state[2] != state[3]):
+        return "DENY"
+    return "CONFLICT" if state[3][2] != bytes(32) else "QUARANTINE"
+
+
+def record_v300_custody_successor(journal, *, context, custody, root, policy, forbidden, gate):
+    """Persist the exact external seal, including a terminal conflict seal."""
+    try:
+        if type(journal) is not str or not journal:
+            return False
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if not _v300_accept_locked(db, context, custody, root, policy, forbidden, gate, writing=False):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def consume_v300_continuity_challenge(recovery, journal, ledger, **anchors):
+    """Require v300 custody continuity in the existing four-journal transaction boundary."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_continuity_consume", **anchors)
         if (type(result) is tuple and len(result) == 2 and
                 result[0] in ("CONFLICT", "QUARANTINE") and _v286_anchor(result[1])):
             return result
