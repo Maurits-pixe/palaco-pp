@@ -21777,5 +21777,129 @@ class ConstitutionalCustodyContinuityV300Tests(unittest.TestCase):
             self.assertIs(self.publish(second), True)
 
 
+
+class HistoricalCustodyAuthorityV301Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.base = ConstitutionalCustodyContinuityV300Tests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.runner = self.base.runner
+        self.assertIs(self.base.migrate(), True)
+        self.v296 = self.base.base.base.base
+        self.keys = self.base.base.base.keys
+        self.next_keys = self.v296.sorted_keys((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()))
+        self.third_keys = self.v296.sorted_keys((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()))
+        self.handoff = dict(self.base.context, expected_pins=self.base.pins,
+            migration=self.base.migration, expected_digest=self.base.first["expected_digest"])
+        self.anchor = self.runner.v301_handoff_anchor(self.base.path, **self.handoff)
+        self.assertIsNotNone(self.anchor)
+        self.forbidden = tuple(sorted(set(self.base.context["forbidden"]).union(*self.base.context["policy"])))
+        self.args = dict(anchor=self.anchor, initial_pins=self.base.pins, forbidden=self.forbidden)
+        self.root = self.runner.v301_authority_root(**self.args)
+        self.head = (1, self.root)
+        self.path = str(Path(self.base.local.base.local.directory.name) / "v301-authority.sqlite")
+        Path(self.path).touch()
+        self.assertIs(self.runner.initialize_v301_authority_journal(self.path, **self.args), True)
+
+    def transition(self, head, old, new, **changes):
+        fields = dict(anchor=self.anchor, authority_root=self.root, epoch=head[0]+1,
+            previous=head[1], outgoing=self.v296.pins(old), incoming=self.v296.pins(new))
+        fields.update(changes)
+        message = self.runner.v301_transition_message(**fields)
+        outgoing, incoming = self.v296.signed(message, old), self.v296.signed(message, new)
+        record = dict(epoch=fields["epoch"], previous=fields["previous"], outgoing=outgoing, incoming=incoming)
+        digest = self.runner.v301_transition_digest(message, outgoing["expected_digest"], incoming["expected_digest"])
+        return record, (fields["epoch"], digest)
+
+    def append(self, previous, head, record, **changes):
+        args = dict(self.args, previous_head=previous, expected_head=head, record=record)
+        args.update(changes)
+        return self.runner.append_v301_authority_transition(self.path, **args)
+
+    def audit(self, head, path=None):
+        return self.runner.audit_v301_authority_journal(path or self.path, **self.args, expected_head=head)
+
+    def test_two_rotations_preserve_historical_signatures_and_revoke_old_keys(self):
+        first, head = self.transition(self.head, self.keys, self.next_keys)
+        self.assertIs(self.append(self.head, head, first), True)
+        second, final = self.transition(head, self.next_keys, self.third_keys)
+        self.assertIs(self.append(head, final, second), True)
+        self.assertEqual(self.audit(final), (*final, self.v296.pins(self.third_keys),
+            tuple(sorted(self.v296.pins(self.keys)+self.v296.pins(self.next_keys)))))
+        self.assertIsNone(self.audit(head))
+        self.assertEqual(self.base.audit(self.base.first), "QUARANTINE")
+
+    def test_retired_keys_cannot_return_and_wrong_outgoing_denied(self):
+        first, head = self.transition(self.head, self.keys, self.next_keys)
+        self.assertIs(self.append(self.head, head, first), True)
+        for old, new in ((self.next_keys, self.keys), (self.keys, self.third_keys)):
+            record, final = self.transition(head, old, new)
+            self.assertIs(self.append(head, final, record), False)
+        self.assertEqual(self.audit(head)[2], self.v296.pins(self.next_keys))
+
+    def test_wrong_predecessor_foreign_anchor_and_bad_signature(self):
+        record, head = self.transition(self.head, self.keys, self.next_keys)
+        wrong, wrong_head = self.transition(self.head, self.keys, self.next_keys, anchor=b"x"*32)
+        self.assertIs(self.append(self.head, wrong_head, wrong), False)
+        self.assertIs(self.append(self.head, head, dict(record, previous=b"x"*32)), False)
+        bad = dict(record, incoming=dict(record["incoming"], signatures=(bytes(64), record["incoming"]["signatures"][1])))
+        self.assertIs(self.append(self.head, head, bad), False)
+        self.assertIs(self.append(self.head, (2, b"x"*32), record), False)
+        self.assertIs(self.append(self.head, head, record), True)
+
+    def test_existing_runtime_roles_cannot_become_custody_authority(self):
+        for keys in (self.base.fixture.keys, self.v296.anchor_keys, self.v296.issue_keys):
+            record, head = self.transition(self.head, self.keys, keys)
+            self.assertIs(self.append(self.head, head, record), False)
+        self.assertEqual(self.audit(self.head)[2], self.base.pins)
+
+    def test_rollback_copy_and_immutable_history(self):
+        import sqlite3
+        from contextlib import closing
+        old = str(Path(self.path).with_name("v301-old.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(old)) as dst:
+                src.backup(dst)
+        record, head = self.transition(self.head, self.keys, self.next_keys)
+        self.assertIs(self.append(self.head, head, record), True)
+        self.assertIsNone(self.audit(head, old))
+        with closing(sqlite3.connect(self.path)) as db:
+            for sql in ("UPDATE custody_authority_history SET evidence=X'00'",
+                        "DELETE FROM custody_authority_history",
+                        "INSERT OR REPLACE INTO custody_authority_history SELECT * FROM custody_authority_history"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(sql)
+            db.rollback()
+            db.execute("DROP TRIGGER custody_authority_history_no_update")
+            db.commit()
+        self.assertIsNone(self.audit(head))
+
+    def test_atomic_postcheck_rollback_and_competing_rotations(self):
+        from concurrent.futures import ThreadPoolExecutor
+        first, head = self.transition(self.head, self.keys, self.next_keys)
+        other, other_head = self.transition(self.head, self.keys, self.third_keys)
+        original = self.runner._v301_audit_locked
+        def fail(*a, **k):
+            state = original(*a, **k)
+            return None if state is not None and state[0] == 2 else state
+        with patch.object(self.runner, "_v301_audit_locked", side_effect=fail):
+            self.assertIs(self.append(self.head, head, first), False)
+        self.assertIsNotNone(self.audit(self.head))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(self.append, self.head, h, rec) for rec, h in ((first, head), (other, other_head))]
+            self.assertEqual(sorted(job.result() for job in jobs), [False, True])
+        self.assertEqual(sum(self.audit(h) is not None for h in (head, other_head)), 1)
+
+    def test_handoff_requires_exact_sealed_v300_tip(self):
+        self.assertIsNone(self.runner.v301_handoff_anchor(self.base.path,
+            **dict(self.handoff, expected_digest=b"x"*32)))
+        with self.base.fixture.fence.default_runtime():
+            self.assertEqual(self.base.consume(self.base.base.head, self.base.fixture.receipt,
+                self.base.first)[0], "QUARANTINE")
+        self.assertIsNone(self.runner.v301_handoff_anchor(self.base.path, **self.handoff))
+        self.assertIsNotNone(self.audit(self.head))
+
+
 if __name__ == "__main__":
     unittest.main()

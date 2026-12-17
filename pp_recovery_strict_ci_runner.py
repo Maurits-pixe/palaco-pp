@@ -10556,6 +10556,10 @@ _V294_FENCE_FUNCTIONS = (
     "migrate_v300_custody_continuity", "snapshot_v300_custody_continuity",
     "audit_v300_custody_continuity", "record_v300_custody_successor",
     "consume_v300_continuity_challenge",
+    "v301_handoff_anchor", "v301_authority_root", "v301_transition_message",
+    "v301_transition_digest", "_v301_encode", "_v301_decode", "_v301_step",
+    "_v301_catalog", "_v301_audit_locked", "initialize_v301_authority_journal",
+    "audit_v301_authority_journal", "append_v301_authority_transition",
 )
 
 
@@ -11704,6 +11708,219 @@ def consume_v300_continuity_challenge(recovery, journal, ledger, **anchors):
     except Exception:
         pass
     return ("DENY", None)
+
+
+
+# v301: independent custody authority handoff register. This prepares and audits
+# rotations; it does not activate the new roster in the v300 runtime writer.
+_V301_SQL = (
+    "CREATE TABLE custody_authority_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE custody_authority_history (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER custody_authority_root_no_update BEFORE UPDATE ON custody_authority_root BEGIN SELECT RAISE(ABORT, 'immutable authority root'); END",
+    "CREATE TRIGGER custody_authority_root_no_delete BEFORE DELETE ON custody_authority_root BEGIN SELECT RAISE(ABORT, 'immutable authority root'); END",
+    "CREATE TRIGGER custody_authority_root_no_replace BEFORE INSERT ON custody_authority_root WHEN EXISTS (SELECT 1 FROM custody_authority_root) BEGIN SELECT RAISE(ABORT, 'immutable authority root'); END",
+    "CREATE TRIGGER custody_authority_history_no_update BEFORE UPDATE ON custody_authority_history BEGIN SELECT RAISE(ABORT, 'immutable authority history'); END",
+    "CREATE TRIGGER custody_authority_history_no_delete BEFORE DELETE ON custody_authority_history BEGIN SELECT RAISE(ABORT, 'immutable authority history'); END",
+    "CREATE TRIGGER custody_authority_history_no_replace BEFORE INSERT ON custody_authority_history WHEN EXISTS (SELECT 1 FROM custody_authority_history WHERE epoch=NEW.epoch) BEGIN SELECT RAISE(ABORT, 'immutable authority history'); END",
+)
+
+
+def v301_handoff_anchor(journal, *, context, custody, root, policy, forbidden,
+                        expected_pins, migration, expected_digest):
+    """Bind a handoff candidate to the exact fully sealed v300 historical tip."""
+    try:
+        if not _v295_bytes(expected_digest):
+            return None
+        state = snapshot_v300_custody_continuity(journal, context=context, custody=custody,
+            root=root, policy=policy, forbidden=forbidden, expected_pins=expected_pins,
+            migration=migration)
+        if state is None or state[1] != expected_digest or state[2] != state[3]:
+            return None
+        binding = _v299_binding(context, custody, root, policy, forbidden, expected_pins)
+        return hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-HANDOFF:v301\x00" +
+            binding + migration + state[0].to_bytes(4, "big") + expected_digest).digest()
+    except Exception:
+        return None
+
+
+def v301_authority_root(anchor, initial_pins, forbidden):
+    if (not _v295_bytes(anchor) or type(initial_pins) is not tuple or len(initial_pins) != 2
+            or not all(_v295_bytes(p) for p in initial_pins) or initial_pins[0] >= initial_pins[1]
+            or type(forbidden) is not tuple or len(forbidden) > 4096
+            or not all(_v295_bytes(p) for p in forbidden)
+            or tuple(sorted(set(forbidden))) != forbidden or set(initial_pins).intersection(forbidden)):
+        raise ValueError("invalid succession root")
+    return hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-ROOT:v301\x00" + anchor +
+        b"".join(initial_pins) + len(forbidden).to_bytes(4, "big") + b"".join(forbidden)).digest()
+
+
+def v301_transition_message(anchor, authority_root, epoch, previous, outgoing, incoming):
+    if (not all(_v295_bytes(v) for v in (anchor, authority_root, previous))
+            or type(epoch) is not int or not 2 <= epoch <= 4096
+            or any(type(p) is not tuple or len(p) != 2 or not all(_v295_bytes(x) for x in p)
+                   or p[0] >= p[1] for p in (outgoing, incoming))
+            or set(outgoing).intersection(incoming)):
+        raise ValueError("invalid custody transition")
+    return (b"PALACO-PP:CUSTODY-AUTHORITY-TRANSITION:v301\x00" + anchor + authority_root +
+        epoch.to_bytes(4, "big") + previous + b"".join(outgoing + incoming))
+
+
+def v301_transition_digest(message, outgoing_digest, incoming_digest):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or not _v295_bytes(outgoing_digest) or not _v295_bytes(incoming_digest)):
+        raise ValueError("invalid transition receipt")
+    return hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-RECEIPT:v301\x00" +
+        hashlib.sha256(message).digest() + outgoing_digest + incoming_digest).digest()
+
+
+def _v301_encode(record):
+    if type(record) is not dict or set(record) != {"epoch", "previous", "outgoing", "incoming"}:
+        raise ValueError("invalid transition fields")
+    result = json.dumps([record["epoch"], record["previous"].hex(),
+        _v297_pack_receipt(record["outgoing"]), _v297_pack_receipt(record["incoming"])],
+        separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(result) > 4096:
+        raise ValueError("transition evidence bounds")
+    return result
+
+
+def _v301_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 4096:
+        raise ValueError("transition evidence bounds")
+    f = json.loads(payload)
+    if type(f) is not list or len(f) != 4:
+        raise ValueError("transition evidence fields")
+    record = dict(epoch=f[0], previous=bytes.fromhex(f[1]),
+        outgoing=_v297_unpack_receipt(f[2]), incoming=_v297_unpack_receipt(f[3]))
+    if _v301_encode(record) != payload:
+        raise ValueError("noncanonical transition")
+    return record
+
+
+def _v301_step(anchor, authority_root, forbidden, state, record):
+    try:
+        epoch, digest, active, retired = state
+        outgoing, incoming = record["outgoing"], record["incoming"]
+        if (record["epoch"] != epoch+1 or record["previous"] != digest
+                or outgoing["pins"] != active):
+            return None
+        message = v301_transition_message(anchor, authority_root, record["epoch"],
+                                           digest, active, incoming["pins"])
+        if (not _v296_verify_authority(message, outgoing, forbidden)
+                or not _v296_verify_authority(message, incoming,
+                    tuple(sorted(set(forbidden).union(active, retired))))):
+            return None
+        next_digest = v301_transition_digest(message, outgoing["expected_digest"],
+                                             incoming["expected_digest"])
+        return (epoch+1, next_digest, incoming["pins"], tuple(sorted(set(retired).union(active))))
+    except Exception:
+        return None
+
+
+def _v301_catalog(db):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V301_SQL]
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 9").fetchall())
+
+
+def _v301_audit_locked(db, anchor, initial_pins, forbidden):
+    authority_root = v301_authority_root(anchor, initial_pins, forbidden)
+    if (not _v301_catalog(db) or db.execute(
+            "SELECT singleton,digest FROM main.custody_authority_root LIMIT 2").fetchall() != [(1, authority_root)]):
+        return None
+    state = (1, authority_root, initial_pins, ())
+    for epoch, payload in db.execute(
+            "SELECT epoch,evidence FROM main.custody_authority_history ORDER BY epoch LIMIT 4096"):
+        record = _v301_decode(payload)
+        if epoch != record["epoch"]:
+            return None
+        state = _v301_step(anchor, authority_root, forbidden, state, record)
+        if state is None:
+            return None
+    return state
+
+
+def initialize_v301_authority_journal(journal, *, anchor, initial_pins, forbidden):
+    """Provision an empty dedicated journal from independently trusted handoff inputs."""
+    try:
+        authority_root = v301_authority_root(anchor, initial_pins, forbidden)
+        if type(journal) is not str or not journal:
+            return False
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or path.stat().st_size != 0:
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V301_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.custody_authority_root VALUES (1,?)", (authority_root,))
+            if _v301_audit_locked(db, anchor, initial_pins, forbidden) != (1, authority_root, initial_pins, ()):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def audit_v301_authority_journal(journal, *, anchor, initial_pins, forbidden, expected_head):
+    """Return exact historical roster and retired pins, never execution authority."""
+    try:
+        if (type(journal) is not str or not journal or not _v286_anchor(expected_head)
+                or expected_head[0] < 1):
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            state = _v301_audit_locked(db, anchor, initial_pins, forbidden)
+            return state if state is not None and state[:2] == expected_head else None
+    except Exception:
+        return None
+
+
+def append_v301_authority_transition(journal, *, anchor, initial_pins, forbidden,
+                                     previous_head, expected_head, record):
+    """Store both signed rosters atomically; reject reuse of any retired pin."""
+    try:
+        if (type(journal) is not str or not journal or not _v286_anchor(previous_head)
+                or not _v286_anchor(expected_head) or previous_head[0] < 1
+                or expected_head[0] != previous_head[0]+1):
+            return False
+        payload = _v301_encode(record)
+        record = _v301_decode(payload)
+        authority_root = v301_authority_root(anchor, initial_pins, forbidden)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            state = _v301_audit_locked(db, anchor, initial_pins, forbidden)
+            if state is None or state[:2] != previous_head:
+                return False
+            new = _v301_step(anchor, authority_root, forbidden, state, record)
+            if new is None or new[:2] != expected_head:
+                return False
+            db.execute("INSERT INTO main.custody_authority_history VALUES (?,?)", (new[0], payload))
+            if _v301_audit_locked(db, anchor, initial_pins, forbidden) != new:
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
