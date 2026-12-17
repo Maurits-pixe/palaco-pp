@@ -21901,5 +21901,135 @@ class HistoricalCustodyAuthorityV301Tests(unittest.TestCase):
         self.assertIsNotNone(self.audit(self.head))
 
 
+
+class AtomicCustodyActivationV302Tests(unittest.TestCase):
+    def setUp(self):
+        self.base = HistoricalCustodyAuthorityV301Tests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.runner = self.base.runner
+        self.path, self.source = self.base.path, self.base.base.path
+        self.args = dict(self.base.args, handoff=self.base.handoff)
+        self.first = self.seal(self.base.head, self.base.anchor, self.base.keys)
+        self.initial = (*self.base.head, self.first["expected_digest"])
+
+    def seal(self, head, previous, keys):
+        msg = self.runner.v302_activation_message(self.base.anchor, self.base.root,
+            head, previous, self.base.v296.pins(keys))
+        return self.base.v296.signed(msg, keys)
+
+    def migrate(self, **changes):
+        args = dict(self.args, expected_head=self.initial, activation=self.first)
+        args.update(changes)
+        return self.runner.migrate_v302_activation_journal(self.path, self.source, **args)
+
+    def prepare(self, prior, old, new):
+        record, head = self.base.transition(prior[:2], old, new)
+        seal = self.seal(head, prior[2], new)
+        return record, seal, (*head, seal["expected_digest"])
+
+    def activate(self, prior, record, seal, head, **changes):
+        args = dict(self.args, previous_head=prior, expected_head=head,
+                    record=record, activation=seal)
+        args.update(changes)
+        return self.runner.activate_v302_authority_transition(self.path, self.source, **args)
+
+    def audit(self, head, path=None):
+        return self.runner.audit_v302_activation_journal(path or self.path, self.source,
+            **self.args, expected_head=head)
+
+    def test_atomic_activation_and_historical_roster_reconciliation(self):
+        self.assertIs(self.migrate(), True)
+        self.assertIs(self.migrate(), False)
+        record, seal, head = self.prepare(self.initial, self.base.keys, self.base.next_keys)
+        self.assertIs(self.base.append(self.initial[:2], head[:2], record), False)
+        self.assertIs(self.activate(self.initial, record, seal, head), True)
+        second, next_seal, final = self.prepare(head, self.base.next_keys, self.base.third_keys)
+        self.assertIs(self.activate(head, second, next_seal, final), True)
+        self.assertEqual(self.audit(final), ((*final[:2], self.base.v296.pins(self.base.third_keys),
+            tuple(sorted(self.base.v296.pins(self.base.keys)+self.base.v296.pins(self.base.next_keys)))), final[2]))
+        self.assertIsNone(self.audit(head))
+
+    def test_wrong_activation_signer_or_predecessor_cannot_commit_rotation(self):
+        self.assertIs(self.migrate(), True)
+        record, seal, head = self.prepare(self.initial, self.base.keys, self.base.next_keys)
+        retired = self.seal(head[:2], self.initial[2], self.base.keys)
+        wrong = self.seal(head[:2], b"x"*32, self.base.next_keys)
+        for bad in (retired, wrong, dict(seal, expected_digest=bytes(32))):
+            self.assertIs(self.activate(self.initial, record, bad, (*head[:2], bad["expected_digest"])), False)
+        self.assertIsNotNone(self.audit(self.initial))
+        self.assertIs(self.activate(self.initial, record, seal, head), True)
+
+    def test_retired_roster_cannot_return(self):
+        self.assertIs(self.migrate(), True)
+        record, seal, head = self.prepare(self.initial, self.base.keys, self.base.next_keys)
+        self.assertIs(self.activate(self.initial, record, seal, head), True)
+        record, seal, final = self.prepare(head, self.base.next_keys, self.base.keys)
+        self.assertIs(self.activate(head, record, seal, final), False)
+        self.assertIsNotNone(self.audit(head))
+
+    def test_postcheck_failure_rolls_back_both_records(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.migrate(), True)
+        record, seal, head = self.prepare(self.initial, self.base.keys, self.base.next_keys)
+        original = self.runner._v302_audit_locked
+        def fail(*a, **k):
+            result = original(*a, **k)
+            return None if result is not None and result[0][0] == 2 else result
+        with patch.object(self.runner, "_v302_audit_locked", side_effect=fail):
+            self.assertIs(self.activate(self.initial, record, seal, head), False)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM custody_authority_history").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM custody_activation_history").fetchone(), (1,))
+        self.assertIsNotNone(self.audit(self.initial))
+
+    def test_rollback_copy_and_activation_catalog_tampering(self):
+        import sqlite3
+        from contextlib import closing
+        self.assertIs(self.migrate(), True)
+        old = str(Path(self.path).with_name("v302-old.sqlite"))
+        with closing(sqlite3.connect(self.path)) as src:
+            with closing(sqlite3.connect(old)) as dst:
+                src.backup(dst)
+        record, seal, head = self.prepare(self.initial, self.base.keys, self.base.next_keys)
+        self.assertIs(self.activate(self.initial, record, seal, head), True)
+        self.assertIsNone(self.audit(head, old))
+        with closing(sqlite3.connect(self.path)) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("DELETE FROM custody_activation_history")
+            db.rollback()
+            db.execute("DROP TRIGGER custody_activation_no_delete")
+            db.commit()
+        self.assertIsNone(self.audit(head))
+
+    def test_source_must_remain_exact_sealed_tip(self):
+        self.assertIs(self.migrate(handoff=dict(self.base.handoff, expected_digest=b"x"*32)), False)
+        self.assertIs(self.migrate(), True)
+        with self.base.base.fixture.fence.default_runtime():
+            self.assertEqual(self.base.base.consume(self.base.base.base.head,
+                self.base.base.fixture.receipt, self.base.base.first)[0], "QUARANTINE")
+        record, seal, head = self.prepare(self.initial, self.base.keys, self.base.next_keys)
+        self.assertIs(self.activate(self.initial, record, seal, head), False)
+        self.assertIsNone(self.audit(self.initial))
+
+    def test_non_genesis_legacy_history_not_silently_migrated(self):
+        record, head = self.base.transition(self.base.head, self.base.keys, self.base.next_keys)
+        self.assertIs(self.base.append(self.base.head, head, record), True)
+        self.assertIs(self.migrate(), False)
+        self.assertIsNotNone(self.base.audit(head))
+
+    def test_competing_activations_commit_at_most_one(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.assertIs(self.migrate(), True)
+        choices = [self.prepare(self.initial, self.base.keys, keys)
+                   for keys in (self.base.next_keys, self.base.third_keys)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(self.activate, self.initial, rec, seal, head)
+                    for rec, seal, head in choices]
+            self.assertEqual(sorted(job.result() for job in jobs), [False, True])
+        self.assertEqual(sum(self.audit(head) is not None for _, _, head in choices), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

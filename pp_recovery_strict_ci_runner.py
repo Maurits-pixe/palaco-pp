@@ -10560,6 +10560,10 @@ _V294_FENCE_FUNCTIONS = (
     "v301_transition_digest", "_v301_encode", "_v301_decode", "_v301_step",
     "_v301_catalog", "_v301_audit_locked", "initialize_v301_authority_journal",
     "audit_v301_authority_journal", "append_v301_authority_transition",
+    "v302_activation_message", "_v302_encode", "_v302_decode", "_v302_verify_activation",
+    "_v302_catalog", "_v302_audit_locked", "_v302_source_locked", "_v302_run",
+    "migrate_v302_activation_journal", "activate_v302_authority_transition",
+    "audit_v302_activation_journal",
 )
 
 
@@ -11921,6 +11925,218 @@ def append_v301_authority_transition(journal, *, anchor, initial_pins, forbidden
             return True
     except Exception:
         return False
+
+
+
+# v302: atomic custody roster activation and activation-seal reconciliation.
+# The historical v300 source is reserved while this dedicated journal changes.
+# This does not grant execution authority or switch the v300 runtime writer.
+_V302_SQL = (
+    "CREATE TABLE custody_activation_history (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER custody_activation_no_update BEFORE UPDATE ON custody_activation_history BEGIN SELECT RAISE(ABORT, 'immutable activation'); END",
+    "CREATE TRIGGER custody_activation_no_delete BEFORE DELETE ON custody_activation_history BEGIN SELECT RAISE(ABORT, 'immutable activation'); END",
+    "CREATE TRIGGER custody_activation_no_replace BEFORE INSERT ON custody_activation_history WHEN EXISTS (SELECT 1 FROM custody_activation_history WHERE epoch=NEW.epoch) BEGIN SELECT RAISE(ABORT, 'immutable activation'); END",
+)
+
+
+def v302_activation_message(anchor, authority_root, authority_head, previous, pins):
+    if (not all(_v295_bytes(x) for x in (anchor, authority_root, previous))
+            or not _v286_anchor(authority_head) or authority_head[0] < 1
+            or not _v295_bytes(authority_head[1])
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid activation")
+    if authority_head[0] == 1 and (previous != anchor or authority_head[1] != authority_root):
+        raise ValueError("invalid initial activation")
+    return (b"PALACO-PP:CUSTODY-AUTHORITY-ACTIVATION:v302\x00" +
+            anchor + authority_root + authority_head[0].to_bytes(4, "big") +
+            authority_head[1] + previous + b"".join(pins))
+
+
+def _v302_encode(seal):
+    payload = json.dumps(_v297_pack_receipt(seal), separators=(",", ":"),
+                         ensure_ascii=True).encode("ascii")
+    if len(payload) > 2048:
+        raise ValueError("activation receipt size")
+    return payload
+
+
+def _v302_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 2048:
+        raise ValueError("activation receipt size")
+    seal = _v297_unpack_receipt(json.loads(payload))
+    if _v302_encode(seal) != payload:
+        raise ValueError("noncanonical activation receipt")
+    return seal
+
+
+def _v302_verify_activation(anchor, root, state, previous, seal, forbidden):
+    try:
+        if seal["pins"] != state[2]:
+            return False
+        message = v302_activation_message(anchor, root, state[:2], previous, state[2])
+        return _v296_verify_authority(message, seal, tuple(sorted(set(forbidden).union(state[3]))))
+    except Exception:
+        return False
+
+
+def _v302_catalog(db):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V301_SQL + _V302_SQL]
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 13").fetchall())
+
+
+def _v302_audit_locked(db, anchor, initial_pins, forbidden):
+    root = v301_authority_root(anchor, initial_pins, forbidden)
+    if (not _v302_catalog(db) or db.execute(
+            "SELECT singleton,digest FROM main.custody_authority_root LIMIT 2").fetchall() != [(1, root)]):
+        return None
+    state = (1, root, initial_pins, ())
+    previous = anchor
+    first = db.execute("SELECT evidence FROM main.custody_activation_history WHERE epoch=1").fetchone()
+    if first is None:
+        return None
+    seal = _v302_decode(first[0])
+    if not _v302_verify_activation(anchor, root, state, previous, seal, forbidden):
+        return None
+    previous = seal["expected_digest"]
+    for epoch, transition, activation in db.execute(
+            "SELECT h.epoch,h.evidence,a.evidence FROM main.custody_authority_history h "
+            "LEFT JOIN main.custody_activation_history a ON h.epoch=a.epoch "
+            "ORDER BY h.epoch LIMIT 4096"):
+        record = _v301_decode(transition)
+        if epoch != record["epoch"]:
+            return None
+        state = _v301_step(anchor, root, forbidden, state, record)
+        if state is None:
+            return None
+        seal = _v302_decode(activation)
+        if not _v302_verify_activation(anchor, root, state, previous, seal, forbidden):
+            return None
+        previous = seal["expected_digest"]
+    if db.execute("SELECT COUNT(*) FROM main.custody_activation_history").fetchone() != (state[0],):
+        return None
+    return (state, previous)
+
+
+def _v302_source_locked(db, handoff, anchor, initial_pins, forbidden):
+    """Reconcile the independently pinned v300 source in a reserved transaction."""
+    try:
+        if type(handoff) is not dict or set(handoff) != {
+                "context", "custody", "root", "policy", "forbidden",
+                "expected_pins", "migration", "expected_digest"}:
+            return False
+        h = dict(handoff)
+        if (h["expected_pins"] != initial_pins
+                or tuple(sorted(set(h["forbidden"]).union(*h["policy"]))) != forbidden
+                or not _v295_bytes(h["expected_digest"])):
+            return False
+        state = _v300_history_locked(db, h["context"], h["custody"], h["root"],
+            h["policy"], h["forbidden"], initial_pins, h["migration"])
+        if state is None or state[1] != h["expected_digest"] or state[2] != state[3]:
+            return False
+        binding = _v299_binding(h["context"], h["custody"], h["root"],
+            h["policy"], h["forbidden"], initial_pins)
+        actual = hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-HANDOFF:v301\x00" +
+            binding + h["migration"] + state[0].to_bytes(4, "big") + h["expected_digest"]).digest()
+        return actual == anchor
+    except Exception:
+        return False
+
+
+def _v302_run(journal, source, *, handoff, anchor, initial_pins, forbidden, operation,
+               previous_head=None, expected_head=None, record=None, activation=None):
+    """Reserve source then activation journal; commit only the target journal."""
+    try:
+        if (operation not in ("migrate", "append", "audit")
+                or any(type(p) is not str or not p for p in (journal, source))
+                or type(handoff) is not dict):
+            return None
+        handoff = dict(handoff)
+        target, origin = Path(journal).resolve(strict=True), Path(source).resolve(strict=True)
+        if not target.is_file() or not origin.is_file() or target.samefile(origin):
+            return None
+        root = v301_authority_root(anchor, initial_pins, forbidden)
+        if (type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v286_anchor(expected_head[:2]) or expected_head[0] < 1
+                or not _v295_bytes(expected_head[2])):
+            return None
+        mode = "?mode=ro" if operation == "audit" else "?mode=rw"
+        with contextlib.ExitStack() as stack:
+            src = stack.enter_context(contextlib.closing(sqlite3.connect(
+                origin.as_uri()+mode, uri=True, timeout=5, isolation_level=None)))
+            src.execute("PRAGMA trusted_schema=OFF")
+            src.execute("BEGIN" if operation == "audit" else "BEGIN IMMEDIATE")
+            if not _v302_source_locked(src, handoff, anchor, initial_pins, forbidden):
+                return None
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(
+                target.as_uri()+mode, uri=True, timeout=5, isolation_level=None)))
+            db.execute("PRAGMA trusted_schema=OFF")
+            if operation != "audit":
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN" if operation == "audit" else "BEGIN IMMEDIATE")
+            if operation == "audit":
+                result = _v302_audit_locked(db, anchor, initial_pins, forbidden)
+                return result if result is not None and (*result[0][:2], result[1]) == expected_head else None
+            payload = _v302_encode(activation)
+            seal = _v302_decode(payload)
+            if operation == "migrate":
+                state = (1, root, initial_pins, ())
+                # Only a genesis v301 journal is eligible; do not invent older activation seals.
+                if _v301_audit_locked(db, anchor, initial_pins, forbidden) != state:
+                    return None
+                if not _v302_verify_activation(anchor, root, state, anchor, seal, forbidden):
+                    return None
+                for sql in _V302_SQL:
+                    db.execute(sql)
+            else:
+                prior = _v302_audit_locked(db, anchor, initial_pins, forbidden)
+                if (prior is None or type(previous_head) is not tuple or len(previous_head) != 3
+                        or (*prior[0][:2], prior[1]) != previous_head):
+                    return None
+                transition = _v301_encode(record)
+                state = _v301_step(anchor, root, forbidden, prior[0], _v301_decode(transition))
+                if state is None or not _v302_verify_activation(
+                        anchor, root, state, prior[1], seal, forbidden):
+                    return None
+                db.execute("INSERT INTO main.custody_authority_history VALUES (?,?)",
+                           (state[0], transition))
+            if (*state[:2], seal["expected_digest"]) != expected_head:
+                return None
+            db.execute("INSERT INTO main.custody_activation_history VALUES (?,?)", (state[0], payload))
+            result = (state, seal["expected_digest"])
+            if _v302_audit_locked(db, anchor, initial_pins, forbidden) != result:
+                return None
+            db.commit()
+            return result
+    except Exception:
+        return None
+
+
+def migrate_v302_activation_journal(journal, source, **anchors):
+    """Install initial signed activation; leave all existing evidence untouched."""
+    try:
+        return _v302_run(journal, source, operation="migrate", **anchors) is not None
+    except Exception:
+        return False
+
+
+def activate_v302_authority_transition(journal, source, **anchors):
+    """Commit rotation and new roster's activation seal together, or neither."""
+    try:
+        return _v302_run(journal, source, operation="append", **anchors) is not None
+    except Exception:
+        return False
+
+
+def audit_v302_activation_journal(journal, source, **anchors):
+    """Return historical active/retired roster only against exact external heads."""
+    try:
+        return _v302_run(journal, source, operation="audit", **anchors)
+    except Exception:
+        return None
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
