@@ -22031,5 +22031,117 @@ class AtomicCustodyActivationV302Tests(unittest.TestCase):
         self.assertEqual(sum(self.audit(head) is not None for _, _, head in choices), 1)
 
 
+
+class IndependentActivationCheckpointV303Tests(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.base = AtomicCustodyActivationV302Tests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.runner, self.authority = self.base.runner, self.base.base
+        self.signer = self.authority.v296
+        self.keys = self.signer.sorted_keys((Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()))
+        self.pins = self.signer.pins(self.keys)
+        self.challenge = hashlib.sha256(b"v303 externally supplied challenge").digest()
+        self.payload = hashlib.sha256(b"v303 synthetic runtime payload").digest()
+        self.assertIs(self.base.migrate(), True)
+
+    def checkpoint(self, head, keys=None):
+        keys = self.keys if keys is None else keys
+        msg = self.runner.v303_checkpoint_message(self.authority.anchor, self.authority.root,
+                                                   head, self.signer.pins(keys))
+        return self.signer.signed(msg, keys)
+
+    def proof(self, head, checkpoint, keys):
+        msg = self.runner.v303_runtime_message(self.authority.anchor, self.authority.root,
+            head, checkpoint["expected_digest"], self.challenge, self.payload, self.signer.pins(keys))
+        return self.signer.signed(msg, keys)
+
+    def verify(self, head, active, checkpoint=None, **changes):
+        checkpoint = self.checkpoint(head) if checkpoint is None else checkpoint
+        proof = self.proof(head, checkpoint, active)
+        args = dict(self.base.args, expected_head=head, checkpoint=checkpoint,
+            checkpoint_pins=self.pins, checkpoint_digest=checkpoint["expected_digest"],
+            challenge=self.challenge, payload_digest=self.payload,
+            runtime_proof=proof, runtime_digest=proof["expected_digest"])
+        args.update(changes)
+        return self.runner.verify_v303_runtime_authority(self.base.path, self.base.source, **args)
+
+    def rotate(self):
+        record, seal, head = self.base.prepare(self.base.initial, self.authority.keys,
+                                               self.authority.next_keys)
+        self.assertIs(self.base.activate(self.base.initial, record, seal, head), True)
+        return head
+
+    def test_exact_checkpoint_and_active_runtime_roster(self):
+        self.assertEqual(self.verify(self.base.initial, self.authority.keys), "QUARANTINE")
+        head = self.rotate()
+        self.assertEqual(self.verify(head, self.authority.next_keys), "QUARANTINE")
+        self.assertEqual(self.verify(head, self.authority.keys), "DENY")
+        self.assertEqual(self.verify(self.base.initial, self.authority.keys), "DENY")
+
+    def test_checkpoint_roles_cannot_overlap_active_retired_or_other_roles(self):
+        head = self.rotate()
+        for keys in (self.authority.keys, self.authority.next_keys,
+                     self.signer.anchor_keys, self.signer.issue_keys):
+            checkpoint = self.checkpoint(head, keys)
+            self.assertEqual(self.verify(head, self.authority.next_keys, checkpoint,
+                checkpoint_pins=self.signer.pins(keys)), "DENY")
+        self.assertEqual(self.verify(head, self.authority.next_keys), "QUARANTINE")
+
+    def test_runtime_challenge_payload_and_checkpoint_are_bound(self):
+        head = self.base.initial
+        for changes in (dict(challenge=b"x"*32), dict(payload_digest=b"y"*32),
+                        dict(runtime_digest=bytes(32)), dict(checkpoint_digest=bytes(32)),
+                        dict(checkpoint_pins=self.authority.base.pins)):
+            self.assertEqual(self.verify(head, self.authority.keys, **changes), "DENY")
+        self.assertEqual(self.verify(head, self.authority.keys), "QUARANTINE")
+
+    def test_signed_same_epoch_split_view_detected(self):
+        head = self.rotate()
+        other = (head[0], b"x"*32, b"y"*32)
+        observed = dict(head=other, receipt=self.checkpoint(other))
+        self.assertEqual(self.verify(head, self.authority.next_keys, observed=observed), "CONFLICT")
+        # This version reports conflicts; it does not persist them.
+        self.assertEqual(self.verify(head, self.authority.next_keys), "QUARANTINE")
+
+    def test_invalid_or_equal_observed_view_does_not_report_conflict(self):
+        head = self.rotate()
+        other = (head[0], b"x"*32, b"y"*32)
+        receipt = self.checkpoint(other)
+        for observed in (dict(head=head, receipt=self.checkpoint(head)),
+                         dict(head=other, receipt=dict(receipt, expected_digest=bytes(32))),
+                         dict(head=other, receipt=self.checkpoint(other, self.authority.keys))):
+            self.assertEqual(self.verify(head, self.authority.next_keys, observed=observed), "DENY")
+
+    def test_stale_source_or_wrong_handoff_denied(self):
+        self.assertEqual(self.verify(self.base.initial, self.authority.keys,
+            handoff=dict(self.authority.handoff, expected_digest=b"x"*32)), "DENY")
+        with self.authority.base.fixture.fence.default_runtime():
+            self.assertEqual(self.authority.base.consume(self.authority.base.base.head,
+                self.authority.base.fixture.receipt, self.authority.base.first)[0], "QUARANTINE")
+        self.assertEqual(self.verify(self.base.initial, self.authority.keys), "DENY")
+
+    def test_verifier_does_not_modify_evidence_or_create_missing_file(self):
+        import sqlite3
+        from contextlib import closing
+        head = self.rotate()
+        with closing(sqlite3.connect(self.base.path)) as db:
+            before = tuple(db.iterdump())
+        self.assertEqual(self.verify(head, self.authority.next_keys), "QUARANTINE")
+        with closing(sqlite3.connect(self.base.path)) as db:
+            self.assertEqual(tuple(db.iterdump()), before)
+        missing = str(Path(self.base.path).with_name("missing-v303.sqlite"))
+        cp = self.checkpoint(head)
+        proof = self.proof(head, cp, self.authority.next_keys)
+        args = dict(self.base.args, expected_head=head, checkpoint=cp,
+            checkpoint_pins=self.pins, checkpoint_digest=cp["expected_digest"],
+            challenge=self.challenge, payload_digest=self.payload,
+            runtime_proof=proof, runtime_digest=proof["expected_digest"])
+        self.assertEqual(self.runner.verify_v303_runtime_authority(
+            missing, self.base.source, **args), "DENY")
+        self.assertFalse(Path(missing).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

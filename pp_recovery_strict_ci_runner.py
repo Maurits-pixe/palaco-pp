@@ -10564,6 +10564,8 @@ _V294_FENCE_FUNCTIONS = (
     "_v302_catalog", "_v302_audit_locked", "_v302_source_locked", "_v302_run",
     "migrate_v302_activation_journal", "activate_v302_authority_transition",
     "audit_v302_activation_journal",
+    "v303_checkpoint_message", "v303_runtime_message", "_v303_checkpoint_valid",
+    "_v303_verify_locked", "verify_v303_runtime_authority",
 )
 
 
@@ -12137,6 +12139,127 @@ def audit_v302_activation_journal(journal, source, **anchors):
         return _v302_run(journal, source, operation="audit", **anchors)
     except Exception:
         return None
+
+
+
+# v303: independently pinned activation checkpoints and active-roster proof.
+# This read-only verifier neither activates an execution capability nor replaces
+# the v300 writer. A trusted caller supplies the latest head and checkpoint.
+def v303_checkpoint_message(anchor, authority_root, head, pins):
+    if (not _v295_bytes(anchor) or not _v295_bytes(authority_root)
+            or type(head) is not tuple or len(head) != 3
+            or not _v286_anchor(head[:2]) or head[0] < 1
+            or not _v295_bytes(head[1]) or not _v295_bytes(head[2])
+            or (head[0] == 1 and head[1] != authority_root)
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid activation checkpoint")
+    return (b"PALACO-PP:INDEPENDENT-ACTIVATION-CHECKPOINT:v303\x00" +
+            anchor + authority_root + head[0].to_bytes(4, "big") +
+            head[1] + head[2] + b"".join(pins))
+
+
+def v303_runtime_message(anchor, authority_root, head, checkpoint_digest, challenge,
+                         payload_digest, pins):
+    if not all(_v295_bytes(v) for v in (checkpoint_digest, challenge, payload_digest)):
+        raise ValueError("invalid runtime evidence")
+    base = v303_checkpoint_message(anchor, authority_root, head, pins)
+    return (b"PALACO-PP:ACTIVE-CUSTODY-RUNTIME-PROOF:v303\x00" +
+            hashlib.sha256(base).digest() + checkpoint_digest + challenge + payload_digest)
+
+
+def _v303_checkpoint_valid(anchor, root, head, checkpoint, expected_pins,
+                            expected_digest, forbidden):
+    try:
+        if (type(checkpoint) is not dict or not _v295_bytes(expected_digest)
+                or checkpoint.get("pins") != expected_pins
+                or checkpoint.get("expected_digest") != expected_digest):
+            return False
+        return _v296_verify_authority(v303_checkpoint_message(anchor, root, head,
+            expected_pins), checkpoint, forbidden)
+    except Exception:
+        return False
+
+
+def _v303_verify_locked(db, anchor, initial_pins, forbidden, expected_head,
+                         checkpoint, checkpoint_pins, checkpoint_digest,
+                         challenge, payload_digest, runtime_proof, runtime_digest,
+                         observed):
+    result = _v302_audit_locked(db, anchor, initial_pins, forbidden)
+    if result is None:
+        return "DENY"
+    state, activation = result
+    head = (*state[:2], activation)
+    if head != expected_head:
+        return "DENY"
+    root = v301_authority_root(anchor, initial_pins, forbidden)
+    prohibited = tuple(sorted(set(forbidden).union(state[2], state[3])))
+    if not _v303_checkpoint_valid(anchor, root, head, checkpoint, checkpoint_pins,
+                                  checkpoint_digest, prohibited):
+        return "DENY"
+    # A second valid witness statement for the same epoch and a different
+    # authority or activation digest is evidence of equivocation, not recovery.
+    if observed is not None:
+        if type(observed) is not dict or set(observed) != {"head", "receipt"}:
+            return "DENY"
+        other, receipt = observed["head"], observed["receipt"]
+        if (type(other) is not tuple or len(other) != 3 or other[0] != head[0]
+                or other == head or type(receipt) is not dict
+                or not _v303_checkpoint_valid(anchor, root, other, receipt,
+                    checkpoint_pins, receipt.get("expected_digest"), prohibited)):
+            return "DENY"
+        return "CONFLICT"
+    if (type(runtime_proof) is not dict or not _v295_bytes(runtime_digest)
+            or runtime_proof.get("pins") != state[2]
+            or runtime_proof.get("expected_digest") != runtime_digest):
+        return "DENY"
+    message = v303_runtime_message(anchor, root, head, checkpoint_digest, challenge,
+                                   payload_digest, state[2])
+    if not _v296_verify_authority(message, runtime_proof,
+            tuple(sorted(set(forbidden).union(state[3], checkpoint_pins)))):
+        return "DENY"
+    return "QUARANTINE"
+
+
+def verify_v303_runtime_authority(journal, source, *, handoff, anchor, initial_pins,
+        forbidden, expected_head, checkpoint, checkpoint_pins, checkpoint_digest,
+        challenge, payload_digest, runtime_proof, runtime_digest, observed=None):
+    """Reconcile the exact source, activation history and fresh caller-pinned proof.
+
+    CONFLICT is a read-only finding, not a durable freeze. The caller must
+    independently obtain current anchors and challenges. No replay consumption.
+    """
+    try:
+        if (any(type(p) is not str or not p for p in (journal, source))
+                or type(handoff) is not dict
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or type(checkpoint) is not dict or type(runtime_proof) is not dict):
+            return "DENY"
+        handoff, checkpoint, runtime_proof = dict(handoff), dict(checkpoint), dict(runtime_proof)
+        if observed is not None:
+            if type(observed) is not dict or type(observed.get("receipt")) is not dict:
+                return "DENY"
+            observed = dict(observed, receipt=dict(observed["receipt"]))
+        target, origin = Path(journal).resolve(strict=True), Path(source).resolve(strict=True)
+        if not target.is_file() or not origin.is_file() or target.samefile(origin):
+            return "DENY"
+        # Reserve both databases in the v302 lock order. No rows are written.
+        with contextlib.ExitStack() as stack:
+            src = stack.enter_context(contextlib.closing(sqlite3.connect(
+                origin.as_uri()+"?mode=rw", uri=True, timeout=5, isolation_level=None)))
+            src.execute("PRAGMA trusted_schema=OFF")
+            src.execute("BEGIN IMMEDIATE")
+            if not _v302_source_locked(src, handoff, anchor, initial_pins, forbidden):
+                return "DENY"
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(
+                target.as_uri()+"?mode=rw", uri=True, timeout=5, isolation_level=None)))
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            return _v303_verify_locked(db, anchor, initial_pins, forbidden, expected_head,
+                checkpoint, checkpoint_pins, checkpoint_digest, challenge, payload_digest,
+                runtime_proof, runtime_digest, observed)
+    except Exception:
+        return "DENY"
 
 
 # v261: install signed replacement guards and preserve the original signed catalog.
