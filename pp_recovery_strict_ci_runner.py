@@ -5893,6 +5893,6578 @@ def verify_v258_septuple_lineage_snapshot(
     except Exception:
         return False
 
+# v262: independently authenticate the protected catalog and all eight receipts.
+def _v262_schema_locked(connection, historical_schema_digest, protected_schema_digest, registry_id):
+    from pp_v260_receipt_protection import REPLACEMENT_GUARD_SQL
+    catalog = _v261_storage_schema_manifest(connection)
+    if verify_external_integrity_evidence(catalog, protected_schema_digest, max_bytes=65536) is not True:
+        return False
+    manifest = json.loads(catalog)
+    additions = {sql.split()[2]: sql for sql in REPLACEMENT_GUARD_SQL + _V261_PROTECTION_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in manifest["objects"]:
+        if name in additions:
+            expected_kind = "table" if name == "pp_protection_receipt_v261" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                return False
+            seen.add(name)
+        else:
+            historical.append([kind, name, table, sql])
+    if seen != set(additions) or not 1 <= len(historical) <= 41:
+        return False
+    original = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": historical},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                          allow_nan=False).encode("ascii")
+    if verify_external_integrity_evidence(original, historical_schema_digest, max_bytes=65536) is not True:
+        return False
+    expected = {sql.split()[2]: sql for sql in _V254_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' "
+        "OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*' OR name GLOB 'pp_v254_*')").fetchall()
+    return (dict(rows) == expected
+            and connection.execute(
+                "SELECT registry_id FROM main.pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM main.pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+def _v262_protection_receipt_locked(connection, registry_id, generation, digest,
+                                    historical_schema_digest, protected_schema_digest,
+                                    generations, governance_pins):
+    from pp_v260_receipt_protection import succession_message, verify_signed_receipt_protection
+    rows = _v261_receipt_rows_locked(connection)
+    protocols = (227, 232, 236, 240, 244, 250, 256)
+    if type(generations) is not tuple or len(generations) != 7:
+        return None
+    lineage = tuple((g, _v261_receipt_row_digest(p, row))
+                    for p, g, row in zip(protocols, generations, rows))
+    args = (registry_id, generation, digest, historical_schema_digest,
+            protected_schema_digest, lineage, governance_pins)
+    stored = connection.execute("SELECT * FROM main.pp_protection_receipt_v261 LIMIT 2").fetchall()
+    if len(stored) != 1 or len(stored[0]) != 6:
+        return None
+    row = stored[0]
+    if row[0] != 1 or row[1] != succession_message(*args):
+        return None
+    if verify_signed_receipt_protection(*args, tuple(row[2:4]), tuple(row[4:6])) is not True:
+        return None
+    return row
+
+
+def _v263_verify_locked(
+    connection, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes
+) -> bool:
+    if _v262_schema_locked(connection, expected_schema_digest, protected_schema_digest, expected_registry_id) is not True:
+        return False
+    return _v267_history_locked(connection, initial_registry=initial_registry, initial_digest=initial_digest, initial_generation=initial_generation, final_generation=final_generation, final_digest=final_digest, expected_registry_id=expected_registry_id, governance_pins=governance_pins, expected_schema_digest=expected_schema_digest, succession_schema_digest=succession_schema_digest, fence_schema_digest=fence_schema_digest, epoch_schema_digest=epoch_schema_digest, receipt_schema_digest=receipt_schema_digest, previous_schema_digest=previous_schema_digest, migration_generation=migration_generation, migration_digest=migration_digest, epoch_generation=epoch_generation, epoch_digest=epoch_digest, fence_generation=fence_generation, fence_digest=fence_digest, succession_generation=succession_generation, succession_digest=succession_digest, fifth_generation=fifth_generation, fifth_digest=fifth_digest, fifth_schema_digest=fifth_schema_digest, sixth_generation=sixth_generation, sixth_digest=sixth_digest, fifth_receipt_digest=fifth_receipt_digest, sixth_schema_digest=sixth_schema_digest, sixth_receipt_digest=sixth_receipt_digest, seventh_generation=seventh_generation, seventh_digest=seventh_digest, protected_schema_digest=protected_schema_digest, protection_generation=protection_generation, protection_digest=protection_digest)
+
+
+def verify_v262_octuple_lineage_snapshot(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes
+) -> bool:
+    """Read-only authenticated snapshot; never grants authorization."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v263_verify_locked(connection, initial_registry=initial_registry, initial_digest=initial_digest, initial_generation=initial_generation, final_generation=final_generation, final_digest=final_digest, expected_registry_id=expected_registry_id, governance_pins=governance_pins, expected_schema_digest=expected_schema_digest, succession_schema_digest=succession_schema_digest, fence_schema_digest=fence_schema_digest, epoch_schema_digest=epoch_schema_digest, receipt_schema_digest=receipt_schema_digest, previous_schema_digest=previous_schema_digest, migration_generation=migration_generation, migration_digest=migration_digest, epoch_generation=epoch_generation, epoch_digest=epoch_digest, fence_generation=fence_generation, fence_digest=fence_digest, succession_generation=succession_generation, succession_digest=succession_digest, fifth_generation=fifth_generation, fifth_digest=fifth_digest, fifth_schema_digest=fifth_schema_digest, sixth_generation=sixth_generation, sixth_digest=sixth_digest, fifth_receipt_digest=fifth_receipt_digest, sixth_schema_digest=sixth_schema_digest, sixth_receipt_digest=sixth_receipt_digest, seventh_generation=seventh_generation, seventh_digest=seventh_digest, protected_schema_digest=protected_schema_digest, protection_generation=protection_generation, protection_digest=protection_digest)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+def advance_v263_octuple_lineage_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes
+) -> bool:
+    """Atomic synthetic checkpoint update; never authorizes issuance."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            if _v263_verify_locked(connection, final_generation=previous_generation,
+                                   final_digest=previous_digest, **anchors) is not True:
+                return False
+            before = _v263_all_receipt_rows_locked(connection)
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v263_verify_locked(connection, final_generation=successor_generation,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if _v263_all_receipt_rows_locked(connection) != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def _v263_all_receipt_rows_locked(connection):
+    rows = connection.execute("SELECT * FROM main.pp_protection_receipt_v261 LIMIT 2").fetchall()
+    if len(rows) != 1:
+        raise ValueError("protection receipt cardinality")
+    return _v261_receipt_rows_locked(connection) + (rows[0],)
+
+
+# v264: independently provisioned witness floor; no authorization.
+def v264_witness_message(registry_id, generation, digest, protected_schema_digest,
+                         receipt_digests, witness_pins):
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or type(generation) is not int or not 1 <= generation <= 2**63 - 1
+            or type(receipt_digests) is not tuple or len(receipt_digests) != 8
+            or type(witness_pins) is not tuple or len(witness_pins) != 2):
+        raise ValueError("invalid witness context")
+    values = (digest, protected_schema_digest) + receipt_digests + witness_pins
+    if any(type(value) is not bytes or len(value) != 32 for value in values):
+        raise ValueError("invalid witness digest")
+    if witness_pins[0] >= witness_pins[1]:
+        raise ValueError("noncanonical or duplicate witness pins")
+    return b"PALACO-PP:EXTERNAL-CHECKPOINT:v264\x00" + json.dumps(
+        [registry_id, generation, digest.hex(), protected_schema_digest.hex(),
+         [value.hex() for value in receipt_digests],
+         [value.hex() for value in witness_pins]],
+        ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _v265_witness_locked(
+        connection, initial_registry: bytes, initial_digest: bytes, *,
+        witness_generation: int, witness_digest: bytes,
+        minimum_generation: int, minimum_digest: bytes,
+        witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple,
+        **anchors) -> bool:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(minimum_generation) is not int or type(witness_generation) is not int
+                or type(anchors["initial_generation"]) is not int
+                or type(anchors["final_generation"]) is not int
+                or not anchors["initial_generation"] <= minimum_generation <= witness_generation <= anchors["final_generation"]
+                or type(minimum_digest) is not bytes or len(minimum_digest) != 32):
+            return False
+        for items, size in ((witness_keys, 32), (witness_signatures, 64),
+                            (expected_witness_pins, 32)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        if expected_witness_pins[0] >= expected_witness_pins[1]:
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in witness_keys) != expected_witness_pins:
+            return False
+        if set(expected_witness_pins).intersection(anchors["governance_pins"]):
+            return False
+        if _v263_verify_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        registry_id = anchors["expected_registry_id"]
+        for generation, digest in ((minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(
+                    connection, registry_id, anchors["initial_generation"],
+                    initial_digest, generation, digest) is not True:
+                return False
+        if witness_generation < anchors["protection_generation"]:
+            return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        protocols = (227, 232, 236, 240, 244, 250, 256, 261)
+        receipt_digests = tuple(_v261_receipt_row_digest(p, row)
+                                for p, row in zip(protocols, rows))
+        message = v264_witness_message(
+            registry_id, witness_generation, witness_digest,
+            anchors["protected_schema_digest"], receipt_digests, expected_witness_pins)
+        for key, signature in zip(witness_keys, witness_signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v264_external_checkpoint_snapshot(
+        database: str, initial_registry: bytes, initial_digest: bytes, *,
+        witness_generation: int, witness_digest: bytes,
+        minimum_generation: int, minimum_digest: bytes,
+        witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple,
+        **anchors) -> bool:
+    """Verify a caller-provisioned signed floor on one read-only SQLite snapshot.
+
+    The caller must independently retain the minimum checkpoint and witness pins.
+    This is not a trusted clock, witness publication service, or authorization gate.
+    """
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v265_witness_locked(connection, initial_registry, initial_digest,
+                witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, expected_witness_pins=expected_witness_pins, **anchors)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def advance_v265_witness_bound_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes,
+    witness_generation: int, witness_digest: bytes,
+    minimum_generation: int, minimum_digest: bytes,
+    witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple
+) -> bool:
+    """Atomic synthetic update with independently provisioned witness floor."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            witness = dict(witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, expected_witness_pins=expected_witness_pins)
+            if _v265_witness_locked(connection, final_generation=previous_generation,
+                                     **witness,
+                                   final_digest=previous_digest, **anchors) is not True:
+                return False
+            before = _v263_all_receipt_rows_locked(connection)
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v265_witness_locked(connection, final_generation=successor_generation,
+                                     **witness,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if _v263_all_receipt_rows_locked(connection) != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+# v266: additive, signed storage fence. Legacy catalog hashes are not rewritten.
+_V266_ENFORCEMENT_SQL = (
+    "CREATE TABLE pp_witness_receipt_v266 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_witness_v266_no_update BEFORE UPDATE ON pp_witness_receipt_v266 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_witness_v266_no_delete BEFORE DELETE ON pp_witness_receipt_v266 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_witness_v266_no_replace BEFORE INSERT ON pp_witness_receipt_v266 WHEN EXISTS (SELECT 1 FROM pp_witness_receipt_v266) BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+) + tuple(
+    "CREATE TRIGGER pp_witness_v266_" + label + "_" + operation.lower()
+    + " BEFORE " + operation + " ON " + table
+    + " WHEN pp_v266_writer() IS NOT 1 BEGIN SELECT RAISE(ABORT, 'witness writer required'); END"
+    for label, table in (("checkpoint", "pp_governance_checkpoint_v218"),
+                         ("journal", "pp_governance_journal_v219"))
+    for operation in ("INSERT", "UPDATE", "DELETE")
+)
+
+
+def _v266_catalog_locked(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 63").fetchall()
+    if not 1 <= len(rows) <= 62:
+        raise ValueError("catalog cardinality")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("catalog object")
+    def encode(objects):
+        result = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": objects},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                            allow_nan=False).encode("ascii")
+        if len(result) > 65536:
+            raise ValueError("catalog size")
+        return result
+    additions = {sql.split()[2]: sql for sql in _V266_ENFORCEMENT_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in rows:
+        if name in additions:
+            expected_kind = "table" if name == "pp_witness_receipt_v266" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                raise ValueError("enforcement definition")
+            seen.add(name)
+        else:
+            historical.append((kind, name, table, sql))
+    if seen != set(additions) or not 1 <= len(historical) <= 52:
+        raise ValueError("enforcement cardinality")
+    return encode(historical), encode(rows)
+
+
+def v266_enforcement_message(witness_message, previous_catalog_digest,
+                             successor_catalog_digest, governance_pins):
+    if (type(witness_message) is not bytes or not 1 <= len(witness_message) <= 8192
+            or type(governance_pins) is not tuple or len(governance_pins) != 2):
+        raise ValueError("enforcement context")
+    values = (previous_catalog_digest, successor_catalog_digest) + governance_pins
+    if any(type(value) is not bytes or len(value) != 32 for value in values):
+        raise ValueError("enforcement digest")
+    if governance_pins[0] >= governance_pins[1] or previous_catalog_digest == successor_catalog_digest:
+        raise ValueError("enforcement pins or catalog")
+    return b"PALACO-PP:WITNESS-ENFORCEMENT:v266\x00" + json.dumps(
+        [hashlib.sha256(witness_message).hexdigest(),
+         [value.hex() for value in values]], separators=(",", ":")).encode("ascii")
+
+
+def install_v266_witness_enforcement(database, initial_registry, initial_digest, *,
+                                      successor_catalog_digest, enforcement_keys,
+                                      enforcement_signatures, witness_generation,
+                                      witness_digest, minimum_generation, minimum_digest,
+                                      witness_keys, witness_signatures, expected_witness_pins,
+                                      **anchors):
+    """Signed, atomic draft migration; intentionally freezes all legacy writers."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((enforcement_keys, 32), (enforcement_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        pins = tuple(sorted(anchors["governance_pins"]))
+        if tuple(hashlib.sha256(key).digest() for key in enforcement_keys) != pins:
+            return False
+        # The migration itself must be witnessed at the exact current head.
+        if witness_generation != anchors["final_generation"] or witness_digest != anchors["final_digest"]:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v265_witness_locked(connection, initial_registry, initial_digest,
+                    witness_generation=witness_generation, witness_digest=witness_digest,
+                    minimum_generation=minimum_generation, minimum_digest=minimum_digest,
+                    witness_keys=witness_keys, witness_signatures=witness_signatures,
+                    expected_witness_pins=expected_witness_pins, **anchors) is not True:
+                return False
+            before = _v263_all_receipt_rows_locked(connection)
+            previous_catalog = _v261_storage_schema_manifest(connection)
+            protocols = (227, 232, 236, 240, 244, 250, 256, 261)
+            row_digests = tuple(_v261_receipt_row_digest(p, row)
+                                for p, row in zip(protocols, before))
+            witness_message = v264_witness_message(
+                anchors["expected_registry_id"], witness_generation, witness_digest,
+                anchors["protected_schema_digest"], row_digests, expected_witness_pins)
+            message = v266_enforcement_message(
+                witness_message, anchors["protected_schema_digest"],
+                successor_catalog_digest, pins)
+            for key, signature in zip(enforcement_keys, enforcement_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            for sql in _V266_ENFORCEMENT_SQL:
+                connection.execute(sql)
+            receipt = (1, message, *enforcement_keys, *enforcement_signatures)
+            connection.execute("INSERT INTO main.pp_witness_receipt_v266 VALUES (?,?,?,?,?,?)", receipt)
+            historical, current = _v266_catalog_locked(connection)
+            if historical != previous_catalog or verify_external_integrity_evidence(
+                    current, successor_catalog_digest, max_bytes=65536) is not True:
+                return False
+            if _v263_all_receipt_rows_locked(connection) != before:
+                return False
+            if connection.execute("SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall() != [receipt]:
+                return False
+            if _v222_audit_locked(connection, anchors["expected_registry_id"], initial_registry,
+                    initial_digest, anchors["initial_generation"], anchors["final_generation"],
+                    anchors["final_digest"], anchors["governance_pins"]) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+# v267: read-only reconstruction of the pre-enforcement catalog.
+def _v267_historical_schema_locked(connection, catalog, historical_schema_digest, protected_schema_digest, registry_id):
+    from pp_v260_receipt_protection import REPLACEMENT_GUARD_SQL
+    if verify_external_integrity_evidence(catalog, protected_schema_digest, max_bytes=65536) is not True:
+        return False
+    manifest = json.loads(catalog)
+    additions = {sql.split()[2]: sql for sql in REPLACEMENT_GUARD_SQL + _V261_PROTECTION_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in manifest["objects"]:
+        if name in additions:
+            expected_kind = "table" if name == "pp_protection_receipt_v261" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                return False
+            seen.add(name)
+        else:
+            historical.append([kind, name, table, sql])
+    if seen != set(additions) or not 1 <= len(historical) <= 41:
+        return False
+    original = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": historical},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                          allow_nan=False).encode("ascii")
+    if verify_external_integrity_evidence(original, historical_schema_digest, max_bytes=65536) is not True:
+        return False
+    expected = {sql.split()[2]: sql for sql in _V254_FENCE_SQL}
+    rows = connection.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+        "AND (name GLOB 'pp_v222_*' OR name GLOB 'pp_v225_*' "
+        "OR name GLOB 'pp_v230_*' OR name GLOB 'pp_v234_*' OR name GLOB 'pp_v238_*' "
+        "OR name GLOB 'pp_v242_*' OR name GLOB 'pp_v248_*' OR name GLOB 'pp_v254_*')").fetchall()
+    return (dict(rows) == expected
+            and connection.execute(
+                "SELECT registry_id FROM main.pp_governance_checkpoint_v218 LIMIT 2"
+                ).fetchall() == [(registry_id,)]
+            and connection.execute(
+                "SELECT 1 FROM main.pp_governance_journal_v219 WHERE registry_id<>? LIMIT 1",
+                (registry_id,)).fetchone() is None)
+
+
+
+def _v267_history_locked(
+    connection, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes
+) -> bool:
+    if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                          initial_digest, initial_generation, final_generation,
+                          final_digest, governance_pins) is not True:
+        return False
+    if _v228_receipt_locked(
+            connection, previous_schema_digest, receipt_schema_digest,
+            initial_digest=initial_digest, initial_generation=initial_generation,
+            expected_generation=final_generation, expected_registry_id=expected_registry_id,
+            governance_pins=governance_pins,
+            migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+        return False
+    if _v232_epoch_receipt_locked(
+            connection, receipt_schema_digest, epoch_schema_digest,
+            initial_generation=initial_generation, initial_digest=initial_digest,
+            final_generation=final_generation, registry_id=expected_registry_id,
+            governance_pins=governance_pins,
+            migration_generation=migration_generation, migration_digest=migration_digest,
+            epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+        return False
+    if _v236_fence_receipt_locked(
+            connection, epoch_schema_digest, fence_schema_digest,
+            initial_generation=initial_generation, initial_digest=initial_digest,
+            final_generation=final_generation, registry_id=expected_registry_id,
+            governance_pins=governance_pins, migration_generation=migration_generation,
+            migration_digest=migration_digest, epoch_generation=epoch_generation,
+            epoch_digest=epoch_digest, fence_generation=fence_generation,
+            fence_digest=fence_digest) is not True:
+        return False
+    if _v240_succession_receipt_locked(
+            connection, fence_schema_digest, succession_schema_digest,
+            initial_generation=initial_generation, initial_digest=initial_digest,
+            final_generation=final_generation, registry_id=expected_registry_id,
+            governance_pins=governance_pins, migration_generation=migration_generation,
+            migration_digest=migration_digest, epoch_generation=epoch_generation,
+            epoch_digest=epoch_digest, fence_generation=fence_generation,
+            fence_digest=fence_digest, succession_generation=succession_generation,
+            succession_digest=succession_digest) is not True:
+        return False
+    if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+        return False
+    if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+        return False
+    fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+        fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+        fifth_schema_digest=fifth_schema_digest,
+        lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                 (fence_generation, fence_digest), (succession_generation, succession_digest)),
+        governance_pins=governance_pins)
+    fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+    if fifth_before is None:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, fifth_generation, fifth_digest) is not True:
+        return False
+    sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                  fifth_schema_digest, sixth_schema_digest,
+                  fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                  governance_pins)
+    sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                            fifth_receipt_digest)
+    if sixth_before is None:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, sixth_generation, sixth_digest) is not True:
+        return False
+
+    if type(seventh_generation) is not int or not sixth_generation <= seventh_generation <= final_generation:
+        return False
+    if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, seventh_generation, seventh_digest) is not True:
+        return False
+    seventh_args = (expected_registry_id, seventh_generation, seventh_digest,
+                    sixth_schema_digest, expected_schema_digest,
+                    fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),
+                                           (sixth_generation, sixth_receipt_digest)),
+                    governance_pins)
+    if _v258_seventh_receipt_locked(connection, seventh_args) is None:
+        return False
+
+    if type(protection_generation) is not int or not seventh_generation <= protection_generation <= final_generation:
+        return False
+    if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                         initial_digest, protection_generation, protection_digest) is not True:
+        return False
+    if _v262_protection_receipt_locked(
+            connection, expected_registry_id, protection_generation, protection_digest,
+            expected_schema_digest, protected_schema_digest,
+            (migration_generation, epoch_generation, fence_generation, succession_generation,
+             fifth_generation, sixth_generation, seventh_generation), governance_pins) is None:
+        return False
+    return True
+
+
+
+def _v267_nonuple_locked(connection, initial_registry, initial_digest, *,
+                         successor_catalog_digest, enforcement_generation,
+                         enforcement_digest, enforcement_witness_keys,
+                         enforcement_witness_signatures, expected_witness_pins,
+                         minimum_generation, minimum_digest, witness_generation,
+                         witness_digest, witness_keys, witness_signatures, **anchors):
+    """Authenticate all nine receipts and independent historical/current witness evidence."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        historical, current = _v266_catalog_locked(connection)
+        if verify_external_integrity_evidence(current, successor_catalog_digest,
+                                              max_bytes=65536) is not True:
+            return False
+        if _v267_historical_schema_locked(connection, historical,
+                anchors["expected_schema_digest"], anchors["protected_schema_digest"],
+                anchors["expected_registry_id"]) is not True:
+            return False
+        if _v267_history_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        if any(type(g) is not int for g in (enforcement_generation, minimum_generation,
+                                           witness_generation, anchors["final_generation"])):
+            return False
+        if not (anchors["protection_generation"] <= enforcement_generation <= witness_generation
+                <= anchors["final_generation"] and
+                anchors["initial_generation"] <= minimum_generation <= witness_generation):
+            return False
+        if type(expected_witness_pins) is not tuple or len(expected_witness_pins) != 2:
+            return False
+        if any(type(pin) is not bytes or len(pin) != 32 for pin in expected_witness_pins):
+            return False
+        if expected_witness_pins[0] >= expected_witness_pins[1]:
+            return False
+        governance_pins = tuple(sorted(anchors["governance_pins"]))
+        if set(expected_witness_pins).intersection(governance_pins):
+            return False
+        registry = anchors["expected_registry_id"]
+        for generation, digest in ((enforcement_generation, enforcement_digest),
+                                   (minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, generation, digest) is not True:
+                return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        def verify_witness(generation, digest, keys, signatures):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("witness shape")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_witness_pins:
+                raise ValueError("witness pins")
+            message = v264_witness_message(registry, generation, digest,
+                        anchors["protected_schema_digest"], hashes, expected_witness_pins)
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return message
+        historical_witness = verify_witness(enforcement_generation, enforcement_digest,
+                                            enforcement_witness_keys, enforcement_witness_signatures)
+        verify_witness(witness_generation, witness_digest, witness_keys, witness_signatures)
+        expected = v266_enforcement_message(historical_witness,
+                    anchors["protected_schema_digest"], successor_catalog_digest, governance_pins)
+        stored = connection.execute(
+            "SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall()
+        if len(stored) != 1 or len(stored[0]) != 6:
+            return False
+        row = stored[0]
+        if row[0] != 1 or row[1] != expected:
+            return False
+        keys, signatures = row[2:4], row[4:6]
+        if any(type(k) is not bytes or len(k) != 32 for k in keys):
+            return False
+        if any(type(sig) is not bytes or len(sig) != 64 for sig in signatures):
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in keys) != governance_pins:
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, expected)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v267_nonuple_lineage_snapshot(database, initial_registry, initial_digest, **anchors):
+    """Independent read-only snapshot; caller retains historical witness evidence and floor."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v267_nonuple_locked(connection, initial_registry, initial_digest, **anchors) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v268: immutable nine-receipt snapshot, including the signed storage transition.
+def _v268_all_receipt_rows_locked(connection):
+    rows = connection.execute(
+        "SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall()
+    if len(rows) != 1 or len(rows[0]) != 6:
+        raise ValueError("enforcement receipt cardinality")
+    return _v263_all_receipt_rows_locked(connection) + (rows[0],)
+
+
+def advance_v268_nonuple_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes,
+    witness_generation: int, witness_digest: bytes,
+    minimum_generation: int, minimum_digest: bytes,
+    witness_keys: tuple, witness_signatures: tuple, expected_witness_pins: tuple,
+    successor_catalog_digest: bytes, enforcement_generation: int, enforcement_digest: bytes,
+    enforcement_witness_keys: tuple, enforcement_witness_signatures: tuple
+) -> bool:
+    """Atomic nine-receipt synthetic update; never authorizes issuance."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            witness = dict(witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, expected_witness_pins=expected_witness_pins,
+                successor_catalog_digest=successor_catalog_digest,
+                enforcement_generation=enforcement_generation, enforcement_digest=enforcement_digest,
+                enforcement_witness_keys=enforcement_witness_keys,
+                enforcement_witness_signatures=enforcement_witness_signatures)
+            if _v267_nonuple_locked(connection, final_generation=previous_generation,
+                                     **witness,
+                                   final_digest=previous_digest, **anchors) is not True:
+                return False
+            before = _v268_all_receipt_rows_locked(connection)
+            # Only expose capabilities after all nine receipts and witness evidence pass.
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            connection.create_function("pp_v266_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v267_nonuple_locked(connection, final_generation=successor_generation,
+                                     **witness,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if _v268_all_receipt_rows_locked(connection) != before:
+                return False
+            connection.create_function("pp_v266_writer", 0, None)
+            connection.create_function("pp_v254_writer", 0, None)
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+# v269: externally anchored witness succession, independent of storage mutation.
+def v269_witness_roster_digest(epoch, pins, previous_digest):
+    if (type(epoch) is not int or not 1 <= epoch <= 2**63 - 1
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(pin) is not bytes or len(pin) != 32 for pin in pins)
+            or pins[0] >= pins[1]
+            or type(previous_digest) is not bytes or len(previous_digest) != 32):
+        raise ValueError("invalid witness roster")
+    return hashlib.sha256(b"PALACO-PP:WITNESS-ROSTER:v269\x00" + json.dumps(
+        [epoch, [pin.hex() for pin in pins], previous_digest.hex()],
+        separators=(",", ":")).encode("ascii")).digest()
+
+
+def v269_witness_succession_message(registry_id, previous_epoch, previous_digest,
+                                    successor_digest, effective_generation,
+                                    effective_digest):
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or type(previous_epoch) is not int or not 1 <= previous_epoch < 2**63 - 1
+            or type(effective_generation) is not int or not 1 <= effective_generation <= 2**63 - 1
+            or any(type(value) is not bytes or len(value) != 32 for value in
+                   (previous_digest, successor_digest, effective_digest))):
+        raise ValueError("invalid succession context")
+    return b"PALACO-PP:WITNESS-SUCCESSION:v269\x00" + json.dumps(
+        [registry_id, previous_epoch, previous_digest.hex(), successor_digest.hex(),
+         effective_generation, effective_digest.hex()], ensure_ascii=True,
+        separators=(",", ":")).encode("ascii")
+
+
+def verify_v269_witness_succession(*, registry_id, initial_epoch, initial_pins,
+                                   expected_initial_roster_digest, transitions,
+                                   governance_pins, minimum_epoch,
+                                   minimum_roster_digest, expected_final_epoch,
+                                   expected_final_roster_digest):
+    """Offline roster verification; returns immutable epoch history or None.
+
+    Root, minimum and final roster digests are independent caller anchors.
+    Transition activation checkpoints still require authenticated ledger binding.
+    Each transition requires both outgoing and both incoming signatures.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+                or type(transitions) is not tuple or len(transitions) > 1024
+                or type(governance_pins) is not tuple or len(governance_pins) != 2
+                or any(type(pin) is not bytes or len(pin) != 32 for pin in governance_pins)
+                or len(set(governance_pins)) != 2
+                or any(type(epoch) is not int for epoch in
+                       (initial_epoch, minimum_epoch, expected_final_epoch))
+                or not 1 <= initial_epoch <= minimum_epoch <= expected_final_epoch
+                or expected_final_epoch != initial_epoch + len(transitions)
+                or any(type(digest) is not bytes or len(digest) != 32 for digest in
+                       (expected_initial_roster_digest, minimum_roster_digest,
+                        expected_final_roster_digest))):
+            return None
+        digest = v269_witness_roster_digest(initial_epoch, initial_pins, bytes(32))
+        if digest != expected_initial_roster_digest or set(initial_pins).intersection(governance_pins):
+            return None
+        epoch, pins = initial_epoch, initial_pins
+        history = [(epoch, pins, digest, 0, bytes(32))]
+        retired = set()
+        last_generation = 0
+        def verify_pair(keys, signatures, expected_pins, message):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("invalid signature pair")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_pins:
+                raise ValueError("key pin mismatch")
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        for transition in transitions:
+            if type(transition) is not tuple or len(transition) != 7:
+                return None
+            successor_pins, generation, checkpoint_digest, old_keys, old_sigs, new_keys, new_sigs = transition
+            successor_digest = v269_witness_roster_digest(epoch + 1, successor_pins, digest)
+            if (type(generation) is not int or generation <= last_generation
+                    or successor_pins == pins
+                    or set(successor_pins).intersection(retired)
+                    or set(successor_pins).intersection(governance_pins)):
+                return None
+            message = v269_witness_succession_message(
+                registry_id, epoch, digest, successor_digest, generation, checkpoint_digest)
+            verify_pair(old_keys, old_sigs, pins, message)
+            verify_pair(new_keys, new_sigs, successor_pins, message)
+            retired.update(set(pins) - set(successor_pins))
+            epoch, pins, digest = epoch + 1, successor_pins, successor_digest
+            last_generation = generation
+            history.append((epoch, pins, digest, generation, checkpoint_digest))
+        if (history[minimum_epoch - initial_epoch][2] != minimum_roster_digest
+                or epoch != expected_final_epoch or digest != expected_final_roster_digest):
+            return None
+        return tuple(history)
+    except Exception:
+        return None
+
+
+# v270: roster activation is checked on the same authenticated SQLite snapshot.
+def _v270_pins_at_generation(history, generation):
+    if type(generation) is not int or generation < 0:
+        raise ValueError("invalid witness generation")
+    for _, pins, _, activation, _ in reversed(history):
+        if activation <= generation:
+            return pins
+    raise ValueError("no active witness roster")
+
+
+def _v270_nonuple_locked(connection, initial_registry, initial_digest, *,
+                         successor_catalog_digest, enforcement_generation,
+                         enforcement_digest, enforcement_witness_keys,
+                         enforcement_witness_signatures, roster_initial_epoch,
+                         roster_initial_pins, roster_initial_digest, roster_transitions,
+                         roster_minimum_epoch, roster_minimum_digest, roster_final_epoch,
+                         roster_final_digest,
+                         minimum_generation, minimum_digest, witness_generation,
+                         witness_digest, witness_keys, witness_signatures, **anchors):
+    """Authenticate all nine receipts and independent historical/current witness evidence."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        historical, current = _v266_catalog_locked(connection)
+        if verify_external_integrity_evidence(current, successor_catalog_digest,
+                                              max_bytes=65536) is not True:
+            return False
+        if _v267_historical_schema_locked(connection, historical,
+                anchors["expected_schema_digest"], anchors["protected_schema_digest"],
+                anchors["expected_registry_id"]) is not True:
+            return False
+        if _v267_history_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        if any(type(g) is not int for g in (enforcement_generation, minimum_generation,
+                                           witness_generation, anchors["final_generation"])):
+            return False
+        if not (anchors["protection_generation"] <= enforcement_generation <= witness_generation
+                <= anchors["final_generation"] and
+                anchors["initial_generation"] <= minimum_generation <= witness_generation):
+            return False
+        governance_pins = tuple(sorted(anchors["governance_pins"]))
+        registry = anchors["expected_registry_id"]
+        history = verify_v269_witness_succession(
+            registry_id=registry, initial_epoch=roster_initial_epoch,
+            initial_pins=roster_initial_pins,
+            expected_initial_roster_digest=roster_initial_digest,
+            transitions=roster_transitions, governance_pins=anchors["governance_pins"],
+            minimum_epoch=roster_minimum_epoch, minimum_roster_digest=roster_minimum_digest,
+            expected_final_epoch=roster_final_epoch, expected_final_roster_digest=roster_final_digest)
+        if history is None:
+            return False
+        for _, _, _, activation, digest in history[1:]:
+            if not anchors["initial_generation"] <= activation <= anchors["final_generation"]:
+                return False
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, activation, digest) is not True:
+                return False
+        # The successor pair is active inclusively at its signed activation checkpoint.
+        # Historical enforcement may use an earlier epoch, but current evidence must
+        # belong to the roster active at the authenticated final checkpoint.
+        historical_pins = _v270_pins_at_generation(history, enforcement_generation)
+        current_pins = _v270_pins_at_generation(history, witness_generation)
+        if current_pins != history[-1][1] or witness_generation < history[-1][3]:
+            return False
+        if _v270_pins_at_generation(history, anchors["final_generation"]) != current_pins:
+            return False
+        for generation, digest in ((enforcement_generation, enforcement_digest),
+                                   (minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, generation, digest) is not True:
+                return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        def verify_witness(generation, digest, keys, signatures, expected_witness_pins):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("witness shape")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_witness_pins:
+                raise ValueError("witness pins")
+            message = v264_witness_message(registry, generation, digest,
+                        anchors["protected_schema_digest"], hashes, expected_witness_pins)
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return message
+        historical_witness = verify_witness(enforcement_generation, enforcement_digest,
+                                            enforcement_witness_keys, enforcement_witness_signatures, historical_pins)
+        verify_witness(witness_generation, witness_digest, witness_keys, witness_signatures, current_pins)
+        expected = v266_enforcement_message(historical_witness,
+                    anchors["protected_schema_digest"], successor_catalog_digest, governance_pins)
+        stored = connection.execute(
+            "SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall()
+        if len(stored) != 1 or len(stored[0]) != 6:
+            return False
+        row = stored[0]
+        if row[0] != 1 or row[1] != expected:
+            return False
+        keys, signatures = row[2:4], row[4:6]
+        if any(type(k) is not bytes or len(k) != 32 for k in keys):
+            return False
+        if any(type(sig) is not bytes or len(sig) != 64 for sig in signatures):
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in keys) != governance_pins:
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, expected)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v270_ledger_bound_nonuple_snapshot(database, initial_registry, initial_digest, **anchors):
+    """Read-only roster-bound proof; external roster anchors remain mandatory."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v270_nonuple_locked(connection, initial_registry, initial_digest, **anchors) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v271: succession-aware atomic writer; roster activation must precede mutation.
+def advance_v271_succession_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes,
+    witness_generation: int, witness_digest: bytes,
+    minimum_generation: int, minimum_digest: bytes,
+    witness_keys: tuple, witness_signatures: tuple,
+    roster_initial_epoch: int, roster_initial_pins: tuple, roster_initial_digest: bytes,
+    roster_transitions: tuple, roster_minimum_epoch: int, roster_minimum_digest: bytes,
+    roster_final_epoch: int, roster_final_digest: bytes,
+    successor_catalog_digest: bytes, enforcement_generation: int, enforcement_digest: bytes,
+    enforcement_witness_keys: tuple, enforcement_witness_signatures: tuple
+) -> bool:
+    """Atomic roster-bound synthetic update; never authorizes issuance."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        # Require a current-head witness, not merely a historical valid signature.
+        if (type(witness_generation) is not int or witness_generation != previous_generation
+                or type(witness_digest) is not bytes or witness_digest != previous_digest):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            witness = dict(witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, roster_initial_epoch=roster_initial_epoch, roster_initial_pins=roster_initial_pins,
+                roster_initial_digest=roster_initial_digest, roster_transitions=roster_transitions,
+                roster_minimum_epoch=roster_minimum_epoch, roster_minimum_digest=roster_minimum_digest,
+                roster_final_epoch=roster_final_epoch, roster_final_digest=roster_final_digest,
+                successor_catalog_digest=successor_catalog_digest,
+                enforcement_generation=enforcement_generation, enforcement_digest=enforcement_digest,
+                enforcement_witness_keys=enforcement_witness_keys,
+                enforcement_witness_signatures=enforcement_witness_signatures)
+            if _v270_nonuple_locked(connection, final_generation=previous_generation,
+                                     **witness,
+                                   final_digest=previous_digest, **anchors) is not True:
+                return False
+            before = _v268_all_receipt_rows_locked(connection)
+            before_catalog = _v266_catalog_locked(connection)
+            # Only expose capabilities after all nine receipts and witness evidence pass.
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            connection.create_function("pp_v266_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v270_nonuple_locked(connection, final_generation=successor_generation,
+                                     **witness,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if (_v268_all_receipt_rows_locked(connection) != before
+                    or _v266_catalog_locked(connection) != before_catalog):
+                return False
+            connection.create_function("pp_v266_writer", 0, None)
+            connection.create_function("pp_v254_writer", 0, None)
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v272: additive succession fence; preserve the complete v266 catalog.
+_V272_SUCCESSION_SQL = (
+    "CREATE TABLE pp_succession_receipt_v272 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL, witness_key1 BLOB NOT NULL, witness_key2 BLOB NOT NULL, witness_signature1 BLOB NOT NULL, witness_signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_succession_v272_no_update BEFORE UPDATE ON pp_succession_receipt_v272 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_succession_v272_no_delete BEFORE DELETE ON pp_succession_receipt_v272 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_succession_v272_no_replace BEFORE INSERT ON pp_succession_receipt_v272 WHEN EXISTS (SELECT 1 FROM pp_succession_receipt_v272) BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+) + tuple(
+    "CREATE TRIGGER pp_succession_v272_" + label + "_" + operation.lower()
+    + " BEFORE " + operation + " ON " + table
+    + " WHEN pp_v272_writer() IS NOT 1 BEGIN SELECT RAISE(ABORT, 'succession writer required'); END"
+    for label, table in (("checkpoint", "pp_governance_checkpoint_v218"),
+                         ("journal", "pp_governance_journal_v219"))
+    for operation in ("INSERT", "UPDATE", "DELETE")
+)
+
+
+def _v272_catalog_locked(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 73").fetchall()
+    if not 1 <= len(rows) <= 72:
+        raise ValueError("catalog cardinality")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("catalog object")
+    def encode(objects):
+        result = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": objects},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                            allow_nan=False).encode("ascii")
+        if len(result) > 65536:
+            raise ValueError("catalog size")
+        return result
+    additions = {sql.split()[2]: sql for sql in _V272_SUCCESSION_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in rows:
+        if name in additions:
+            expected_kind = "table" if name == "pp_succession_receipt_v272" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                raise ValueError("enforcement definition")
+            seen.add(name)
+        else:
+            historical.append((kind, name, table, sql))
+    if seen != set(additions) or not 1 <= len(historical) <= 62:
+        raise ValueError("enforcement cardinality")
+    return encode(historical), encode(rows)
+
+
+
+def v272_succession_enforcement_message(registry_id, generation, checkpoint_digest,
+                                        previous_catalog_digest, successor_catalog_digest,
+                                        roster_epoch, roster_digest, activation_digest,
+                                        receipt_digests, governance_pins, witness_pins):
+    """Canonical signed migration binds all prior receipts and roster activation history."""
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or any(type(n) is not int or not 1 <= n <= 2**63 - 1
+                   for n in (generation, roster_epoch))
+            or type(receipt_digests) is not tuple or len(receipt_digests) != 9):
+        raise ValueError("migration context")
+    for pins in (governance_pins, witness_pins):
+        if (type(pins) is not tuple or len(pins) != 2
+                or any(type(p) is not bytes or len(p) != 32 for p in pins)
+                or pins[0] >= pins[1]):
+            raise ValueError("migration pins")
+    values = (checkpoint_digest, previous_catalog_digest, successor_catalog_digest,
+              roster_digest, activation_digest) + receipt_digests
+    if (any(type(d) is not bytes or len(d) != 32 for d in values)
+            or previous_catalog_digest == successor_catalog_digest
+            or set(governance_pins).intersection(witness_pins)):
+        raise ValueError("migration digest")
+    return b"PALACO-PP:SUCCESSION-ENFORCEMENT:v272\x00" + json.dumps(
+        [registry_id, generation, roster_epoch, [d.hex() for d in values],
+         [p.hex() for p in governance_pins], [p.hex() for p in witness_pins]],
+        ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def _v272_activation_digest(history):
+    # v269 roster digests bind keys, not activation times; bind those separately.
+    return hashlib.sha256(b"PALACO-PP:ACTIVATION-HISTORY:v272\x00" + json.dumps(
+        [[epoch, [p.hex() for p in pins], digest.hex(), generation, checkpoint.hex()]
+         for epoch, pins, digest, generation, checkpoint in history],
+        separators=(",", ":")).encode("ascii")).digest()
+
+
+def install_v272_succession_enforcement(database, initial_registry, initial_digest, *,
+                                         decuple_catalog_digest, migration_keys,
+                                         migration_signatures, migration_witness_signatures,
+                                         **anchors):
+    """Atomic signed migration, intentionally freezes every pre-v272 writer."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((migration_keys, 32), (migration_signatures, 64),
+                            (migration_witness_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        pins = tuple(sorted(anchors["governance_pins"]))
+        if tuple(hashlib.sha256(key).digest() for key in migration_keys) != pins:
+            return False
+        if (anchors["witness_generation"] != anchors["final_generation"]
+                or anchors["witness_digest"] != anchors["final_digest"]):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            if _v270_nonuple_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+                return False
+            before = _v268_all_receipt_rows_locked(connection)
+            previous_catalog = _v266_catalog_locked(connection)[1]
+            history = verify_v269_witness_succession(
+                registry_id=anchors["expected_registry_id"],
+                initial_epoch=anchors["roster_initial_epoch"],
+                initial_pins=anchors["roster_initial_pins"],
+                expected_initial_roster_digest=anchors["roster_initial_digest"],
+                transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+                minimum_epoch=anchors["roster_minimum_epoch"],
+                minimum_roster_digest=anchors["roster_minimum_digest"],
+                expected_final_epoch=anchors["roster_final_epoch"],
+                expected_final_roster_digest=anchors["roster_final_digest"])
+            if history is None:
+                return False
+            hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266), before))
+            message = v272_succession_enforcement_message(
+                anchors["expected_registry_id"], anchors["final_generation"], anchors["final_digest"],
+                anchors["successor_catalog_digest"], decuple_catalog_digest,
+                history[-1][0], history[-1][2], _v272_activation_digest(history),
+                hashes, pins, history[-1][1])
+            for key, signature in zip(migration_keys, migration_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            for key, signature in zip(anchors["witness_keys"], migration_witness_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            for sql in _V272_SUCCESSION_SQL:
+                connection.execute(sql)
+            receipt = (1, message, *migration_keys, *migration_signatures,
+                       *anchors["witness_keys"], *migration_witness_signatures)
+            connection.execute("INSERT INTO main.pp_succession_receipt_v272 VALUES (?,?,?,?,?,?,?,?,?,?)", receipt)
+            historical, current = _v272_catalog_locked(connection)
+            if historical != previous_catalog or verify_external_integrity_evidence(
+                    current, decuple_catalog_digest, max_bytes=65536) is not True:
+                return False
+            if _v268_all_receipt_rows_locked(connection) != before:
+                return False
+            if connection.execute("SELECT * FROM main.pp_succession_receipt_v272 LIMIT 2").fetchall() != [receipt]:
+                return False
+            if _v222_audit_locked(connection, anchors["expected_registry_id"], initial_registry,
+                    initial_digest, anchors["initial_generation"], anchors["final_generation"],
+                    anchors["final_digest"], anchors["governance_pins"]) is not True:
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+# v273: independent decuple verification on one authenticated snapshot.
+def _v273_reconstruct_v266_catalog(catalog):
+    rows = json.loads(catalog)["objects"]
+    if not 1 <= len(rows) <= 62:
+        raise ValueError("catalog cardinality")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("catalog object")
+    def encode(objects):
+        result = json.dumps({"schema": "palaco-pp-storage-catalog-v1", "objects": objects},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                            allow_nan=False).encode("ascii")
+        if len(result) > 65536:
+            raise ValueError("catalog size")
+        return result
+    additions = {sql.split()[2]: sql for sql in _V266_ENFORCEMENT_SQL}
+    seen = set()
+    historical = []
+    for kind, name, table, sql in rows:
+        if name in additions:
+            expected_kind = "table" if name == "pp_witness_receipt_v266" else "trigger"
+            if kind != expected_kind or sql != additions[name] or name in seen:
+                raise ValueError("enforcement definition")
+            seen.add(name)
+        else:
+            historical.append((kind, name, table, sql))
+    if seen != set(additions) or not 1 <= len(historical) <= 52:
+        raise ValueError("enforcement cardinality")
+    return encode(historical), encode(rows)
+
+
+def _v273_decuple_locked(connection, initial_registry, initial_digest, *,
+                         decuple_catalog_digest, migration_generation_v272,
+                         migration_digest_v272, migration_roster_epoch,
+                         successor_catalog_digest, enforcement_generation,
+                         enforcement_digest, enforcement_witness_keys,
+                         enforcement_witness_signatures, roster_initial_epoch,
+                         roster_initial_pins, roster_initial_digest, roster_transitions,
+                         roster_minimum_epoch, roster_minimum_digest, roster_final_epoch,
+                         roster_final_digest,
+                         minimum_generation, minimum_digest, witness_generation,
+                         witness_digest, witness_keys, witness_signatures, **anchors):
+    """Authenticate ten receipts, historical activation history and current witness evidence."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        previous_catalog, decuple_catalog = _v272_catalog_locked(connection)
+        if verify_external_integrity_evidence(decuple_catalog, decuple_catalog_digest,
+                                              max_bytes=65536) is not True:
+            return False
+        historical, current = _v273_reconstruct_v266_catalog(previous_catalog)
+        if current != previous_catalog:
+            return False
+        if verify_external_integrity_evidence(current, successor_catalog_digest,
+                                              max_bytes=65536) is not True:
+            return False
+        if _v267_historical_schema_locked(connection, historical,
+                anchors["expected_schema_digest"], anchors["protected_schema_digest"],
+                anchors["expected_registry_id"]) is not True:
+            return False
+        if _v267_history_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+            return False
+        if any(type(g) is not int for g in (enforcement_generation, minimum_generation,
+                                           witness_generation, anchors["final_generation"])):
+            return False
+        if not (anchors["protection_generation"] <= enforcement_generation <= witness_generation
+                <= anchors["final_generation"] and
+                anchors["initial_generation"] <= minimum_generation <= witness_generation):
+            return False
+        governance_pins = tuple(sorted(anchors["governance_pins"]))
+        registry = anchors["expected_registry_id"]
+        history = verify_v269_witness_succession(
+            registry_id=registry, initial_epoch=roster_initial_epoch,
+            initial_pins=roster_initial_pins,
+            expected_initial_roster_digest=roster_initial_digest,
+            transitions=roster_transitions, governance_pins=anchors["governance_pins"],
+            minimum_epoch=roster_minimum_epoch, minimum_roster_digest=roster_minimum_digest,
+            expected_final_epoch=roster_final_epoch, expected_final_roster_digest=roster_final_digest)
+        if history is None:
+            return False
+        for _, _, _, activation, digest in history[1:]:
+            if not anchors["initial_generation"] <= activation <= anchors["final_generation"]:
+                return False
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, activation, digest) is not True:
+                return False
+        # The successor pair is active inclusively at its signed activation checkpoint.
+        # Historical enforcement may use an earlier epoch, but current evidence must
+        # belong to the roster active at the authenticated final checkpoint.
+        historical_pins = _v270_pins_at_generation(history, enforcement_generation)
+        current_pins = _v270_pins_at_generation(history, witness_generation)
+        if current_pins != history[-1][1] or witness_generation < history[-1][3]:
+            return False
+        if _v270_pins_at_generation(history, anchors["final_generation"]) != current_pins:
+            return False
+        for generation, digest in ((enforcement_generation, enforcement_digest),
+                                   (minimum_generation, minimum_digest),
+                                   (witness_generation, witness_digest)):
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, generation, digest) is not True:
+                return False
+        rows = _v263_all_receipt_rows_locked(connection)
+        hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                       zip((227, 232, 236, 240, 244, 250, 256, 261), rows))
+        def verify_witness(generation, digest, keys, signatures, expected_witness_pins):
+            for values, size in ((keys, 32), (signatures, 64)):
+                if (type(values) is not tuple or len(values) != 2
+                        or any(type(value) is not bytes or len(value) != size for value in values)):
+                    raise ValueError("witness shape")
+            if tuple(hashlib.sha256(key).digest() for key in keys) != expected_witness_pins:
+                raise ValueError("witness pins")
+            message = v264_witness_message(registry, generation, digest,
+                        anchors["protected_schema_digest"], hashes, expected_witness_pins)
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return message
+        historical_witness = verify_witness(enforcement_generation, enforcement_digest,
+                                            enforcement_witness_keys, enforcement_witness_signatures, historical_pins)
+        verify_witness(witness_generation, witness_digest, witness_keys, witness_signatures, current_pins)
+        expected = v266_enforcement_message(historical_witness,
+                    anchors["protected_schema_digest"], successor_catalog_digest, governance_pins)
+        stored = connection.execute(
+            "SELECT * FROM main.pp_witness_receipt_v266 LIMIT 2").fetchall()
+        if len(stored) != 1 or len(stored[0]) != 6:
+            return False
+        row = stored[0]
+        if row[0] != 1 or row[1] != expected:
+            return False
+        keys, signatures = row[2:4], row[4:6]
+        if any(type(k) is not bytes or len(k) != 32 for k in keys):
+            return False
+        if any(type(sig) is not bytes or len(sig) != 64 for sig in signatures):
+            return False
+        if tuple(hashlib.sha256(key).digest() for key in keys) != governance_pins:
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, expected)
+        # Reconstruct the precise historical roster prefix at the signed migration.
+        if (type(migration_generation_v272) is not int
+                or type(migration_roster_epoch) is not int
+                or not enforcement_generation <= migration_generation_v272 <= witness_generation
+                or not roster_initial_epoch <= migration_roster_epoch <= roster_final_epoch):
+            return False
+        if _v252_historical_anchor_locked(connection, registry,
+                anchors["initial_generation"], initial_digest, migration_generation_v272,
+                migration_digest_v272) is not True:
+            return False
+        prefix = tuple(entry for entry in history if entry[3] <= migration_generation_v272)
+        if not prefix or prefix[-1][0] != migration_roster_epoch:
+            return False
+        prior_rows = _v268_all_receipt_rows_locked(connection)
+        receipt_digests = tuple(_v261_receipt_row_digest(p, item) for p, item in
+                                zip((227, 232, 236, 240, 244, 250, 256, 261, 266), prior_rows))
+        expected_migration = v272_succession_enforcement_message(
+            registry, migration_generation_v272, migration_digest_v272,
+            successor_catalog_digest, decuple_catalog_digest,
+            migration_roster_epoch, prefix[-1][2], _v272_activation_digest(prefix),
+            receipt_digests, governance_pins, prefix[-1][1])
+        receipts = connection.execute(
+            "SELECT * FROM main.pp_succession_receipt_v272 LIMIT 2").fetchall()
+        if len(receipts) != 1 or len(receipts[0]) != 10:
+            return False
+        receipt = receipts[0]
+        if receipt[0] != 1 or receipt[1] != expected_migration:
+            return False
+        for keys, signatures, pins in ((receipt[2:4], receipt[4:6], governance_pins),
+                                      (receipt[6:8], receipt[8:10], prefix[-1][1])):
+            if (any(type(key) is not bytes or len(key) != 32 for key in keys)
+                    or any(type(sig) is not bytes or len(sig) != 64 for sig in signatures)):
+                return False
+            if tuple(hashlib.sha256(key).digest() for key in keys) != pins:
+                return False
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, expected_migration)
+        return True
+    except Exception:
+        return False
+
+
+def verify_v273_decuple_snapshot(database, initial_registry, initial_digest, **anchors):
+    """Read-only ten-receipt verification; no authorization or network access."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v273_decuple_locked(connection, initial_registry, initial_digest, **anchors) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v274: atomic decuple writer; all three storage capabilities are scoped to one transaction.
+def _v274_all_receipt_rows_locked(connection):
+    rows = connection.execute(
+        "SELECT * FROM main.pp_succession_receipt_v272 LIMIT 2").fetchall()
+    if len(rows) != 1 or len(rows[0]) != 10:
+        raise ValueError("succession receipt cardinality")
+    return _v268_all_receipt_rows_locked(connection) + (rows[0],)
+
+
+def advance_v274_decuple_checkpoint(
+    database: str, initial_registry: bytes, initial_digest: bytes,
+    previous: bytes, successor: bytes, previous_digest: bytes,
+    successor_digest: bytes, signatures: tuple, governance_keys: tuple,
+    expected_governance_digests: tuple, *, initial_generation: int,
+    previous_generation: int, successor_generation: int, expected_registry_id: str,
+    expected_schema_digest: bytes, succession_schema_digest: bytes, fence_schema_digest: bytes, epoch_schema_digest: bytes, receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_generation: int, protection_digest: bytes,
+    witness_generation: int, witness_digest: bytes,
+    minimum_generation: int, minimum_digest: bytes,
+    witness_keys: tuple, witness_signatures: tuple,
+    roster_initial_epoch: int, roster_initial_pins: tuple, roster_initial_digest: bytes,
+    roster_transitions: tuple, roster_minimum_epoch: int, roster_minimum_digest: bytes,
+    roster_final_epoch: int, roster_final_digest: bytes,
+    successor_catalog_digest: bytes, enforcement_generation: int, enforcement_digest: bytes,
+    enforcement_witness_keys: tuple, enforcement_witness_signatures: tuple,
+    decuple_catalog_digest: bytes, migration_generation_v272: int,
+    migration_digest_v272: bytes, migration_roster_epoch: int
+) -> bool:
+    """Atomic ten-receipt synthetic update; never authorizes issuance."""
+    try:
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        if verify_dual_governance_registry_transition(
+                previous, successor, previous_digest, successor_digest,
+                signatures, governance_keys, expected_governance_digests,
+                previous_generation=previous_generation, successor_generation=successor_generation,
+                expected_registry_id=expected_registry_id) is not True:
+            return False
+        if type(initial_generation) is not int or successor_generation - initial_generation > 4096:
+            return False
+        # Require a current-head witness, not merely a historical valid signature.
+        if (type(witness_generation) is not int or witness_generation != previous_generation
+                or type(witness_digest) is not bytes or witness_digest != previous_digest):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            anchors = dict(
+                initial_registry=initial_registry,
+                initial_digest=initial_digest,
+                initial_generation=initial_generation,
+                expected_registry_id=expected_registry_id,
+                governance_pins=expected_governance_digests,
+                expected_schema_digest=expected_schema_digest,
+                succession_schema_digest=succession_schema_digest,
+                fence_schema_digest=fence_schema_digest,
+                epoch_schema_digest=epoch_schema_digest,
+                receipt_schema_digest=receipt_schema_digest,
+                previous_schema_digest=previous_schema_digest,
+                migration_generation=migration_generation,
+                migration_digest=migration_digest,
+                epoch_generation=epoch_generation,
+                epoch_digest=epoch_digest,
+                fence_generation=fence_generation,
+                fence_digest=fence_digest,
+                succession_generation=succession_generation,
+                succession_digest=succession_digest,
+                fifth_generation=fifth_generation,
+                fifth_digest=fifth_digest,
+                fifth_schema_digest=fifth_schema_digest,
+                sixth_generation=sixth_generation,
+                sixth_digest=sixth_digest,
+                fifth_receipt_digest=fifth_receipt_digest,
+                sixth_schema_digest=sixth_schema_digest,
+                sixth_receipt_digest=sixth_receipt_digest,
+                seventh_generation=seventh_generation,
+                seventh_digest=seventh_digest,
+                protected_schema_digest=protected_schema_digest,
+                protection_generation=protection_generation,
+                protection_digest=protection_digest)
+            witness = dict(witness_generation=witness_generation, witness_digest=witness_digest, minimum_generation=minimum_generation, minimum_digest=minimum_digest, witness_keys=witness_keys, witness_signatures=witness_signatures, roster_initial_epoch=roster_initial_epoch, roster_initial_pins=roster_initial_pins,
+                roster_initial_digest=roster_initial_digest, roster_transitions=roster_transitions,
+                roster_minimum_epoch=roster_minimum_epoch, roster_minimum_digest=roster_minimum_digest,
+                roster_final_epoch=roster_final_epoch, roster_final_digest=roster_final_digest,
+                successor_catalog_digest=successor_catalog_digest,
+                enforcement_generation=enforcement_generation, enforcement_digest=enforcement_digest,
+                enforcement_witness_keys=enforcement_witness_keys,
+                enforcement_witness_signatures=enforcement_witness_signatures,
+                decuple_catalog_digest=decuple_catalog_digest,
+                migration_generation_v272=migration_generation_v272,
+                migration_digest_v272=migration_digest_v272,
+                migration_roster_epoch=migration_roster_epoch)
+            if _v273_decuple_locked(connection, final_generation=previous_generation,
+                                     **witness,
+                                   final_digest=previous_digest, **anchors) is not True:
+                return False
+            before = _v274_all_receipt_rows_locked(connection)
+            before_catalog = _v272_catalog_locked(connection)
+            # Only expose capabilities after all ten receipts and witness evidence pass.
+            connection.create_function("pp_v254_writer", 0, lambda: 1)
+            connection.create_function("pp_v266_writer", 0, lambda: 1)
+            connection.create_function("pp_v272_writer", 0, lambda: 1)
+            pairs = sorted(zip(expected_governance_digests, governance_keys, signatures))
+            pins = tuple(item[0] for item in pairs)
+            result = connection.execute(
+                "UPDATE main.pp_governance_checkpoint_v218 SET generation=?,digest=?,registry=? "
+                "WHERE registry_id=? AND generation=? AND digest=? AND registry=? AND pin_a=? AND pin_b=?",
+                (successor_generation, successor_digest, successor, expected_registry_id,
+                 previous_generation, previous_digest, previous, *pins))
+            if result.rowcount != 1:
+                return False
+            connection.execute(
+                "INSERT INTO main.pp_governance_journal_v219 VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (expected_registry_id, successor_generation, previous_digest, successor_digest,
+                 previous, successor, pairs[0][1], pairs[1][1], pairs[0][2], pairs[1][2]))
+            if _v273_decuple_locked(connection, final_generation=successor_generation,
+                                     **witness,
+                                   final_digest=successor_digest, **anchors) is not True:
+                return False
+            if (_v274_all_receipt_rows_locked(connection) != before
+                    or _v272_catalog_locked(connection) != before_catalog):
+                return False
+            connection.create_function("pp_v272_writer", 0, None)
+            connection.create_function("pp_v266_writer", 0, None)
+            connection.create_function("pp_v254_writer", 0, None)
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v275: independently signed, portable checkpoint publication evidence.
+def v275_publication_message(registry_id, generation, checkpoint_digest,
+                             catalog_digest, roster_epoch, roster_digest,
+                             activation_digest, receipt_digests, witness_pins,
+                             previous_publication_digest):
+    if (type(registry_id) is not str or not 1 <= len(registry_id) <= 256
+            or any(type(n) is not int or not 1 <= n <= 2**63 - 1
+                   for n in (generation, roster_epoch))
+            or type(receipt_digests) is not tuple or len(receipt_digests) != 10
+            or type(witness_pins) is not tuple or len(witness_pins) != 2):
+        raise ValueError("publication context")
+    digests = (checkpoint_digest, catalog_digest, roster_digest, activation_digest,
+               previous_publication_digest) + receipt_digests + witness_pins
+    if (any(type(d) is not bytes or len(d) != 32 for d in digests)
+            or witness_pins[0] >= witness_pins[1]):
+        raise ValueError("publication digest")
+    return b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00" + json.dumps(
+        [registry_id, generation, roster_epoch, [d.hex() for d in digests]],
+        ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
+def v275_publication_receipt_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 8192
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(sig) is not bytes or len(sig) != 64 for sig in signatures)):
+        raise ValueError("publication receipt")
+    return hashlib.sha256(b"PALACO-PP:PUBLICATION-RECEIPT:v275\x00" +
+                          len(message).to_bytes(4, "big") + message +
+                          b"".join(keys + signatures)).digest()
+
+
+def verify_v275_checkpoint_publication(database, initial_registry, initial_digest, *,
+                                        publication_keys, publication_signatures,
+                                        previous_publication_digest,
+                                        expected_publication_digest,
+                                        external_previous_generation,
+                                        external_previous_checkpoint_digest,
+                                        **anchors):
+    """Authenticate a portable receipt against one exact read-only decuple snapshot.
+
+    Prior publication digest and checkpoint floor must be supplied by independent
+    custody. This function neither publishes nor persists external evidence.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((publication_keys, 32), (publication_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        if any(type(d) is not bytes or len(d) != 32 for d in
+               (previous_publication_digest, expected_publication_digest,
+                external_previous_checkpoint_digest)):
+            return False
+        if (type(external_previous_generation) is not int
+                or type(anchors["final_generation"]) is not int
+                or not anchors["initial_generation"] <= external_previous_generation
+                       < anchors["final_generation"]
+                or anchors["final_generation"] != external_previous_generation + 1
+                or anchors["witness_generation"] != anchors["final_generation"]
+                or anchors["witness_digest"] != anchors["final_digest"]):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v273_decuple_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+                return False
+            registry = anchors["expected_registry_id"]
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, external_previous_generation,
+                    external_previous_checkpoint_digest) is not True:
+                return False
+            history = verify_v269_witness_succession(
+                registry_id=registry, initial_epoch=anchors["roster_initial_epoch"],
+                initial_pins=anchors["roster_initial_pins"],
+                expected_initial_roster_digest=anchors["roster_initial_digest"],
+                transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+                minimum_epoch=anchors["roster_minimum_epoch"],
+                minimum_roster_digest=anchors["roster_minimum_digest"],
+                expected_final_epoch=anchors["roster_final_epoch"],
+                expected_final_roster_digest=anchors["roster_final_digest"])
+            if history is None:
+                return False
+            pins = history[-1][1]
+            if tuple(hashlib.sha256(key).digest() for key in publication_keys) != pins:
+                return False
+            rows = _v274_all_receipt_rows_locked(connection)
+            if len(rows) != 10:
+                return False
+            hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+            message = v275_publication_message(
+                registry, anchors["final_generation"], anchors["final_digest"],
+                anchors["decuple_catalog_digest"], history[-1][0], history[-1][2],
+                _v272_activation_digest(history), hashes, pins, previous_publication_digest)
+            for key, signature in zip(publication_keys, publication_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            return v275_publication_receipt_digest(message, publication_keys,
+                publication_signatures) == expected_publication_digest
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+def _v276_verified_publication(database, initial_registry, initial_digest, *,
+                                        publication_keys, publication_signatures,
+                                        previous_publication_digest,
+                                        expected_publication_digest,
+                                        external_previous_generation,
+                                        external_previous_checkpoint_digest,
+                                        **anchors):
+    """Authenticate a portable receipt against one exact read-only decuple snapshot.
+
+    Prior publication digest and checkpoint floor must be supplied by independent
+    custody. This function neither publishes nor persists external evidence.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        for items, size in ((publication_keys, 32), (publication_signatures, 64)):
+            if (type(items) is not tuple or len(items) != 2
+                    or any(type(item) is not bytes or len(item) != size for item in items)):
+                return False
+        if any(type(d) is not bytes or len(d) != 32 for d in
+               (previous_publication_digest, expected_publication_digest,
+                external_previous_checkpoint_digest)):
+            return False
+        if (type(external_previous_generation) is not int
+                or type(anchors["final_generation"]) is not int
+                or not anchors["initial_generation"] <= external_previous_generation
+                       < anchors["final_generation"]
+                or anchors["final_generation"] != external_previous_generation + 1
+                or anchors["witness_generation"] != anchors["final_generation"]
+                or anchors["witness_digest"] != anchors["final_digest"]):
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v273_decuple_locked(connection, initial_registry, initial_digest, **anchors) is not True:
+                return False
+            registry = anchors["expected_registry_id"]
+            if _v252_historical_anchor_locked(connection, registry,
+                    anchors["initial_generation"], initial_digest, external_previous_generation,
+                    external_previous_checkpoint_digest) is not True:
+                return False
+            history = verify_v269_witness_succession(
+                registry_id=registry, initial_epoch=anchors["roster_initial_epoch"],
+                initial_pins=anchors["roster_initial_pins"],
+                expected_initial_roster_digest=anchors["roster_initial_digest"],
+                transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+                minimum_epoch=anchors["roster_minimum_epoch"],
+                minimum_roster_digest=anchors["roster_minimum_digest"],
+                expected_final_epoch=anchors["roster_final_epoch"],
+                expected_final_roster_digest=anchors["roster_final_digest"])
+            if history is None:
+                return False
+            pins = history[-1][1]
+            if tuple(hashlib.sha256(key).digest() for key in publication_keys) != pins:
+                return False
+            rows = _v274_all_receipt_rows_locked(connection)
+            if len(rows) != 10:
+                return False
+            hashes = tuple(_v261_receipt_row_digest(p, row) for p, row in
+                           zip((227, 232, 236, 240, 244, 250, 256, 261, 266, 272), rows))
+            message = v275_publication_message(
+                registry, anchors["final_generation"], anchors["final_digest"],
+                anchors["decuple_catalog_digest"], history[-1][0], history[-1][2],
+                _v272_activation_digest(history), hashes, pins, previous_publication_digest)
+            for key, signature in zip(publication_keys, publication_signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+            if v275_publication_receipt_digest(message, publication_keys,
+                    publication_signatures) != expected_publication_digest:
+                return False
+            return message
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+# v276: separate synthetic custody ledger; no production operations.
+_V276_PUBLICATION_SQL = (
+    "CREATE TABLE publication_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), registry TEXT NOT NULL, generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL)",
+    "CREATE TABLE publication_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL)",
+    "CREATE TABLE publication_history (generation INTEGER PRIMARY KEY, checkpoint BLOB NOT NULL, predecessor BLOB NOT NULL, publication BLOB NOT NULL UNIQUE, message BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, sig1 BLOB NOT NULL, sig2 BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable publication'); END"
+    for table in ("publication_root", "publication_history")
+    for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable publication'); END"
+    for table, predicate in (("publication_root", "singleton=NEW.singleton"),
+                             ("publication_history", "generation=NEW.generation OR publication=NEW.publication"))
+)
+
+
+def _v276_anchor(generation, checkpoint, publication):
+    return (type(generation) is int and 1 <= generation <= 2**63 - 1
+            and all(type(d) is bytes and len(d) == 32 for d in (checkpoint, publication)))
+
+
+def _v276_catalog_locked(connection, *, authority=False):
+    rows = connection.execute("SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
+    expected = sorted((("table" if sql.startswith("CREATE TABLE") else "trigger"),
+                       sql.split()[2], sql) for sql in (_V276_PUBLICATION_SQL +
+                       (_V278_AUTHORITY_SQL if authority else ())))
+    actual = sorted(row for row in rows if row != ("index", "sqlite_autoindex_publication_history_1", None))
+    return actual == expected and len(rows) == len(expected) + 1 and (
+        "index", "sqlite_autoindex_publication_history_1", None) in rows
+
+
+def initialize_v276_publication_ledger(ledger, *, registry, generation, checkpoint, publication):
+    """Explicit bootstrap from externally trusted root; never overwrite existing schema."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(registry) is not str or not 1 <= len(registry) <= 256
+                or not _v276_anchor(generation, checkpoint, publication)):
+            return False
+        connection = sqlite3.connect(Path(ledger).resolve().as_uri() + "?mode=rwc",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V276_PUBLICATION_SQL:
+                connection.execute(sql)
+            connection.execute("INSERT INTO main.publication_root VALUES (1,?,?,?,?)",
+                               (registry, generation, checkpoint, publication))
+            connection.execute("INSERT INTO main.publication_head VALUES (1,?,?,?)",
+                               (generation, checkpoint, publication))
+            if not _v276_catalog_locked(connection):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def _v276_audit_locked(connection, registry, root, expected_head, *, authority=False):
+    """Verify stored receipt bytes and chain; historical roster trust is established at admission."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if not _v276_catalog_locked(connection, authority=authority):
+        return False
+    if connection.execute("SELECT * FROM main.publication_root LIMIT 2").fetchall() != [(1, registry, *root)]:
+        return False
+    if connection.execute("SELECT * FROM main.publication_head LIMIT 2").fetchall() != [(1, *expected_head)]:
+        return False
+    if not _v276_anchor(*root) or not _v276_anchor(*expected_head):
+        return False
+    if not 0 <= expected_head[0] - root[0] <= 4096:
+        return False
+    previous = root
+    for generation, checkpoint, predecessor, publication, message, k1, k2, s1, s2 in connection.execute(
+            "SELECT * FROM main.publication_history ORDER BY generation LIMIT 4097"):
+        if (not _v276_anchor(generation, checkpoint, publication)
+                or generation != previous[0] + 1 or predecessor != previous[2]
+                or v275_publication_receipt_digest(message, (k1, k2), (s1, s2)) != publication):
+            return False
+        domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+        if not message.startswith(domain):
+            return False
+        value = json.loads(message[len(domain):])
+        if (type(value) is not list or len(value) != 4 or value[0] != registry
+                or type(value[1]) is not int or value[1] != generation
+                or type(value[2]) is not int or type(value[3]) is not list or len(value[3]) != 17):
+            return False
+        digests = tuple(bytes.fromhex(d) for d in value[3])
+        pins = tuple(hashlib.sha256(k).digest() for k in (k1, k2))
+        if (digests[0] != checkpoint or digests[4] != predecessor or digests[-2:] != pins
+                or v275_publication_message(registry, generation, checkpoint, digests[1],
+                    value[2], digests[2], digests[3], digests[5:15], pins, predecessor) != message):
+            return False
+        for key, signature in ((k1, s1), (k2, s2)):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        previous = (generation, checkpoint, publication)
+    return previous == expected_head
+
+
+def append_v276_publication(ledger, database, initial_registry, initial_digest, *,
+                             trusted_root, publication_keys, publication_signatures,
+                             previous_publication_digest, expected_publication_digest,
+                             external_previous_generation, external_previous_checkpoint_digest,
+                             **anchors):
+    """Atomically append verified evidence and advance independent custody head."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(database) is not str or not database or database == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3):
+            return False
+        path = Path(ledger).resolve(strict=True)
+        if path.samefile(Path(database).resolve(strict=True)):
+            return False
+        previous = (external_previous_generation, external_previous_checkpoint_digest,
+                    previous_publication_digest)
+        successor = (anchors["final_generation"], anchors["final_digest"],
+                     expected_publication_digest)
+        if not all(_v276_anchor(*a) for a in (trusted_root, previous, successor)):
+            return False
+        registry = anchors["expected_registry_id"]
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+            if not _v276_audit_locked(connection, registry, trusted_root, previous):
+                return False
+            message = _v276_verified_publication(database, initial_registry, initial_digest,
+                publication_keys=publication_keys, publication_signatures=publication_signatures,
+                previous_publication_digest=previous_publication_digest,
+                expected_publication_digest=expected_publication_digest,
+                external_previous_generation=external_previous_generation,
+                external_previous_checkpoint_digest=external_previous_checkpoint_digest, **anchors)
+            if type(message) is not bytes:
+                return False
+            connection.execute("INSERT INTO main.publication_history VALUES (?,?,?,?,?,?,?,?,?)",
+                (successor[0], successor[1], previous[2], successor[2], message,
+                 *publication_keys, *publication_signatures))
+            result = connection.execute(
+                "UPDATE main.publication_head SET generation=?,checkpoint=?,publication=? "
+                "WHERE singleton=1 AND generation=? AND checkpoint=? AND publication=?",
+                (*successor, *previous))
+            if result.rowcount != 1 or not _v276_audit_locked(connection, registry, trusted_root, successor):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def verify_v276_publication_ledger(ledger, *, registry, trusted_root, expected_head):
+    """Read-only chain audit against external root and head anchors."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3):
+            return False
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v276_audit_locked(connection, registry, trusted_root, expected_head) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+def verify_v277_publication_authority(ledger, *, registry, trusted_root,
+                                      expected_head, root_activation_digest,
+                                      expected_activation_digest, initial_epoch,
+                                      initial_pins, initial_roster_digest,
+                                      transitions, governance_pins, minimum_epoch,
+                                      minimum_roster_digest, final_epoch,
+                                      final_roster_digest):
+    """Read-only custody and historical authority audit on one SQLite snapshot.
+
+    Root/head and activation digests are independent external inputs, never
+    derived from the untrusted ledger. Pre-root activation checkpoints are
+    covered by the externally trusted root activation digest. This does not
+    retrieve external evidence or authorize issuance.
+    """
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)
+                or any(type(d) is not bytes or len(d) != 32 for d in
+                       (root_activation_digest, expected_activation_digest))):
+            return False
+        history = verify_v269_witness_succession(
+            registry_id=registry, initial_epoch=initial_epoch, initial_pins=initial_pins,
+            expected_initial_roster_digest=initial_roster_digest,
+            transitions=transitions, governance_pins=governance_pins,
+            minimum_epoch=minimum_epoch, minimum_roster_digest=minimum_roster_digest,
+            expected_final_epoch=final_epoch,
+            expected_final_roster_digest=final_roster_digest)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        root_history = tuple(entry for entry in history if entry[3] <= trusted_root[0])
+        if (not root_history
+                or _v272_activation_digest(root_history) != root_activation_digest
+                or _v272_activation_digest(history) != expected_activation_digest):
+            return False
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if _v276_audit_locked(connection, registry, trusted_root, expected_head) is not True:
+                return False
+            return _v278_authority_rows_locked(connection, trusted_root, history, root_history,
+                                               root_activation_digest)
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v278: distinct catalog seals the historical-authority admission boundary.
+_V278_AUTHORITY_SQL = (
+    "CREATE TABLE publication_authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), policy BLOB NOT NULL)",
+    "CREATE TRIGGER publication_authority_update BEFORE UPDATE ON publication_authority BEGIN SELECT RAISE(ABORT, 'immutable authority'); END",
+    "CREATE TRIGGER publication_authority_delete BEFORE DELETE ON publication_authority BEGIN SELECT RAISE(ABORT, 'immutable authority'); END",
+    "CREATE TRIGGER publication_authority_no_replace BEFORE INSERT ON publication_authority WHEN EXISTS (SELECT 1 FROM publication_authority) BEGIN SELECT RAISE(ABORT, 'immutable authority'); END",
+)
+
+
+def _v278_authority_rows_locked(connection, trusted_root, history, root_history,
+                                root_activation_digest):
+    # Every transition at or after the custody root must match the
+    # authenticated checkpoint at exactly its activation generation.
+    activations = {entry[3]: entry[4] for entry in history[1:]
+                   if entry[3] >= trusted_root[0]}
+    if (trusted_root[0] in activations
+            and activations.pop(trusted_root[0]) != trusted_root[1]):
+        return False
+    index = len(root_history) - 1
+    activation_digest = root_activation_digest
+    domain = b"PALACO-PP:CHECKPOINT-PUBLICATION:v275\x00"
+    for generation, checkpoint, message, k1, k2 in connection.execute(
+            "SELECT generation,checkpoint,message,key1,key2 FROM "
+            "main.publication_history ORDER BY generation LIMIT 4097"):
+        if generation in activations and activations.pop(generation) != checkpoint:
+            return False
+        if index + 1 < len(history) and history[index + 1][3] <= generation:
+            index += 1
+            activation_digest = _v272_activation_digest(history[:index + 1])
+        epoch, pins, roster_digest, _, _ = history[index]
+        # The v276 audit already checked canonical message encoding,
+        # both signatures, receipt digest and predecessor continuity.
+        value = json.loads(message[len(domain):])
+        if (value[2] != epoch
+                or bytes.fromhex(value[3][2]) != roster_digest
+                or bytes.fromhex(value[3][3]) != activation_digest
+                or tuple(hashlib.sha256(key).digest() for key in (k1, k2)) != pins):
+            return False
+    return not activations and index == len(history) - 1
+
+
+def _v278_policy_digest(registry, root, root_activation_digest, initial_roster_digest,
+                        governance_pins):
+    if (type(governance_pins) is not tuple or len(governance_pins) != 2
+            or any(type(p) is not bytes or len(p) != 32 for p in governance_pins)
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (root_activation_digest, initial_roster_digest))):
+        raise ValueError("invalid authority policy")
+    return hashlib.sha256(b"PALACO-PP:PUBLICATION-AUTHORITY-POLICY:v278\x00" +
+        json.dumps([registry, root[0], root[1].hex(), root[2].hex(),
+                    root_activation_digest.hex(), initial_roster_digest.hex(),
+                    [p.hex() for p in governance_pins]],
+                   ensure_ascii=True, separators=(",", ":")).encode("ascii")).digest()
+
+
+def _v278_history(registry, anchors):
+    return verify_v269_witness_succession(
+        registry_id=registry, initial_epoch=anchors["roster_initial_epoch"],
+        initial_pins=anchors["roster_initial_pins"],
+        expected_initial_roster_digest=anchors["roster_initial_digest"],
+        transitions=anchors["roster_transitions"], governance_pins=anchors["governance_pins"],
+        minimum_epoch=anchors["roster_minimum_epoch"],
+        minimum_roster_digest=anchors["roster_minimum_digest"],
+        expected_final_epoch=anchors["roster_final_epoch"],
+        expected_final_roster_digest=anchors["roster_final_digest"])
+
+
+def _v278_audit_locked(connection, registry, root, head, history,
+                       root_activation_digest, head_activation_digest, policy,
+                       *, sealed):
+    if (history is None or any(type(d) is not bytes or len(d) != 32 for d in
+                              (root_activation_digest, head_activation_digest, policy))
+            or not _v276_anchor(*root) or not _v276_anchor(*head)):
+        return False
+    root_history = tuple(e for e in history if e[3] <= root[0])
+    head_history = tuple(e for e in history if e[3] <= head[0])
+    if (not root_history or not head_history
+            or _v272_activation_digest(root_history) != root_activation_digest
+            or _v272_activation_digest(head_history) != head_activation_digest):
+        return False
+    if not _v276_audit_locked(connection, registry, root, head, authority=sealed):
+        return False
+    if sealed and connection.execute(
+            "SELECT * FROM main.publication_authority LIMIT 2").fetchall() != [(1, policy)]:
+        return False
+    return _v278_authority_rows_locked(connection, root, head_history, root_history,
+                                        root_activation_digest) is True
+
+
+def seal_v278_publication_ledger(ledger, *, registry, trusted_root, expected_head,
+                                 root_activation_digest, expected_activation_digest,
+                                 **anchors):
+    """Explicit synthetic migration; verify old evidence before sealing its catalog."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)):
+            return False
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=rw",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            if not _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                    history, root_activation_digest, expected_activation_digest, policy, sealed=False):
+                return False
+            for sql in _V278_AUTHORITY_SQL:
+                connection.execute(sql)
+            connection.execute("INSERT INTO main.publication_authority VALUES (1,?)", (policy,))
+            if not _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                    history, root_activation_digest, expected_activation_digest, policy, sealed=True):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def append_v278_publication(ledger, database, initial_registry, initial_digest, *,
+                             trusted_root, root_activation_digest,
+                             previous_activation_digest, expected_activation_digest,
+                             publication_keys, publication_signatures,
+                             previous_publication_digest, expected_publication_digest,
+                             external_previous_generation, external_previous_checkpoint_digest,
+                             **anchors):
+    """Mandatory historical authority pre/post audit within one write transaction."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(database) is not str or not database or database == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3):
+            return False
+        path = Path(ledger).resolve(strict=True)
+        if path.samefile(Path(database).resolve(strict=True)):
+            return False
+        previous = (external_previous_generation, external_previous_checkpoint_digest,
+                    previous_publication_digest)
+        successor = (anchors["final_generation"], anchors["final_digest"],
+                     expected_publication_digest)
+        if (not all(_v276_anchor(*a) for a in (trusted_root, previous, successor))
+                or successor[0] != previous[0] + 1):
+            return False
+        registry = anchors["expected_registry_id"]
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > successor[0]:
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            if not _v278_audit_locked(connection, registry, trusted_root, previous,
+                    history, root_activation_digest, previous_activation_digest, policy, sealed=True):
+                return False
+            message = _v276_verified_publication(database, initial_registry, initial_digest,
+                publication_keys=publication_keys, publication_signatures=publication_signatures,
+                previous_publication_digest=previous_publication_digest,
+                expected_publication_digest=expected_publication_digest,
+                external_previous_generation=external_previous_generation,
+                external_previous_checkpoint_digest=external_previous_checkpoint_digest, **anchors)
+            if type(message) is not bytes:
+                return False
+            connection.execute("INSERT INTO main.publication_history VALUES (?,?,?,?,?,?,?,?,?)",
+                (successor[0], successor[1], previous[2], successor[2], message,
+                 *publication_keys, *publication_signatures))
+            result = connection.execute(
+                "UPDATE main.publication_head SET generation=?,checkpoint=?,publication=? "
+                "WHERE singleton=1 AND generation=? AND checkpoint=? AND publication=?",
+                (*successor, *previous))
+            if result.rowcount != 1 or not _v278_audit_locked(
+                    connection, registry, trusted_root, successor, history,
+                    root_activation_digest, expected_activation_digest, policy, sealed=True):
+                return False
+            connection.commit()
+            return True
+        finally:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+    except Exception:
+        return False
+
+
+def verify_v278_publication_ledger(ledger, *, registry, trusted_root, expected_head,
+                                   root_activation_digest, expected_activation_digest,
+                                   **anchors):
+    """Independent read-only audit requires the sealed v278 catalog."""
+    try:
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)):
+            return False
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                history, root_activation_digest, expected_activation_digest, policy, sealed=True) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v279: portable external authority seal; external custody is not simulated.
+def v279_authority_seal_message(*, registry, trusted_root, expected_head,
+                                policy_digest, activation_digest, protocol_version,
+                                sequence, previous_seal_digest, signer_pins):
+    """Canonical, domain-separated message for two independent external witnesses."""
+    if (type(registry) is not str or not 1 <= len(registry) <= 256
+            or type(trusted_root) is not tuple or len(trusted_root) != 3
+            or type(expected_head) is not tuple or len(expected_head) != 3
+            or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)
+            or not 0 <= expected_head[0] - trusted_root[0] <= 4096
+            or type(protocol_version) is not int or protocol_version != 279
+            or type(sequence) is not int or not 1 <= sequence <= 2**63 - 1
+            or type(signer_pins) is not tuple or len(signer_pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (policy_digest, activation_digest, previous_seal_digest, *signer_pins))
+            or signer_pins[0] >= signer_pins[1]):
+        raise ValueError("invalid external authority seal context")
+    return b"PALACO-PP:EXTERNAL-AUTHORITY-SEAL:v279\x00" + json.dumps(
+        [registry, protocol_version, sequence,
+         [trusted_root[0], trusted_root[1].hex(), trusted_root[2].hex()],
+         [expected_head[0], expected_head[1].hex(), expected_head[2].hex()],
+         policy_digest.hex(), activation_digest.hex(), previous_seal_digest.hex(),
+         [p.hex() for p in signer_pins]], ensure_ascii=True,
+        separators=(",", ":")).encode("ascii")
+
+
+def v279_authority_seal_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 8192
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(sig) is not bytes or len(sig) != 64 for sig in signatures)):
+        raise ValueError("invalid external authority seal")
+    return hashlib.sha256(b"PALACO-PP:EXTERNAL-AUTHORITY-RECEIPT:v279\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def verify_v279_external_authority_seal(ledger, *, registry, trusted_root,
+                                        expected_head, root_activation_digest,
+                                        expected_activation_digest, protocol_version,
+                                        minimum_protocol_version, seal_sequence,
+                                        minimum_seal_sequence, previous_seal_digest,
+                                        expected_seal_digest, external_signer_pins,
+                                        seal_keys, seal_signatures, **anchors):
+    """Verify an exact externally retained seal and v278 custody snapshot.
+
+    Expected digest, version/sequence floors and signer pins MUST originate
+    outside this ledger. A caller that rolls back all external inputs defeats
+    this local check; no network, remote custody or issuance is performed.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(ledger) is not str or not ledger or ledger == ":memory:"
+                or type(minimum_protocol_version) is not int
+                or type(protocol_version) is not int
+                or not 279 <= minimum_protocol_version <= protocol_version
+                or type(minimum_seal_sequence) is not int
+                or type(seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= seal_sequence
+                or type(expected_seal_digest) is not bytes or len(expected_seal_digest) != 32
+                or type(seal_keys) is not tuple or len(seal_keys) != 2
+                or type(seal_signatures) is not tuple or len(seal_signatures) != 2
+                or any(type(k) is not bytes or len(k) != 32 for k in seal_keys)
+                or any(type(sig) is not bytes or len(sig) != 64 for sig in seal_signatures)
+                or type(trusted_root) is not tuple or len(trusted_root) != 3
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v276_anchor(*trusted_root) or not _v276_anchor(*expected_head)):
+            return False
+        history = _v278_history(registry, anchors)
+        if history is None or history[-1][3] > expected_head[0]:
+            return False
+        pins = tuple(hashlib.sha256(key).digest() for key in seal_keys)
+        if pins != external_signer_pins:
+            return False
+        # External seal witnesses must be distinct from all historical custody
+        # witnesses (including retired keys) and governance keys.
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        if set(pins).intersection(internal):
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        message = v279_authority_seal_message(
+            registry=registry, trusted_root=trusted_root, expected_head=expected_head,
+            policy_digest=policy, activation_digest=expected_activation_digest,
+            protocol_version=protocol_version, sequence=seal_sequence,
+            previous_seal_digest=previous_seal_digest, signer_pins=pins)
+        if v279_authority_seal_digest(message, seal_keys, seal_signatures) != expected_seal_digest:
+            return False
+        for key, signature in zip(seal_keys, seal_signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        connection = sqlite3.connect(Path(ledger).resolve(strict=True).as_uri() + "?mode=ro",
+                                     uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            return _v278_audit_locked(connection, registry, trusted_root, expected_head,
+                history, root_activation_digest, expected_activation_digest, policy, sealed=True) is True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
+# v280: separate synthetic custody journal for a fixed external witness pair.
+_V280_SQL = (
+    "CREATE TABLE seal_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, sequence INTEGER NOT NULL, generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL, seal BLOB NOT NULL)",
+    "CREATE TABLE seal_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), sequence INTEGER NOT NULL, generation INTEGER NOT NULL, checkpoint BLOB NOT NULL, publication BLOB NOT NULL, seal BLOB NOT NULL)",
+    "CREATE TABLE seal_history (sequence INTEGER PRIMARY KEY, generation INTEGER NOT NULL UNIQUE, checkpoint BLOB NOT NULL, publication BLOB NOT NULL, seal BLOB NOT NULL UNIQUE, activation BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, sig1 BLOB NOT NULL, sig2 BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable seal custody'); END"
+    for table in ("seal_root", "seal_history") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable seal custody'); END"
+    for table, predicate in (("seal_root", "singleton=NEW.singleton"),
+        ("seal_history", "sequence=NEW.sequence OR generation=NEW.generation OR seal=NEW.seal"))
+)
+
+
+def _v280_anchor(anchor):
+    return (type(anchor) is tuple and len(anchor) == 5
+            and type(anchor[0]) is int and 0 <= anchor[0] <= 2**63 - 1
+            and _v276_anchor(*anchor[1:4])
+            and type(anchor[4]) is bytes and len(anchor[4]) == 32)
+
+
+def _v280_context(registry, trusted_root, policy, pins):
+    # Reuse canonical validation but keep the context in its own hash domain.
+    message = v279_authority_seal_message(
+        registry=registry, trusted_root=trusted_root, expected_head=trusted_root,
+        policy_digest=policy, activation_digest=bytes(32), protocol_version=279,
+        sequence=1, previous_seal_digest=bytes(32), signer_pins=pins)
+    return hashlib.sha256(b"PALACO-PP:SEAL-CUSTODY-CONTEXT:v280\x00" + message).digest()
+
+
+def _v280_catalog(connection, *, succession=False, quarantine=False):
+    rows = connection.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 32").fetchall()
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in (_V280_SQL +
+                    (_V282_SQL if succession else ()) +
+                    (_V284_SQL if quarantine else ()))]
+    expected.extend(("index", name, None) for name in
+                    ("sqlite_autoindex_seal_history_1", "sqlite_autoindex_seal_history_2"))
+    if quarantine:
+        expected.append(("index", "sqlite_autoindex_seal_conflict_1", None))
+    return sorted(rows) == sorted(expected)
+
+
+def initialize_v280_seal_journal(journal, *, registry, trusted_root, policy_digest,
+                                  external_signer_pins, seal_root):
+    """Bootstrap only from an independently trusted seal-custody checkpoint."""
+    try:
+        if (type(journal) is not str or not journal or journal == ":memory:"
+                or not _v280_anchor(seal_root)
+                or not 0 <= seal_root[1] - trusted_root[0] <= 4096):
+            return False
+        context = _v280_context(registry, trusted_root, policy_digest, external_signer_pins)
+        db = sqlite3.connect(Path(journal).resolve().as_uri() + "?mode=rwc",
+                             uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V280_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.seal_root VALUES (1,?,?,?,?,?,?)", (context, *seal_root))
+            db.execute("INSERT INTO main.seal_head VALUES (1,?,?,?,?,?)", seal_root)
+            if not _v280_catalog(db):
+                return False
+            db.commit()
+            return True
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def _v280_audit_locked(db, *, registry, trusted_root, policy, pins, seal_root, seal_head):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v280_anchor(seal_root) or not _v280_anchor(seal_head)
+            or not 0 <= seal_head[0] - seal_root[0] <= 4096
+            or seal_head[0] - seal_root[0] != seal_head[1] - seal_root[1]
+            or not 0 <= seal_root[1] - trusted_root[0] <= 4096
+            or not 0 <= seal_head[1] - trusted_root[0] <= 4096
+            or not _v280_catalog(db)):
+        return False
+    context = _v280_context(registry, trusted_root, policy, pins)
+    if db.execute("SELECT * FROM main.seal_root LIMIT 2").fetchall() != [(1, context, *seal_root)]:
+        return False
+    if db.execute("SELECT * FROM main.seal_head LIMIT 2").fetchall() != [(1, *seal_head)]:
+        return False
+    previous = seal_root
+    for sequence, generation, checkpoint, publication, digest, activation, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.seal_history ORDER BY sequence LIMIT 4097"):
+        candidate = (sequence, generation, checkpoint, publication, digest)
+        if (not _v280_anchor(candidate) or sequence != previous[0] + 1
+                or generation != previous[1] + 1):
+            return False
+        keys, signatures = (k1, k2), (s1, s2)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return False
+        message = v279_authority_seal_message(
+            registry=registry, trusted_root=trusted_root, expected_head=candidate[1:4],
+            policy_digest=policy, activation_digest=activation, protocol_version=279,
+            sequence=sequence, previous_seal_digest=previous[4], signer_pins=pins)
+        if v279_authority_seal_digest(message, keys, signatures) != digest:
+            return False
+        for key, sig in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, message)
+        previous = candidate
+    return previous == seal_head
+
+
+def _v280_publications_locked(source, db, *, registry, trusted_root, policy, history,
+                              root_activation_digest, seal_root, seal_head):
+    head = seal_head[1:4]
+    if history is None or history[-1][3] > head[0]:
+        return False
+    activation = _v272_activation_digest(history)
+    if not _v278_audit_locked(source, registry, trusted_root, head, history,
+            root_activation_digest, activation, policy, sealed=True):
+        return False
+    # Bind every retained seal, not merely the tip, to this exact verified
+    # publication snapshot and the roster history active at its generation.
+    checkpoints = {trusted_root[0]: trusted_root[1:]}
+    for generation, checkpoint, publication in source.execute(
+            "SELECT generation,checkpoint,publication FROM main.publication_history ORDER BY generation LIMIT 4097"):
+        checkpoints[generation] = (checkpoint, publication)
+    if checkpoints.get(seal_root[1]) != seal_root[2:4]:
+        return False
+    index = 0
+    active_digest = _v272_activation_digest(history[:1])
+    for generation, checkpoint, publication, activation in db.execute(
+            "SELECT generation,checkpoint,publication,activation FROM main.seal_history ORDER BY sequence LIMIT 4097"):
+        if checkpoints.get(generation) != (checkpoint, publication):
+            return False
+        while index + 1 < len(history) and history[index + 1][3] <= generation:
+            index += 1
+            active_digest = _v272_activation_digest(history[:index + 1])
+        if activation != active_digest:
+            return False
+    return True
+
+
+def _v280_paths(journal, ledger):
+    if any(type(p) is not str or not p or p == ":memory:" for p in (journal, ledger)):
+        raise ValueError("invalid custody path")
+    j, l = Path(journal).resolve(strict=True), Path(ledger).resolve(strict=True)
+    if j.samefile(l):
+        raise ValueError("custody databases must differ")
+    return j, l
+
+
+def append_v280_seal(journal, ledger, *, registry, trusted_root, root_activation_digest,
+                     seal_root, previous_seal_head, expected_seal_head,
+                     minimum_protocol_version, minimum_seal_sequence,
+                     external_signer_pins, seal_keys, seal_signatures, **anchors):
+    """Atomically store one externally signed seal with independently supplied anchors."""
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(previous_seal_head)
+                or not _v280_anchor(expected_seal_head)
+                or expected_seal_head[0] != previous_seal_head[0] + 1
+                or expected_seal_head[1] != previous_seal_head[1] + 1
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]
+                or type(seal_keys) is not tuple or len(seal_keys) != 2
+                or type(seal_signatures) is not tuple or len(seal_signatures) != 2):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        if set(external_signer_pins).intersection(internal):
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        common = dict(registry=registry, trusted_root=trusted_root, policy=policy,
+                      pins=external_signer_pins, seal_root=seal_root)
+        db = sqlite3.connect(j.as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if not _v280_audit_locked(db, seal_head=previous_seal_head, **common):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                db.execute("INSERT INTO main.seal_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (*expected_seal_head, _v272_activation_digest(history),
+                            *seal_keys, *seal_signatures))
+                result = db.execute("UPDATE main.seal_head SET sequence=?,generation=?,checkpoint=?,"
+                    "publication=?,seal=? WHERE singleton=1 AND sequence=? AND generation=? "
+                    "AND checkpoint=? AND publication=? AND seal=?",
+                    (*expected_seal_head, *previous_seal_head))
+                if (result.rowcount != 1
+                        or not _v280_audit_locked(db, seal_head=expected_seal_head, **common)
+                        or not _v280_publications_locked(source, db, registry=registry,
+                            trusted_root=trusted_root, policy=policy, history=history,
+                            root_activation_digest=root_activation_digest,
+                            seal_root=seal_root, seal_head=expected_seal_head)):
+                    return False
+                db.commit()
+                return True
+            finally:
+                source.close()
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def verify_v280_seal_journal(journal, ledger, *, registry, trusted_root, root_activation_digest,
+                              seal_root, expected_seal_head, minimum_protocol_version,
+                              minimum_seal_sequence, external_signer_pins, **anchors):
+    """Read-only cross-audit against external exact head and version/sequence floors."""
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        if set(external_signer_pins).intersection(internal):
+            return False
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if not _v280_audit_locked(db, registry=registry, trusted_root=trusted_root,
+                    policy=policy, pins=external_signer_pins, seal_root=seal_root,
+                    seal_head=expected_seal_head):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                return _v280_publications_locked(source, db, registry=registry,
+                    trusted_root=trusted_root, policy=policy, history=history,
+                    root_activation_digest=root_activation_digest,
+                    seal_root=seal_root, seal_head=expected_seal_head) is True
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return False
+
+
+
+# v281: external witness succession, in a domain distinct from internal rosters.
+def v281_external_roster_digest(context, epoch, pins, previous_digest,
+                                 effective_sequence, predecessor_seal):
+    if (type(epoch) is not int or not 1 <= epoch <= 2**63 - 1
+            or type(effective_sequence) is not int or not 1 <= effective_sequence <= 2**63 - 1
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, previous_digest, predecessor_seal, *pins))
+            or pins[0] >= pins[1]):
+        raise ValueError("invalid external witness roster")
+    return hashlib.sha256(b"PALACO-PP:EXTERNAL-WITNESS-ROSTER:v281\x00" +
+        json.dumps([context.hex(), epoch, [p.hex() for p in pins],
+                    previous_digest.hex(), effective_sequence, predecessor_seal.hex()],
+                   separators=(",", ":")).encode("ascii")).digest()
+
+
+def v281_external_succession_message(context, previous_epoch, previous_digest,
+                                      successor_digest):
+    if (type(previous_epoch) is not int or not 1 <= previous_epoch < 2**63 - 1
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, previous_digest, successor_digest))):
+        raise ValueError("invalid external witness succession")
+    return (b"PALACO-PP:EXTERNAL-WITNESS-SUCCESSION:v281\x00" + context +
+            previous_epoch.to_bytes(8, "big") + previous_digest + successor_digest)
+
+
+def verify_v281_external_witness_succession(*, context, seal_root, initial_pins,
+        initial_roster_digest, transitions, forbidden_pins, minimum_epoch,
+        minimum_roster_digest, final_epoch, final_roster_digest):
+    """Authenticate roster history; actual activation is checked in the seal audit."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (not _v280_anchor(seal_root) or type(transitions) is not tuple
+                or len(transitions) > 1024 or type(forbidden_pins) is not tuple
+                or len(forbidden_pins) > 2050
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or type(minimum_epoch) is not int or type(final_epoch) is not int
+                or not 1 <= minimum_epoch <= final_epoch == len(transitions) + 1
+                or any(type(d) is not bytes or len(d) != 32 for d in
+                       (initial_roster_digest, minimum_roster_digest, final_roster_digest))):
+            return None
+        forbidden = set(forbidden_pins)
+        activation = seal_root[0] + 1
+        digest = v281_external_roster_digest(context, 1, initial_pins, bytes(32),
+                                             activation, seal_root[4])
+        if digest != initial_roster_digest or set(initial_pins).intersection(forbidden):
+            return None
+        pins = initial_pins
+        history = [(1, pins, digest, activation, seal_root[4])]
+        retired = set()
+
+        def verify_pair(keys, signatures, expected, message):
+            if (type(keys) is not tuple or len(keys) != 2
+                    or type(signatures) is not tuple or len(signatures) != 2
+                    or any(type(k) is not bytes or len(k) != 32 for k in keys)
+                    or any(type(s) is not bytes or len(s) != 64 for s in signatures)
+                    or tuple(hashlib.sha256(k).digest() for k in keys) != expected):
+                raise ValueError("external signature pair")
+            for key, signature in zip(keys, signatures):
+                Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+
+        for epoch, transition in enumerate(transitions, start=2):
+            if type(transition) is not tuple or len(transition) != 7:
+                return None
+            successor, sequence, predecessor, old_keys, old_sigs, new_keys, new_sigs = transition
+            successor_digest = v281_external_roster_digest(
+                context, epoch, successor, digest, sequence, predecessor)
+            if (sequence <= activation or successor == pins
+                    or set(successor).intersection(retired | forbidden)):
+                return None
+            message = v281_external_succession_message(context, epoch - 1, digest,
+                                                       successor_digest)
+            verify_pair(old_keys, old_sigs, pins, message)
+            verify_pair(new_keys, new_sigs, successor, message)
+            retired.update(set(pins) - set(successor))
+            pins, digest, activation = successor, successor_digest, sequence
+            history.append((epoch, pins, digest, activation, predecessor))
+        if (history[minimum_epoch - 1][2] != minimum_roster_digest
+                or digest != final_roster_digest):
+            return None
+        return tuple(history)
+    except Exception:
+        return None
+
+
+def _v281_seals_locked(db, *, registry, trusted_root, policy, seal_root,
+                       seal_head, witness_history, succession=False, quarantine=False):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v280_anchor(seal_root) or not _v280_anchor(seal_head)
+            or not 0 <= seal_head[0] - seal_root[0] <= 4096
+            or seal_head[0] - seal_root[0] != seal_head[1] - seal_root[1]
+            or not 0 <= seal_root[1] - trusted_root[0] <= 4096
+            or not 0 <= seal_head[1] - trusted_root[0] <= 4096
+            or not _v280_catalog(db, succession=succession, quarantine=quarantine)):
+        return False
+    context = _v280_context(registry, trusted_root, policy, witness_history[0][1])
+    if (db.execute("SELECT * FROM main.seal_root LIMIT 2").fetchall() != [(1, context, *seal_root)]
+            or db.execute("SELECT * FROM main.seal_head LIMIT 2").fetchall() != [(1, *seal_head)]):
+        return False
+    index = 0
+    previous = seal_root
+    for sequence, generation, checkpoint, publication, digest, activation, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.seal_history ORDER BY sequence LIMIT 4097"):
+        candidate = (sequence, generation, checkpoint, publication, digest)
+        if (not _v280_anchor(candidate) or sequence != previous[0] + 1
+                or generation != previous[1] + 1):
+            return False
+        if index + 1 < len(witness_history) and witness_history[index + 1][3] == sequence:
+            index += 1
+            if witness_history[index][4] != previous[4]:
+                return False
+        pins = witness_history[index][1]
+        keys, signatures = (k1, k2), (s1, s2)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return False
+        message = v279_authority_seal_message(
+            registry=registry, trusted_root=trusted_root, expected_head=candidate[1:4],
+            policy_digest=policy, activation_digest=activation, protocol_version=279,
+            sequence=sequence, previous_seal_digest=previous[4], signer_pins=pins)
+        if v279_authority_seal_digest(message, keys, signatures) != digest:
+            return False
+        for key, sig in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, message)
+        previous = candidate
+    return previous == seal_head and index == len(witness_history) - 1
+
+
+def verify_v281_external_seal_history(journal, ledger, *, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, **anchors):
+    """Read-only rotation-aware audit with externally anchored roster and seal tips.
+
+    Does not migrate v280 or enable a rotation-aware writer. External transition
+    evidence and all floors are caller-retained, not obtained from the journal.
+    """
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witness_history = verify_v281_external_witness_succession(
+            context=context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witness_history is None or witness_history[-1][3] > expected_seal_head[0]:
+            return False
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if not _v281_seals_locked(db, registry=registry, trusted_root=trusted_root,
+                    policy=policy, seal_root=seal_root, seal_head=expected_seal_head,
+                    witness_history=witness_history):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                return _v280_publications_locked(source, db, registry=registry,
+                    trusted_root=trusted_root, policy=policy, history=history,
+                    root_activation_digest=root_activation_digest,
+                    seal_root=seal_root, seal_head=expected_seal_head) is True
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return False
+
+
+
+# v282: durable, append-only succession evidence in the same custody transaction.
+_V282_SQL = (
+    "CREATE TABLE seal_succession_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE seal_succession (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable succession'); END"
+    for table in ("seal_succession_root", "seal_succession") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable succession'); END"
+    for table, predicate in (("seal_succession_root", "singleton=NEW.singleton"),
+                             ("seal_succession", "epoch=NEW.epoch"))
+)
+
+
+def _v282_transition_bytes(transition):
+    # Input has already passed v281 cryptographic and strict type verification.
+    pins, sequence, predecessor, old_keys, old_sigs, new_keys, new_sigs = transition
+    return json.dumps([[p.hex() for p in pins], sequence, predecessor.hex(),
+                       [k.hex() for k in old_keys], [s.hex() for s in old_sigs],
+                       [k.hex() for k in new_keys], [s.hex() for s in new_sigs]],
+                      separators=(",", ":")).encode("ascii")
+
+
+def _v282_evidence_locked(db, initial_digest, transitions):
+    expected = [(epoch, _v282_transition_bytes(t))
+                for epoch, t in enumerate(transitions, start=2)]
+    return (db.execute("SELECT * FROM main.seal_succession_root LIMIT 2").fetchall()
+            == [(1, initial_digest)] and db.execute(
+                "SELECT epoch,evidence FROM main.seal_succession ORDER BY epoch LIMIT 1025"
+            ).fetchall() == expected)
+
+
+def _v282_run(journal, ledger, *, operation, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, previous_seal_head=None,
+        previous_roster_digest=None, seal_keys=None, seal_signatures=None,
+        quarantine_pins=None, quarantine_origin=None, **anchors):
+    """Single custody write transaction; publication source is independently read-only."""
+    try:
+        if (operation not in ("seal", "append", "verify", "seal_quarantine",
+                                  "append_quarantine", "verify_quarantine")
+                or not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witnesses = verify_v281_external_witness_succession(
+            context=context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witnesses is None or witnesses[-1][3] > expected_seal_head[0]:
+            return False
+        common = dict(registry=registry, trusted_root=trusted_root, policy=policy,
+                      seal_root=seal_root)
+        quarantine = operation.endswith("_quarantine")
+        read_only = operation in ("verify", "verify_quarantine")
+        if quarantine:
+            for entry in witnesses:
+                internal.update(entry[1])
+            qcontext = v283_attestation_context(context, seal_root,
+                        external_initial_roster_digest, quarantine_pins)
+            if (set(quarantine_pins).intersection(internal)
+                    or type(quarantine_origin) is not bytes or len(quarantine_origin) != 32):
+                return False
+            qconfig = (1, qcontext, quarantine_origin, *quarantine_pins)
+        mode = "ro" if read_only else "rw"
+        db = sqlite3.connect(j.as_uri() + "?mode=" + mode, uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if read_only:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+            else:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+            if operation == "seal":
+                if not _v281_seals_locked(db, seal_head=expected_seal_head,
+                        witness_history=witnesses, **common):
+                    return False
+                for sql in _V282_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.seal_succession_root VALUES (1,?)",
+                           (external_initial_roster_digest,))
+                for epoch, transition in enumerate(external_transitions, start=2):
+                    db.execute("INSERT INTO main.seal_succession VALUES (?,?)",
+                               (epoch, _v282_transition_bytes(transition)))
+            elif operation == "seal_quarantine":
+                if (not _v281_seals_locked(db, seal_head=expected_seal_head,
+                            witness_history=witnesses, succession=True, **common)
+                        or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                    external_transitions)):
+                    return False
+                for sql in _V284_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.seal_quarantine_root VALUES (?,?,?,?,?)", qconfig)
+            elif operation in ("append", "append_quarantine"):
+                if quarantine and not _v284_clear_locked(db, qconfig):
+                    return False
+                if (not _v280_anchor(previous_seal_head)
+                        or expected_seal_head[0] != previous_seal_head[0] + 1
+                        or expected_seal_head[1] != previous_seal_head[1] + 1
+                        or type(previous_roster_digest) is not bytes
+                        or len(previous_roster_digest) != 32
+                        or type(seal_keys) is not tuple or len(seal_keys) != 2
+                        or type(seal_signatures) is not tuple or len(seal_signatures) != 2):
+                    return False
+                prior = tuple(e for e in witnesses if e[3] <= previous_seal_head[0])
+                if (not prior or len(witnesses) - len(prior) not in (0, 1)
+                        or prior[-1][2] != previous_roster_digest
+                        or not _v281_seals_locked(db, seal_head=previous_seal_head,
+                                witness_history=prior, succession=True, quarantine=quarantine, **common)
+                        or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                    external_transitions[:len(prior)-1])):
+                    return False
+                if len(witnesses) != len(prior):
+                    db.execute("INSERT INTO main.seal_succession VALUES (?,?)",
+                               (witnesses[-1][0], _v282_transition_bytes(external_transitions[-1])))
+                db.execute("INSERT INTO main.seal_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (*expected_seal_head, _v272_activation_digest(history),
+                            *seal_keys, *seal_signatures))
+                result = db.execute("UPDATE main.seal_head SET sequence=?,generation=?,checkpoint=?,"
+                    "publication=?,seal=? WHERE singleton=1 AND sequence=? AND generation=? "
+                    "AND checkpoint=? AND publication=? AND seal=?",
+                    (*expected_seal_head, *previous_seal_head))
+                if result.rowcount != 1:
+                    return False
+            if (not _v281_seals_locked(db, seal_head=expected_seal_head,
+                        witness_history=witnesses, succession=True, quarantine=quarantine, **common)
+                    or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                external_transitions)):
+                return False
+            if quarantine and not _v284_clear_locked(db, qconfig):
+                return False
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                if not _v280_publications_locked(source, db, registry=registry,
+                        trusted_root=trusted_root, policy=policy, history=history,
+                        root_activation_digest=root_activation_digest,
+                        seal_root=seal_root, seal_head=expected_seal_head):
+                    return False
+                if not read_only:
+                    db.commit()
+                return True
+            finally:
+                source.close()
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def seal_v282_succession_journal(journal, ledger, **anchors):
+    """Explicit migration; older writers reject the additional catalog objects."""
+    return _v282_run(journal, ledger, operation="seal", **anchors)
+
+
+def append_v282_external_seal(journal, ledger, **anchors):
+    """Store optional successor evidence, new seal and head as one transaction."""
+    return _v282_run(journal, ledger, operation="append", **anchors)
+
+
+def verify_v282_succession_journal(journal, ledger, **anchors):
+    """Require sealed catalog and independently anchored exact transition history."""
+    return _v282_run(journal, ledger, operation="verify", **anchors)
+
+
+
+# v283: independent checkpoint attestations; never an authorization verdict.
+def v283_attestation_context(custody_context, seal_root, initial_roster_digest, pins):
+    if (not _v280_anchor(seal_root) or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (custody_context, initial_roster_digest, *pins))
+            or pins[0] >= pins[1]):
+        raise ValueError("attestation context")
+    return hashlib.sha256(b"PALACO-PP:SUCCESSION-ATTESTATION-CONTEXT:v283\x00" +
+        custody_context + seal_root[0].to_bytes(8, "big") +
+        seal_root[1].to_bytes(8, "big") + b"".join(seal_root[2:]) +
+        initial_roster_digest + b"".join(pins)).digest()
+
+
+def v283_evidence_digest(initial_roster_digest, transitions):
+    if (type(initial_roster_digest) is not bytes or len(initial_roster_digest) != 32
+            or type(transitions) is not tuple or len(transitions) > 1024):
+        raise ValueError("attestation evidence")
+    digest = hashlib.sha256(b"PALACO-PP:SUCCESSION-EVIDENCE-ROOT:v283\x00" +
+                            initial_roster_digest).digest()
+    for transition in transitions:
+        evidence = _v282_transition_bytes(transition)
+        if len(evidence) > 4096:
+            raise ValueError("attestation evidence bound")
+        digest = hashlib.sha256(b"PALACO-PP:SUCCESSION-EVIDENCE-STEP:v283\x00" +
+                                digest + len(evidence).to_bytes(4, "big") + evidence).digest()
+    return digest
+
+
+def v283_checkpoint_message(context, head, epoch, roster_digest, evidence_digest,
+                             predecessor):
+    if (not _v280_anchor(head) or head[0] < 1
+            or type(epoch) is not int or not 1 <= epoch <= 1025
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, roster_digest, evidence_digest, predecessor))):
+        raise ValueError("attestation checkpoint")
+    return (b"PALACO-PP:SUCCESSION-CHECKPOINT:v283\x00" + context +
+            head[0].to_bytes(8, "big") + head[1].to_bytes(8, "big") +
+            b"".join(head[2:]) + epoch.to_bytes(8, "big") +
+            roster_digest + evidence_digest + predecessor)
+
+
+def v283_checkpoint_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("attestation receipt")
+    return hashlib.sha256(b"PALACO-PP:SUCCESSION-CHECKPOINT-RECEIPT:v283\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v283_view(context, seal_root, origin, pins, records):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (type(origin) is not bytes or len(origin) != 32
+            or type(records) is not tuple or not 1 <= len(records) <= 4096):
+        return None
+    sequence, generation, predecessor = seal_root[0], seal_root[1], origin
+    result = []
+    for record in records:
+        if type(record) is not tuple or len(record) != 7:
+            return None
+        head, epoch, roster, evidence, previous, keys, signatures = record
+        if (not _v280_anchor(head) or head[0] != sequence + 1
+                or head[1] != generation + 1 or previous != predecessor):
+            return None
+        message = v283_checkpoint_message(context, head, epoch, roster, evidence, previous)
+        digest = v283_checkpoint_digest(message, keys, signatures)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return None
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        result.append((head, epoch, roster, evidence, digest))
+        sequence, generation, predecessor = head[0], head[1], digest
+    return tuple(result)
+
+
+def audit_v283_succession_checkpoints(journal, ledger, *, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, attestation_pins,
+        attestation_origin, expected_attestation_digest, primary_view, observed_view,
+        **anchors):
+    """Return VERIFIED, QUARANTINE (signed conflict), or DENY; never authorize.
+
+    Both views must be signed by the independently pinned checkpoint pair.
+    Exact tip, origin and all minimum anchors are external trust inputs.
+    A conflict proves incompatible signed claims, not two valid databases.
+    """
+    try:
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]
+                or type(expected_attestation_digest) is not bytes
+                or len(expected_attestation_digest) != 32):
+            return "DENY"
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return "DENY"
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        custody_context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witnesses = verify_v281_external_witness_succession(
+            context=custody_context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witnesses is None or witnesses[-1][3] > expected_seal_head[0]:
+            return "DENY"
+        for entry in witnesses:
+            internal.update(entry[1])
+        context = v283_attestation_context(custody_context, seal_root,
+                                           external_initial_roster_digest, attestation_pins)
+        if set(attestation_pins).intersection(internal):
+            return "DENY"
+        primary = _v283_view(context, seal_root, attestation_origin, attestation_pins, primary_view)
+        observed = _v283_view(context, seal_root, attestation_origin, attestation_pins, observed_view)
+        if primary is None or observed is None:
+            return "DENY"
+        # Compare signed claims, not signature encodings alone.
+        if any(a[:4] != b[:4] for a, b in zip(primary, observed)):
+            return "QUARANTINE"
+        if (len(primary) != len(observed) or primary[-1][0] != expected_seal_head
+                or primary[-1][4] != expected_attestation_digest
+                or observed[-1][4] != expected_attestation_digest):
+            return "DENY"
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if (not _v281_seals_locked(db, registry=registry, trusted_root=trusted_root,
+                        policy=policy, seal_root=seal_root, seal_head=expected_seal_head,
+                        witness_history=witnesses, succession=True)
+                    or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                external_transitions)):
+                return "DENY"
+            rows = db.execute("SELECT sequence,generation,checkpoint,publication,seal "
+                              "FROM main.seal_history ORDER BY sequence LIMIT 4097").fetchall()
+            if len(rows) != len(primary):
+                return "DENY"
+            index = 0
+            evidence = v283_evidence_digest(external_initial_roster_digest, ())
+            for row, claim in zip(rows, primary):
+                while index + 1 < len(witnesses) and witnesses[index+1][3] <= row[0]:
+                    index += 1
+                    evidence = v283_evidence_digest(external_initial_roster_digest,
+                                                    external_transitions[:index])
+                if claim[:4] != (tuple(row), witnesses[index][0], witnesses[index][2], evidence):
+                    return "DENY"
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                if not _v280_publications_locked(source, db, registry=registry,
+                        trusted_root=trusted_root, policy=policy, history=history,
+                        root_activation_digest=root_activation_digest,
+                        seal_root=seal_root, seal_head=expected_seal_head):
+                    return "DENY"
+                return "VERIFIED"
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return "DENY"
+
+
+
+# v284: same-database quarantine latch; no release or deletion API.
+_V284_SQL = (
+    "CREATE TABLE seal_quarantine_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, origin BLOB NOT NULL, pin1 BLOB NOT NULL, pin2 BLOB NOT NULL)",
+    "CREATE TABLE seal_conflict (digest BLOB PRIMARY KEY NOT NULL, evidence BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable quarantine'); END"
+    for table in ("seal_quarantine_root", "seal_conflict") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable quarantine'); END"
+    for table, predicate in (("seal_quarantine_root", "singleton=NEW.singleton"),
+                             ("seal_conflict", "digest=NEW.digest"))
+) + tuple(
+    "CREATE TRIGGER quarantine_block_" + table + " BEFORE " + op + " ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM seal_conflict) BEGIN SELECT RAISE(ABORT, 'active quarantine'); END"
+    for table, op in (("seal_history", "INSERT"), ("seal_succession", "INSERT"),
+                      ("seal_head", "UPDATE"))
+)
+
+
+def _v284_clear_locked(db, config):
+    return (_v280_catalog(db, succession=True, quarantine=True)
+            and db.execute("SELECT * FROM main.seal_quarantine_root LIMIT 2").fetchall() == [config]
+            and db.execute("SELECT 1 FROM main.seal_conflict LIMIT 1").fetchone() is None)
+
+
+def seal_v284_quarantine_journal(journal, ledger, **anchors):
+    """Explicit synthetic migration of an existing v282 journal."""
+    return _v282_run(journal, ledger, operation="seal_quarantine", **anchors)
+
+
+def append_v284_external_seal(journal, ledger, **anchors):
+    """Admission and quarantine check share the same BEGIN IMMEDIATE transaction."""
+    return _v282_run(journal, ledger, operation="append_quarantine", **anchors)
+
+
+def verify_v284_clear_journal(journal, ledger, **anchors):
+    """Return False if quarantined, malformed, or not independently verified."""
+    return _v282_run(journal, ledger, operation="verify_quarantine", **anchors)
+
+
+def _v284_encode_view(records):
+    return [[list(r[0][:2]) + [d.hex() for d in r[0][2:]],
+             r[1], r[2].hex(), r[3].hex(), r[4].hex(),
+             [k.hex() for k in r[5]], [sig.hex() for sig in r[6]]] for r in records]
+
+
+def _v284_decode_view(records):
+    if type(records) is not list or not 1 <= len(records) <= 4096:
+        raise ValueError("conflict view")
+    result = []
+    for r in records:
+        if type(r) is not list or len(r) != 7 or type(r[0]) is not list or len(r[0]) != 5:
+            raise ValueError("conflict record")
+        result.append((tuple(r[0][:2]) + tuple(bytes.fromhex(d) for d in r[0][2:]),
+                       r[1], bytes.fromhex(r[2]), bytes.fromhex(r[3]), bytes.fromhex(r[4]),
+                       tuple(bytes.fromhex(k) for k in r[5]),
+                       tuple(bytes.fromhex(sig) for sig in r[6])))
+    return tuple(result)
+
+
+def _v284_conflict_evidence(context, root, origin, pins, primary_view, observed_view):
+    primary = _v283_view(context, root, origin, pins, primary_view)
+    observed = _v283_view(context, root, origin, pins, observed_view)
+    if primary is None or observed is None:
+        return None
+    for index, (a, b) in enumerate(zip(primary, observed)):
+        if a[:4] != b[:4]:
+            # Preserve the complete signed prefixes up to the earliest conflict.
+            # Sort the pair so reversing observation order is idempotent.
+            views = [_v284_encode_view(v[:index+1]) for v in (primary_view, observed_view)]
+            views.sort(key=lambda v: json.dumps(v, separators=(",", ":")))
+            encoded = json.dumps(views, separators=(",", ":")).encode("ascii")
+            if len(encoded) > 8 * 1024 * 1024:
+                return None
+            return encoded
+    return None
+
+
+def _v284_conflict_digest(context, origin, evidence):
+    return hashlib.sha256(b"PALACO-PP:QUARANTINE-CONFLICT:v284\x00" +
+        context + origin + evidence).digest()
+
+
+def _v284_conflicts_locked(db, context, root, origin, pins):
+    if (not _v280_catalog(db, succession=True, quarantine=True)
+            or db.execute("SELECT * FROM main.seal_quarantine_root LIMIT 2").fetchall()
+                != [(1, context, origin, *pins)]
+            or db.execute("SELECT sequence,generation,checkpoint,publication,seal "
+                          "FROM main.seal_root LIMIT 2").fetchall() != [root]):
+        return None
+    rows = db.execute("SELECT digest,length(evidence) FROM main.seal_conflict "
+                      "ORDER BY digest LIMIT 17").fetchall()
+    if len(rows) > 16:
+        return None
+    digests = []
+    for digest, size in rows:
+        if (type(digest) is not bytes or len(digest) != 32
+                or type(size) is not int or not 1 <= size <= 8 * 1024 * 1024):
+            return None
+        evidence = db.execute("SELECT evidence FROM main.seal_conflict WHERE digest=?",
+                              (digest,)).fetchone()[0]
+        if type(evidence) is not bytes or _v284_conflict_digest(context, origin, evidence) != digest:
+            return None
+        value = json.loads(evidence)
+        if type(value) is not list or len(value) != 2:
+            return None
+        if _v284_conflict_evidence(context, root, origin, pins,
+                _v284_decode_view(value[0]), _v284_decode_view(value[1])) != evidence:
+            return None
+        digests.append(digest)
+    return tuple(digests)
+
+
+def _v284_conflict_store(journal, *, context, seal_root, attestation_origin,
+                         attestation_pins, primary_view=None, observed_view=None, write=False):
+    """Return a tuple of durable conflict digests, or None on invalid evidence/storage."""
+    try:
+        if (type(journal) is not str or not journal or journal == ":memory:"
+                or not _v280_anchor(seal_root)
+                or type(attestation_pins) is not tuple or len(attestation_pins) != 2
+                or any(type(d) is not bytes or len(d) != 32 for d in
+                       (context, attestation_origin, *attestation_pins))
+                or attestation_pins[0] >= attestation_pins[1]):
+            return None
+        origin, pins = attestation_origin, attestation_pins
+        mode = "rw" if write else "ro"
+        db = sqlite3.connect(Path(journal).resolve(strict=True).as_uri() + "?mode=" + mode,
+                             uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if write:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+            else:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+            existing = _v284_conflicts_locked(db, context, seal_root, origin, pins)
+            if existing is None or not write:
+                return existing
+            evidence = _v284_conflict_evidence(context, seal_root, origin, pins,
+                                               primary_view, observed_view)
+            if evidence is None:
+                return None
+            digest = _v284_conflict_digest(context, origin, evidence)
+            if digest not in existing:
+                if len(existing) >= 16:
+                    return None
+                db.execute("INSERT INTO main.seal_conflict VALUES (?,?)", (digest, evidence))
+            current = _v284_conflicts_locked(db, context, seal_root, origin, pins)
+            if current != tuple(sorted(set(existing) | {digest})):
+                return None
+            db.commit()
+            return current
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return None
+
+
+def record_v284_signed_conflict(journal, **anchors):
+    """Retain authenticated conflicting claims; no authorization or release."""
+    return _v284_conflict_store(journal, write=True, **anchors)
+
+
+def audit_v284_conflict_register(journal, **anchors):
+    """Independently replay retained evidence; None is fail-closed."""
+    return _v284_conflict_store(journal, write=False, **anchors)
+
+
+
+# v285: independently signed recovery decisions; never release quarantine.
+def v285_recovery_message(context, seal_head, roster_digest, conflict_digests,
+                          decision, plan_digest, sequence, predecessor, tribunal_pins):
+    if (not _v280_anchor(seal_head) or seal_head[0] < 1
+            or type(sequence) is not int or not 1 <= sequence <= 2**63 - 1
+            or type(decision) is not str
+            or decision not in ("KEEP_QUARANTINE", "RECOMMEND_RECOVERY")
+            or type(conflict_digests) is not tuple or not 1 <= len(conflict_digests) <= 16
+            or type(tribunal_pins) is not tuple or len(tribunal_pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, roster_digest, plan_digest, predecessor,
+                    *conflict_digests, *tribunal_pins))
+            or tuple(sorted(set(conflict_digests))) != conflict_digests
+            or tribunal_pins[0] >= tribunal_pins[1]):
+        raise ValueError("invalid recovery decision")
+    return b"PALACO-PP:RECOVERY-TRIBUNAL:v285\x00" + json.dumps(
+        [context.hex(), [seal_head[0], seal_head[1], *[d.hex() for d in seal_head[2:]]],
+         roster_digest.hex(), [d.hex() for d in conflict_digests], decision,
+         plan_digest.hex(), sequence, predecessor.hex(), [d.hex() for d in tribunal_pins]],
+        separators=(",", ":")).encode("ascii")
+
+
+def v285_recovery_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 4096
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid recovery receipt")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-RECEIPT:v285\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def verify_v285_recovery_decision(journal, ledger, *, registry, trusted_root,
+        root_activation_digest, seal_root, expected_seal_head, minimum_protocol_version,
+        minimum_seal_sequence, external_initial_pins, external_initial_roster_digest,
+        external_transitions, external_minimum_epoch, external_minimum_roster_digest,
+        external_final_epoch, external_final_roster_digest, quarantine_pins,
+        quarantine_origin, tribunal_pins, tribunal_keys, tribunal_signatures,
+        conflict_digests, decision, plan_digest, decision_sequence, minimum_decision_sequence,
+        previous_decision_digest, expected_decision_digest, **anchors):
+    """Read-only recovery recommendation bound to a complete quarantined snapshot.
+
+    Expected digest, predecessor, sequence floor and tribunal pins are independently
+    retained trust inputs. The plan digest is a commitment, not execution proof.
+    No verdict here permits a write, release, migration or identity issuance.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (not _v280_anchor(seal_root) or not _v280_anchor(expected_seal_head)
+                or type(minimum_protocol_version) is not int or minimum_protocol_version != 279
+                or type(minimum_seal_sequence) is not int
+                or not 1 <= minimum_seal_sequence <= expected_seal_head[0]
+                or type(minimum_decision_sequence) is not int
+                or type(decision_sequence) is not int
+                or not 1 <= minimum_decision_sequence <= decision_sequence
+                or type(expected_decision_digest) is not bytes or len(expected_decision_digest) != 32
+                or type(quarantine_origin) is not bytes or len(quarantine_origin) != 32):
+            return "DENY"
+        j, l = _v280_paths(journal, ledger)
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return "DENY"
+        internal = set(anchors["governance_pins"])
+        for entry in history:
+            internal.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, root_activation_digest,
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        context = _v280_context(registry, trusted_root, policy, external_initial_pins)
+        witnesses = verify_v281_external_witness_succession(
+            context=context, seal_root=seal_root, initial_pins=external_initial_pins,
+            initial_roster_digest=external_initial_roster_digest, transitions=external_transitions,
+            forbidden_pins=tuple(sorted(internal)), minimum_epoch=external_minimum_epoch,
+            minimum_roster_digest=external_minimum_roster_digest,
+            final_epoch=external_final_epoch, final_roster_digest=external_final_roster_digest)
+        if witnesses is None or witnesses[-1][3] > expected_seal_head[0]:
+            return "DENY"
+        for entry in witnesses:
+            internal.update(entry[1])
+        qcontext = v283_attestation_context(context, seal_root,
+                                           external_initial_roster_digest, quarantine_pins)
+        if set(quarantine_pins).intersection(internal):
+            return "DENY"
+        internal.update(quarantine_pins)
+        if set(tribunal_pins).intersection(internal):
+            return "DENY"
+        # Include the exact independently pinned quarantine origin in the decision domain.
+        recovery_context = hashlib.sha256(b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" +
+                                          qcontext + quarantine_origin).digest()
+        message = v285_recovery_message(recovery_context, expected_seal_head,
+            external_final_roster_digest, conflict_digests, decision, plan_digest,
+            decision_sequence, previous_decision_digest, tribunal_pins)
+        if (v285_recovery_digest(message, tribunal_keys, tribunal_signatures)
+                != expected_decision_digest
+                or tuple(hashlib.sha256(k).digest() for k in tribunal_keys) != tribunal_pins):
+            return "DENY"
+        for key, signature in zip(tribunal_keys, tribunal_signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        db = sqlite3.connect(j.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if (_v284_conflicts_locked(db, qcontext, seal_root, quarantine_origin,
+                                       quarantine_pins) != conflict_digests
+                    or not _v281_seals_locked(db, registry=registry, trusted_root=trusted_root,
+                        policy=policy, seal_root=seal_root, seal_head=expected_seal_head,
+                        witness_history=witnesses, succession=True, quarantine=True)
+                    or not _v282_evidence_locked(db, external_initial_roster_digest,
+                                                external_transitions)):
+                return "DENY"
+            source = sqlite3.connect(l.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            try:
+                source.execute("PRAGMA query_only=ON")
+                source.execute("PRAGMA trusted_schema=OFF")
+                source.execute("BEGIN")
+                if not _v280_publications_locked(source, db, registry=registry,
+                        trusted_root=trusted_root, policy=policy, history=history,
+                        root_activation_digest=root_activation_digest,
+                        seal_root=seal_root, seal_head=expected_seal_head):
+                    return "DENY"
+                return decision
+            finally:
+                source.close()
+        finally:
+            db.close()
+    except Exception:
+        return "DENY"
+
+
+
+# v286: separate append-only recovery advice custody, not execution authority.
+_V286_SQL = (
+    "CREATE TABLE recovery_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB NOT NULL, origin BLOB NOT NULL)",
+    "CREATE TABLE recovery_head (singleton INTEGER PRIMARY KEY CHECK(singleton=1), sequence INTEGER NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TABLE recovery_history (sequence INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, predecessor BLOB NOT NULL, conflicts BLOB NOT NULL, decision TEXT NOT NULL, plan BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, sig1 BLOB NOT NULL, sig2 BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable recovery'); END"
+    for table in ("recovery_root", "recovery_history") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable recovery'); END"
+    for table, predicate in (("recovery_root", "singleton=NEW.singleton"),
+                             ("recovery_history", "sequence=NEW.sequence OR digest=NEW.digest"))
+)
+
+
+def _v286_catalog(db, *, barrier=False, succession=False, conflict=False):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in (_V286_SQL +
+                    (_V287_SQL if barrier else ()) +
+                    (_V289_SQL if succession else ()) +
+                    (_V291_SQL if conflict else ()))]
+    expected.append(("index", "sqlite_autoindex_recovery_history_1", None))
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name LIMIT 64").fetchall())
+
+
+def _v286_anchor(anchor):
+    return (type(anchor) is tuple and len(anchor) == 2
+            and type(anchor[0]) is int and 0 <= anchor[0] <= 4096
+            and type(anchor[1]) is bytes and len(anchor[1]) == 32)
+
+
+def v286_recovery_context(context, seal_head, roster_digest, tribunal_pins):
+    # Reuse v285 canonical validation; never interpret this sentinel as advice.
+    message = v285_recovery_message(context, seal_head, roster_digest,
+        (bytes(32),), "KEEP_QUARANTINE", bytes(32), 1, bytes(32), tribunal_pins)
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-CUSTODY-CONTEXT:v286\x00" + message).digest()
+
+
+def _v293_legacy_recovery_writes_enabled():
+    """GO-13: no runtime option, caller token or database can enable legacy writes."""
+    return False
+
+
+def initialize_v286_recovery_journal(recovery, *, recovery_context, seal_head,
+        roster_digest, tribunal_pins, decision_origin):
+    """Historical bootstrap; disabled in the v293 candidate runtime."""
+    try:
+        if _v293_legacy_recovery_writes_enabled() is not True:
+            return False
+        if (type(recovery) is not str or not recovery or recovery == ":memory:"
+                or type(decision_origin) is not bytes or len(decision_origin) != 32):
+            return False
+        context = v286_recovery_context(recovery_context, seal_head, roster_digest,
+                                        tribunal_pins)
+        db = sqlite3.connect(Path(recovery).resolve().as_uri() + "?mode=rwc",
+                             uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V286_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.recovery_root VALUES (1,?,?)",
+                       (context, decision_origin))
+            db.execute("INSERT INTO main.recovery_head VALUES (1,0,?)", (decision_origin,))
+            if not _v286_catalog(db):
+                return False
+            db.commit()
+            return True
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def _v286_audit_locked(db, *, recovery_context, seal_head, roster_digest,
+        tribunal_pins, origin, head, current_conflicts, exact, barrier=False):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v286_anchor(head) or type(origin) is not bytes or len(origin) != 32
+            or not _v286_catalog(db, barrier=barrier)):
+        return False
+    context = v286_recovery_context(recovery_context, seal_head, roster_digest,
+                                    tribunal_pins)
+    if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
+            or db.execute("SELECT * FROM main.recovery_head LIMIT 2").fetchall() != [(1, *head)]):
+        return False
+    if barrier and db.execute("SELECT * FROM main.recovery_barrier LIMIT 2").fetchall() != [
+            (1, _v287_barrier_digest(context, origin))]:
+        return False
+    previous = (0, origin)
+    prior_conflicts = set()
+    for seq, digest, predecessor, packed, decision, plan, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.recovery_history ORDER BY sequence LIMIT 4097"):
+        if (not _v286_anchor((seq, digest)) or seq != previous[0]+1
+                or predecessor != previous[1] or type(packed) is not bytes
+                or not 32 <= len(packed) <= 512 or len(packed) % 32):
+            return False
+        conflicts = tuple(packed[i:i+32] for i in range(0, len(packed), 32))
+        if not prior_conflicts <= set(conflicts) <= set(current_conflicts):
+            return False
+        keys, signatures = (k1, k2), (s1, s2)
+        message = v285_recovery_message(recovery_context, seal_head, roster_digest,
+            conflicts, decision, plan, seq, predecessor, tribunal_pins)
+        if (v285_recovery_digest(message, keys, signatures) != digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != tribunal_pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        previous, prior_conflicts = (seq, digest), set(conflicts)
+    return previous == head and (not exact or prior_conflicts == set(current_conflicts))
+
+
+def _v286_run(recovery, journal, ledger, *, write, decision_origin,
+              previous_recovery_head=None, barrier=False, migrate=False, **anchors):
+    """Verify signed advice and append atomically in recovery custody only.
+
+    The quarantine and publication snapshots remain read-only. This is not a
+    distributed transaction: new conflicts can arrive after their verification.
+    A later audit requires the exact current conflict set and external tip.
+    """
+    try:
+        if (write is not False or migrate is not False) and (
+                _v293_legacy_recovery_writes_enabled() is not True):
+            return False
+        if type(recovery) is not str or not recovery or recovery == ":memory:":
+            return False
+        j, l = _v280_paths(journal, ledger)
+        path = Path(recovery).resolve(strict=True)
+        if path.samefile(j) or path.samefile(l):
+            return False
+        registry = anchors["registry"]
+        trusted_root = anchors["trusted_root"]
+        policy = _v278_policy_digest(registry, trusted_root, anchors["root_activation_digest"],
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        custody = _v280_context(registry, trusted_root, policy, anchors["external_initial_pins"])
+        qcontext = v283_attestation_context(custody, anchors["seal_root"],
+                    anchors["external_initial_roster_digest"], anchors["quarantine_pins"])
+        context = hashlib.sha256(
+                    b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" + qcontext +
+                    anchors["quarantine_origin"]).digest()
+        head = (anchors["decision_sequence"], anchors["expected_decision_digest"])
+        if not _v286_anchor(head) or head[0] < 1:
+            return False
+        common = dict(recovery_context=context, seal_head=anchors["expected_seal_head"],
+                      roster_digest=anchors["external_final_roster_digest"],
+                      tribunal_pins=anchors["tribunal_pins"], origin=decision_origin,
+                      current_conflicts=anchors["conflict_digests"])
+        if migrate and (write or not barrier):
+            return False
+        mode = "rw" if write or migrate else "ro"
+        db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=5, isolation_level=None)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            if write or migrate:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+                if write and (not _v286_anchor(previous_recovery_head)
+                        or head[0] != previous_recovery_head[0]+1
+                        or anchors["previous_decision_digest"] != previous_recovery_head[1]
+                        or not _v286_audit_locked(db, head=previous_recovery_head,
+                                                   exact=False, barrier=barrier, **common)):
+                    return False
+            else:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+            if verify_v285_recovery_decision(journal, ledger, **anchors) not in (
+                    "KEEP_QUARANTINE", "RECOMMEND_RECOVERY"):
+                return False
+            if write:
+                db.execute("INSERT INTO main.recovery_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*head, previous_recovery_head[1], b"".join(anchors["conflict_digests"]),
+                     anchors["decision"], anchors["plan_digest"],
+                     *anchors["tribunal_keys"], *anchors["tribunal_signatures"]))
+                result = db.execute("UPDATE main.recovery_head SET sequence=?,digest=? "
+                    "WHERE singleton=1 AND sequence=? AND digest=?", (*head, *previous_recovery_head))
+                if result.rowcount != 1:
+                    return False
+            if migrate:
+                if not _v286_audit_locked(db, head=head, exact=True, **common):
+                    return False
+                for sql in _V287_SQL:
+                    db.execute(sql)
+                custody_context = v286_recovery_context(context, common["seal_head"],
+                    common["roster_digest"], common["tribunal_pins"])
+                db.execute("INSERT INTO main.recovery_barrier VALUES (1,?)",
+                           (_v287_barrier_digest(custody_context, decision_origin),))
+            if not _v286_audit_locked(db, head=head, exact=True, barrier=barrier, **common):
+                return False
+            if write or migrate:
+                db.commit()
+            return True
+        finally:
+            if db.in_transaction:
+                db.rollback()
+            db.close()
+    except Exception:
+        return False
+
+
+def append_v286_recovery_decision(recovery, journal, ledger, **anchors):
+    """Durably append one signed recommendation; quarantine remains active."""
+    return _v286_run(recovery, journal, ledger, write=True, barrier=False, migrate=False, **anchors)
+
+
+def verify_v286_recovery_journal(recovery, journal, ledger, **anchors):
+    """Read-only replay against the independently supplied current advice receipt."""
+    return _v286_run(recovery, journal, ledger, write=False, barrier=False, migrate=False, **anchors)
+
+
+
+# v287: lock both source writers before recovery custody verification/commit.
+_V287_SQL = (
+    "CREATE TABLE recovery_barrier (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TRIGGER recovery_barrier_update BEFORE UPDATE ON recovery_barrier BEGIN SELECT RAISE(ABORT, 'immutable barrier'); END",
+    "CREATE TRIGGER recovery_barrier_delete BEFORE DELETE ON recovery_barrier BEGIN SELECT RAISE(ABORT, 'immutable barrier'); END",
+    "CREATE TRIGGER recovery_barrier_no_replace BEFORE INSERT ON recovery_barrier WHEN EXISTS (SELECT 1 FROM recovery_barrier) BEGIN SELECT RAISE(ABORT, 'immutable barrier'); END",
+)
+
+
+def _v287_barrier_digest(context, origin):
+    if any(type(d) is not bytes or len(d) != 32 for d in (context, origin)):
+        raise ValueError("invalid barrier context")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-CONFLICT-BARRIER:v287\x00" +
+                            context + origin).digest()
+
+
+def _v287_guarded(recovery, journal, ledger, *, operation, **anchors):
+    """Hold SQLite source writer reservations through the recovery commit.
+
+    Lock order: quarantine, publication, recovery. Source transactions never
+    mutate rows and are rolled back on exit. This is a local concurrency barrier,
+    not a distributed transaction, external custody proof or release mechanism.
+    Stable paths, SQLite locking semantics and cooperating storage are required.
+    """
+    try:
+        if operation != "verify" and _v293_legacy_recovery_writes_enabled() is not True:
+            return False
+        if (operation not in ("seal", "append", "verify")
+                or type(recovery) is not str or not recovery or recovery == ":memory:"
+                or any(k in anchors for k in ("barrier", "migrate", "write"))):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        path = Path(recovery).resolve(strict=True)
+        if path.samefile(j) or path.samefile(l):
+            return False
+        with contextlib.ExitStack() as stack:
+            for source in (j, l):
+                db = sqlite3.connect(source.as_uri() + "?mode=rw", uri=True,
+                                     timeout=5, isolation_level=None)
+                stack.callback(db.close)
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("BEGIN IMMEDIATE")
+                stack.callback(db.rollback)
+            return _v286_run(str(path), str(j), str(l), write=operation == "append",
+                             barrier=True, migrate=operation == "seal", **anchors)
+    except Exception:
+        return False
+
+
+def seal_v287_recovery_barrier(recovery, journal, ledger, **anchors):
+    """Seal a verified nonempty recovery journal; reject legacy writers thereafter."""
+    return _v287_guarded(recovery, journal, ledger, operation="seal", **anchors)
+
+
+def append_v287_recovery_decision(recovery, journal, ledger, **anchors):
+    """Append while both source write reservations are held."""
+    return _v287_guarded(recovery, journal, ledger, operation="append", **anchors)
+
+
+def verify_v287_recovery_barrier(recovery, journal, ledger, **anchors):
+    """Verify all three journals under local writer reservations; no row changes."""
+    return _v287_guarded(recovery, journal, ledger, operation="verify", **anchors)
+
+
+
+# v288: tribunal-specific succession context, reusing the strict v281 four-signature protocol.
+def v288_tribunal_succession_context(recovery_context, seal_head, roster_digest,
+                                       initial_pins, decision_origin):
+    if type(decision_origin) is not bytes or len(decision_origin) != 32:
+        raise ValueError("invalid tribunal origin")
+    custody = v286_recovery_context(recovery_context, seal_head, roster_digest, initial_pins)
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-TRIBUNAL-SUCCESSION:v288\x00" +
+                            custody + decision_origin).digest()
+
+
+def verify_v288_tribunal_succession(*, context, seal_head, decision_origin,
+        initial_pins, initial_roster_digest, transitions, forbidden_pins,
+        minimum_epoch, minimum_roster_digest, final_epoch, final_roster_digest):
+    """Reuse the v281 transition grammar in a tribunal-specific trust context."""
+    try:
+        if not _v280_anchor(seal_head):
+            return None
+        root = (0, *seal_head[1:4], decision_origin)
+        return verify_v281_external_witness_succession(
+            context=context, seal_root=root, initial_pins=initial_pins,
+            initial_roster_digest=initial_roster_digest, transitions=transitions,
+            forbidden_pins=forbidden_pins, minimum_epoch=minimum_epoch,
+            minimum_roster_digest=minimum_roster_digest, final_epoch=final_epoch,
+            final_roster_digest=final_roster_digest)
+    except Exception:
+        return None
+
+
+def _v288_recovery_locked(db, *, recovery_context, seal_head, roster_digest,
+                           origin, head, current_conflicts, witnesses, succession=False, exact=True, conflict=False):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if (not _v286_anchor(head) or head[0] < 1
+            or type(origin) is not bytes or len(origin) != 32
+            or not _v286_catalog(db, barrier=True, succession=succession, conflict=conflict)):
+        return False
+    context = v286_recovery_context(recovery_context, seal_head, roster_digest, witnesses[0][1])
+    if (db.execute("SELECT * FROM main.recovery_root LIMIT 2").fetchall() != [(1, context, origin)]
+            or db.execute("SELECT * FROM main.recovery_head LIMIT 2").fetchall() != [(1, *head)]
+            or db.execute("SELECT * FROM main.recovery_barrier LIMIT 2").fetchall()
+                != [(1, _v287_barrier_digest(context, origin))]):
+        return False
+    previous = (0, origin)
+    prior_conflicts = set()
+    index = 0
+    for seq, digest, predecessor, packed, decision, plan, k1, k2, s1, s2 in db.execute(
+            "SELECT * FROM main.recovery_history ORDER BY sequence LIMIT 4097"):
+        if (not _v286_anchor((seq, digest)) or seq != previous[0]+1
+                or predecessor != previous[1] or type(packed) is not bytes
+                or not 32 <= len(packed) <= 512 or len(packed) % 32):
+            return False
+        if index+1 < len(witnesses) and witnesses[index+1][3] == seq:
+            index += 1
+            if witnesses[index][4] != predecessor:
+                return False
+        pins = witnesses[index][1]
+        conflicts = tuple(packed[i:i+32] for i in range(0, len(packed), 32))
+        if not prior_conflicts <= set(conflicts) <= set(current_conflicts):
+            return False
+        keys, signatures = (k1, k2), (s1, s2)
+        message = v285_recovery_message(recovery_context, seal_head, roster_digest,
+            conflicts, decision, plan, seq, predecessor, pins)
+        if (v285_recovery_digest(message, keys, signatures) != digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        previous, prior_conflicts = (seq, digest), set(conflicts)
+    return (previous == head and index == len(witnesses)-1
+            and (not exact or prior_conflicts == set(current_conflicts)))
+
+
+def _v289_run(recovery, journal, ledger, *, decision_origin, operation, 
+        previous_recovery_head=None, previous_tribunal_roster_digest=None,
+        tribunal_initial_pins, tribunal_initial_roster_digest, tribunal_transitions,
+        tribunal_minimum_epoch, tribunal_minimum_roster_digest,
+        tribunal_final_epoch, tribunal_final_roster_digest,
+        checkpoint_pins=None, checkpoint_origin=None, expected_checkpoint_digest=None,
+        primary_checkpoints=None, observed_checkpoints=None,
+        expected_conflict_digest=None, custody_pins=None, custody_keys=None,
+        custody_signatures=None, expected_custody_digest=None,
+        runtime_evidence=None, challenge_journal=None, challenge_root=None,
+        challenge_head=None, expected_challenge=None, challenge_authority=None, challenge_policy=None,
+        observed_challenge_anchor=None, external_challenge_custody=None, continuity_custody=None, **anchors):
+    """Verify or persist tribunal authority under three local writer reservations."""
+    try:
+        if operation in ("seal", "append") and _v293_legacy_recovery_writes_enabled() is not True:
+            return False
+        if (operation not in ("legacy_verify", "seal", "append", "verify", "checkpoint",
+                                 "conflict_record", "conflict_verify", "external_conflict_verify",
+                                 "external_conflict_restore", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume")
+                or type(recovery) is not str or not recovery or recovery == ":memory:"):
+            return False
+        j, l = _v280_paths(journal, ledger)
+        path = Path(recovery).resolve(strict=True)
+        if path.samefile(j) or path.samefile(l):
+            return False
+        registry = anchors["registry"]
+        trusted_root = anchors["trusted_root"]
+        history = _v278_history(registry, anchors)
+        if history is None:
+            return False
+        forbidden = set(anchors["governance_pins"])
+        for entry in history:
+            forbidden.update(entry[1])
+        policy = _v278_policy_digest(registry, trusted_root, anchors["root_activation_digest"],
+                                    anchors["roster_initial_digest"], anchors["governance_pins"])
+        custody = _v280_context(registry, trusted_root, policy, anchors["external_initial_pins"])
+        external = verify_v281_external_witness_succession(
+            context=custody, seal_root=anchors["seal_root"],
+            initial_pins=anchors["external_initial_pins"],
+            initial_roster_digest=anchors["external_initial_roster_digest"],
+            transitions=anchors["external_transitions"], forbidden_pins=tuple(sorted(forbidden)),
+            minimum_epoch=anchors["external_minimum_epoch"],
+            minimum_roster_digest=anchors["external_minimum_roster_digest"],
+            final_epoch=anchors["external_final_epoch"],
+            final_roster_digest=anchors["external_final_roster_digest"])
+        if external is None:
+            return False
+        for entry in external:
+            forbidden.update(entry[1])
+        qcontext = v283_attestation_context(custody, anchors["seal_root"],
+                    anchors["external_initial_roster_digest"], anchors["quarantine_pins"])
+        if set(anchors["quarantine_pins"]).intersection(forbidden):
+            return False
+        forbidden.update(anchors["quarantine_pins"])
+        recovery_context = hashlib.sha256(b"PALACO-PP:RECOVERY-CONTEXT:v285\x00" +
+                    qcontext + anchors["quarantine_origin"]).digest()
+        seal_head = anchors["expected_seal_head"]
+        roster = anchors["external_final_roster_digest"]
+        context = v288_tribunal_succession_context(recovery_context, seal_head, roster,
+                    tribunal_initial_pins, decision_origin)
+        witnesses = verify_v288_tribunal_succession(
+            context=context, seal_head=seal_head, decision_origin=decision_origin,
+            initial_pins=tribunal_initial_pins, initial_roster_digest=tribunal_initial_roster_digest,
+            transitions=tribunal_transitions, forbidden_pins=tuple(sorted(forbidden)),
+            minimum_epoch=tribunal_minimum_epoch, minimum_roster_digest=tribunal_minimum_roster_digest,
+            final_epoch=tribunal_final_epoch, final_roster_digest=tribunal_final_roster_digest)
+        head = (anchors["decision_sequence"], anchors["expected_decision_digest"])
+        if (witnesses is None or not _v286_anchor(head) or witnesses[-1][3] > head[0]
+                or witnesses[-1][1] != anchors["tribunal_pins"]):
+            return False
+        with contextlib.ExitStack() as stack:
+            for source in (j, l, path):
+                db = sqlite3.connect(source.as_uri() + "?mode=rw", uri=True,
+                                     timeout=5, isolation_level=None)
+                stack.callback(db.close)
+                db.execute("PRAGMA trusted_schema=OFF")
+                if source == path and operation in ("seal", "append", "conflict_record",
+                                                   "external_conflict_restore"):
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("PRAGMA recursive_triggers=ON")
+                db.execute("BEGIN IMMEDIATE")
+                stack.callback(db.rollback)
+            if verify_v285_recovery_decision(str(j), str(l), **anchors) not in (
+                    "KEEP_QUARANTINE", "RECOMMEND_RECOVERY"):
+                return False
+            common = dict(recovery_context=recovery_context, seal_head=seal_head,
+                          roster_digest=roster, origin=decision_origin,
+                          current_conflicts=anchors["conflict_digests"])
+            if operation == "legacy_verify":
+                return _v288_recovery_locked(db, head=head, witnesses=witnesses, **common) is True
+            if operation == "seal":
+                if not _v288_recovery_locked(db, head=head, witnesses=witnesses, **common):
+                    return False
+                for sql in _V289_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.tribunal_succession_root VALUES (1,?)",
+                           (tribunal_initial_roster_digest,))
+                for epoch, transition in enumerate(tribunal_transitions, start=2):
+                    db.execute("INSERT INTO main.tribunal_succession VALUES (?,?)",
+                               (epoch, _v282_transition_bytes(transition)))
+            elif operation == "append":
+                if (not _v286_anchor(previous_recovery_head)
+                        or head[0] != previous_recovery_head[0]+1
+                        or anchors["previous_decision_digest"] != previous_recovery_head[1]
+                        or type(previous_tribunal_roster_digest) is not bytes
+                        or len(previous_tribunal_roster_digest) != 32):
+                    return False
+                prior = tuple(e for e in witnesses if e[3] <= previous_recovery_head[0])
+                if (not prior or len(witnesses)-len(prior) not in (0, 1)
+                        or prior[-1][2] != previous_tribunal_roster_digest
+                        or not _v288_recovery_locked(db, head=previous_recovery_head,
+                            witnesses=prior, succession=True, exact=False, **common)
+                        or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
+                                                     tribunal_transitions[:len(prior)-1])):
+                    return False
+                if len(witnesses) != len(prior):
+                    db.execute("INSERT INTO main.tribunal_succession VALUES (?,?)",
+                               (witnesses[-1][0], _v282_transition_bytes(tribunal_transitions[-1])))
+                db.execute("INSERT INTO main.recovery_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (*head, previous_recovery_head[1], b"".join(anchors["conflict_digests"]),
+                     anchors["decision"], anchors["plan_digest"],
+                     *anchors["tribunal_keys"], *anchors["tribunal_signatures"]))
+                result = db.execute("UPDATE main.recovery_head SET sequence=?,digest=? "
+                    "WHERE singleton=1 AND sequence=? AND digest=?", (*head, *previous_recovery_head))
+                if result.rowcount != 1:
+                    return False
+            if (not _v288_recovery_locked(db, head=head, witnesses=witnesses,
+                                        succession=True, conflict=operation in ("conflict_verify",
+                                            "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"), **common)
+                    or not _v289_evidence_locked(db, tribunal_initial_roster_digest,
+                                                tribunal_transitions)):
+                return False
+            if operation in ("checkpoint", "conflict_record", "conflict_verify",
+                             "external_conflict_verify", "external_conflict_restore",
+                             "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                for entry in witnesses:
+                    forbidden.update(entry[1])
+                if set(checkpoint_pins).intersection(forbidden):
+                    return "DENY"
+                checkpoint_context = v290_checkpoint_context(context, checkpoint_pins,
+                                                              checkpoint_origin)
+                if operation in ("external_conflict_verify", "external_conflict_restore",
+                                 "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                    forbidden.update(checkpoint_pins)
+                    if not verify_v292_custody_receipt(
+                            checkpoint_context, head, expected_checkpoint_digest,
+                            expected_conflict_digest, custody_pins, custody_keys,
+                            custody_signatures, expected_custody_digest,
+                            forbidden_pins=tuple(sorted(forbidden))):
+                        return "DENY"
+                if operation in ("runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                    if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                        if type(runtime_evidence) is not dict:
+                            return "DENY"
+                        runtime_evidence = dict(runtime_evidence)
+                        if (not _v295_bytes(expected_challenge)
+                                or runtime_evidence.get("challenge") != expected_challenge):
+                            return "DENY"
+                    forbidden.update(custody_pins)
+                    if (type(runtime_evidence) is not dict or not verify_v294_runtime_attestation(
+                            checkpoint_context, expected_custody_digest,
+                            forbidden_pins=tuple(sorted(forbidden)), **runtime_evidence)):
+                        return "DENY"
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify", "runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                    if (type(expected_conflict_digest) is not bytes
+                            or len(expected_conflict_digest) != 32):
+                        return "DENY"
+                    rows = db.execute("SELECT singleton,digest,evidence FROM main.authority_conflict "
+                                      "LIMIT 2").fetchall()
+                    if len(rows) != 1 or rows[0][:2] != (1, expected_conflict_digest):
+                        return "DENY"
+                    evidence = rows[0][2]
+                    if _v291_conflict_digest(checkpoint_context, evidence) != expected_conflict_digest:
+                        return "DENY"
+                    primary_checkpoints, observed_checkpoints = _v291_decode_conflict(evidence)
+                verdict = _v290_checkpoints_locked(db, context=context, witnesses=witnesses,
+                    transitions=tribunal_transitions, checkpoint_pins=checkpoint_pins,
+                    checkpoint_origin=checkpoint_origin,
+                    expected_checkpoint_digest=expected_checkpoint_digest,
+                    primary_checkpoints=primary_checkpoints, observed_checkpoints=observed_checkpoints)
+                if operation == "checkpoint":
+                    return verdict
+                if verdict != "QUARANTINE":
+                    return "DENY"
+                if operation in ("runtime_challenge_consume", "runtime_issued_challenge_consume", "runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                    receipt = runtime_evidence["expected_digest"]
+                    if operation == "runtime_issued_challenge_consume":
+                        receipt = _v296_bound_consumption(checkpoint_context, expected_custody_digest,
+                            challenge_root, challenge_head, runtime_evidence, challenge_authority,
+                            tuple(sorted(forbidden)))
+                        if receipt is None:
+                            return "DENY"
+                    if operation in ("runtime_evidence_consume", "runtime_custody_consume", "runtime_continuity_consume"):
+                        if operation == "runtime_custody_consume" and type(external_challenge_custody) is not dict:
+                            return "DENY"
+                        if operation == "runtime_continuity_consume" and type(continuity_custody) is not dict:
+                            return "DENY"
+                        return _v297_store_locked(challenge_journal, challenge_root, challenge_head,
+                            checkpoint_context, expected_custody_digest, runtime_evidence,
+                            challenge_authority, challenge_policy, observed_challenge_anchor,
+                            tuple(sorted(forbidden)), (j, l, path),
+                            custody_gate=external_challenge_custody if operation == "runtime_custody_consume" else None,
+                            continuity_gate=continuity_custody if operation == "runtime_continuity_consume" else None)
+                    return _v295_consume_locked(challenge_journal, challenge_root, challenge_head,
+                        expected_challenge, receipt, (j, l, path))
+                if operation in ("conflict_verify", "external_conflict_verify", "runtime_conflict_verify"):
+                    return "QUARANTINE"
+                evidence = _v291_encode_conflict(primary_checkpoints, observed_checkpoints)
+                digest = _v291_conflict_digest(checkpoint_context, evidence)
+                if operation == "external_conflict_restore" and digest != expected_conflict_digest:
+                    return "DENY"
+                for sql in _V291_SQL:
+                    db.execute(sql)
+                db.execute("INSERT INTO main.authority_conflict VALUES (1,?,?)", (digest, evidence))
+                if not _v286_catalog(db, barrier=True, succession=True, conflict=True):
+                    return "DENY"
+                db.commit()
+                return digest
+            if operation in ("seal", "append"):
+                db.commit()
+            return True
+    except Exception:
+        return False
+
+
+
+# v289: immutable tribunal transition evidence in recovery custody.
+_V289_SQL = (
+    "CREATE TABLE tribunal_succession_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE tribunal_succession (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+) + tuple(
+    "CREATE TRIGGER " + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'immutable tribunal succession'); END"
+    for table in ("tribunal_succession_root", "tribunal_succession") for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER " + table + "_no_replace BEFORE INSERT ON " + table +
+    " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate +
+    ") BEGIN SELECT RAISE(ABORT, 'immutable tribunal succession'); END"
+    for table, predicate in (("tribunal_succession_root", "singleton=NEW.singleton"),
+                             ("tribunal_succession", "epoch=NEW.epoch"))
+)
+
+
+def _v289_evidence_locked(db, initial_digest, transitions):
+    expected = [(epoch, _v282_transition_bytes(t))
+                for epoch, t in enumerate(transitions, start=2)]
+    return (db.execute("SELECT * FROM main.tribunal_succession_root LIMIT 2").fetchall()
+            == [(1, initial_digest)] and db.execute(
+                "SELECT epoch,evidence FROM main.tribunal_succession ORDER BY epoch LIMIT 1025"
+            ).fetchall() == expected)
+
+
+def verify_v288_recovery_authority(recovery, journal, ledger, **anchors):
+    """Legacy read-only audit; refuses the new v289 catalog."""
+    return _v289_run(recovery, journal, ledger, operation="legacy_verify", **anchors)
+
+
+def seal_v289_tribunal_journal(recovery, journal, ledger, **anchors):
+    """Seal a verified nonempty v287 recovery journal; no quarantine release."""
+    return _v289_run(recovery, journal, ledger, operation="seal", **anchors)
+
+
+def append_v289_recovery_decision(recovery, journal, ledger, **anchors):
+    """Atomically persist optional tribunal succession, advice, and head."""
+    return _v289_run(recovery, journal, ledger, operation="append", **anchors)
+
+
+def verify_v289_tribunal_journal(recovery, journal, ledger, **anchors):
+    """Audit the sealed journal and exact externally anchored tribunal history."""
+    return _v289_run(recovery, journal, ledger, operation="verify", **anchors)
+
+
+
+# v290: independently pinned recovery-authority checkpoints, never execution authority.
+def v290_checkpoint_context(tribunal_context, pins, origin):
+    if (type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (tribunal_context, origin, *pins)) or pins[0] >= pins[1]):
+        raise ValueError("invalid recovery checkpoint context")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-AUTHORITY-CHECKPOINT-CONTEXT:v290\x00" +
+                            tribunal_context + origin + b"".join(pins)).digest()
+
+
+def v290_checkpoint_message(context, head, epoch, roster_digest, evidence_digest, predecessor):
+    if (not _v286_anchor(head) or head[0] < 1
+            or type(epoch) is not int or not 1 <= epoch <= 1025
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, roster_digest, evidence_digest, predecessor))):
+        raise ValueError("invalid recovery authority checkpoint")
+    return (b"PALACO-PP:RECOVERY-AUTHORITY-CHECKPOINT:v290\x00" + context +
+            head[0].to_bytes(8, "big") + head[1] + epoch.to_bytes(8, "big") +
+            roster_digest + evidence_digest + predecessor)
+
+
+def v290_checkpoint_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid recovery checkpoint receipt")
+    return hashlib.sha256(b"PALACO-PP:RECOVERY-AUTHORITY-RECEIPT:v290\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v290_view(context, origin, pins, records):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if type(records) is not tuple or not 1 <= len(records) <= 4096:
+        return None
+    previous = origin
+    result = []
+    for sequence, record in enumerate(records, start=1):
+        if type(record) is not tuple or len(record) != 7:
+            return None
+        head, epoch, roster, evidence, predecessor, keys, signatures = record
+        if not _v286_anchor(head) or head[0] != sequence or predecessor != previous:
+            return None
+        message = v290_checkpoint_message(context, head, epoch, roster, evidence, predecessor)
+        digest = v290_checkpoint_digest(message, keys, signatures)
+        if tuple(hashlib.sha256(k).digest() for k in keys) != pins:
+            return None
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        result.append((head, epoch, roster, evidence, digest))
+        previous = digest
+    return tuple(result)
+
+
+def v290_evidence_digest(initial_roster_digest, transitions):
+    if (type(initial_roster_digest) is not bytes or len(initial_roster_digest) != 32
+            or type(transitions) is not tuple or len(transitions) > 1024):
+        raise ValueError("invalid tribunal evidence")
+    digest = hashlib.sha256(b"PALACO-PP:TRIBUNAL-EVIDENCE-ROOT:v290\x00" +
+                            initial_roster_digest).digest()
+    for transition in transitions:
+        digest = _v290_evidence_step(digest, transition)
+    return digest
+
+
+def _v290_evidence_step(digest, transition):
+    evidence = _v282_transition_bytes(transition)
+    if len(evidence) > 4096:
+        raise ValueError("tribunal evidence bound")
+    return hashlib.sha256(b"PALACO-PP:TRIBUNAL-EVIDENCE-STEP:v290\x00" +
+                           digest + len(evidence).to_bytes(4, "big") + evidence).digest()
+
+
+def _v290_checkpoints_locked(db, *, context, witnesses, transitions,
+        checkpoint_pins, checkpoint_origin, expected_checkpoint_digest,
+        primary_checkpoints, observed_checkpoints):
+    """Compare signed views only after validating the primary against locked custody."""
+    if type(expected_checkpoint_digest) is not bytes or len(expected_checkpoint_digest) != 32:
+        return "DENY"
+    context = v290_checkpoint_context(context, checkpoint_pins, checkpoint_origin)
+    primary = _v290_view(context, checkpoint_origin, checkpoint_pins, primary_checkpoints)
+    observed = _v290_view(context, checkpoint_origin, checkpoint_pins, observed_checkpoints)
+    if primary is None or observed is None or primary[-1][4] != expected_checkpoint_digest:
+        return "DENY"
+    rows = db.execute("SELECT sequence,digest FROM main.recovery_history "
+                      "ORDER BY sequence LIMIT 4097").fetchall()
+    if len(rows) != len(primary):
+        return "DENY"
+    index = 0
+    evidence = v290_evidence_digest(witnesses[0][2], ())
+    for row, claim in zip(rows, primary):
+        while index+1 < len(witnesses) and witnesses[index+1][3] <= row[0]:
+            evidence = _v290_evidence_step(evidence, transitions[index])
+            index += 1
+        if claim[:4] != (tuple(row), witnesses[index][0], witnesses[index][2], evidence):
+            return "DENY"
+    # A shorter or longer observation is not itself equivocation.
+    if any(a[:4] != b[:4] for a, b in zip(primary, observed)):
+        return "QUARANTINE"
+    if len(primary) != len(observed) or observed[-1][4] != expected_checkpoint_digest:
+        return "DENY"
+    return "VERIFIED"
+
+
+def audit_v290_recovery_checkpoints(recovery, journal, ledger, **anchors):
+    """Read-only audit under all three writer reservations; never releases quarantine."""
+    verdict = _v289_run(recovery, journal, ledger, operation="checkpoint", **anchors)
+    return verdict if verdict in ("VERIFIED", "QUARANTINE") else "DENY"
+
+
+
+# v291: freeze the first authenticated split view in the recovery database.
+# A local freeze is not proof against wholesale database rollback. An external
+# custodian must retain the returned digest and the v290 primary checkpoint.
+_V291_SQL = (
+    "CREATE TABLE authority_conflict (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER authority_conflict_no_replace BEFORE INSERT ON authority_conflict "
+    "WHEN EXISTS (SELECT 1 FROM authority_conflict) "
+    "BEGIN SELECT RAISE(ABORT, 'permanent authority conflict'); END",
+) + tuple(
+    "CREATE TRIGGER authority_conflict_" + op.lower() + " BEFORE " + op +
+    " ON authority_conflict BEGIN SELECT RAISE(ABORT, 'permanent authority conflict'); END"
+    for op in ("UPDATE", "DELETE")
+) + tuple(
+    "CREATE TRIGGER v291_freeze_" + table + "_" + op.lower() + " BEFORE " + op +
+    " ON " + table + " BEGIN SELECT RAISE(ABORT, 'permanent authority conflict'); END"
+    for table, op in (("recovery_head", "INSERT"), ("recovery_head", "UPDATE"),
+                      ("recovery_head", "DELETE"), ("recovery_history", "INSERT"),
+                      ("tribunal_succession", "INSERT"))
+)
+
+_V291_RECORD_SIZE = 336
+_V291_MAX_EVIDENCE = 8 + 8192 * _V291_RECORD_SIZE
+
+
+def _v291_encode_conflict(primary, observed):
+    """Fixed-width representation of both complete, already verified v290 views."""
+    parts = []
+    for view in (primary, observed):
+        if type(view) is not tuple or not 1 <= len(view) <= 4096:
+            raise ValueError("invalid conflict view")
+        parts.append(len(view).to_bytes(4, "big"))
+        for head, epoch, roster, evidence, predecessor, keys, signatures in view:
+            parts.append(head[0].to_bytes(8, "big") + head[1] +
+                         epoch.to_bytes(8, "big") + roster + evidence + predecessor +
+                         b"".join(keys + signatures))
+    return b"".join(parts)
+
+
+def _v291_decode_conflict(payload):
+    if (type(payload) is not bytes or not 8 <= len(payload) <= _V291_MAX_EVIDENCE):
+        raise ValueError("invalid conflict evidence")
+    offset = 0
+    views = []
+    for _ in range(2):
+        if offset + 4 > len(payload):
+            raise ValueError("missing view count")
+        count = int.from_bytes(payload[offset:offset+4], "big")
+        offset += 4
+        if not 1 <= count <= 4096 or offset + count * _V291_RECORD_SIZE > len(payload):
+            raise ValueError("invalid view length")
+        view = []
+        for _ in range(count):
+            r = payload[offset:offset+_V291_RECORD_SIZE]
+            offset += _V291_RECORD_SIZE
+            view.append(((int.from_bytes(r[:8], "big"), r[8:40]),
+                         int.from_bytes(r[40:48], "big"), r[48:80], r[80:112],
+                         r[112:144], (r[144:176], r[176:208]),
+                         (r[208:272], r[272:336])))
+        views.append(tuple(view))
+    if offset != len(payload):
+        raise ValueError("trailing conflict evidence")
+    return tuple(views)
+
+
+def _v291_conflict_digest(context, evidence):
+    if (type(context) is not bytes or len(context) != 32
+            or type(evidence) is not bytes or not 8 <= len(evidence) <= _V291_MAX_EVIDENCE):
+        raise ValueError("invalid conflict digest input")
+    return hashlib.sha256(b"PALACO-PP:PERMANENT-AUTHORITY-CONFLICT:v291\x00" +
+                          context + len(evidence).to_bytes(4, "big") + evidence).digest()
+
+
+def record_v291_authority_conflict(recovery, journal, ledger, **anchors):
+    """Return a custody digest only after committing authentic conflicting views."""
+    result = _v289_run(recovery, journal, ledger, operation="conflict_record", **anchors)
+    return result if type(result) is bytes and len(result) == 32 else None
+
+
+def audit_v291_authority_conflict(recovery, journal, ledger, **anchors):
+    """Reconstruct signed views using independently retained conflict and primary anchors."""
+    verdict = _v289_run(recovery, journal, ledger, operation="conflict_verify", **anchors)
+    return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+
+
+
+# v292: external conflict-only custody. No clearance or execution receipt exists.
+def v292_custody_message(context, head, primary_digest, conflict_digest, pins):
+    if (not _v286_anchor(head) or head[0] < 1
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, primary_digest, conflict_digest, *pins))
+            or pins[0] >= pins[1]):
+        raise ValueError("invalid external conflict custody")
+    return (b"PALACO-PP:EXTERNAL-CONFLICT-CUSTODY:v292\x00" + context +
+            head[0].to_bytes(8, "big") + head[1] + primary_digest +
+            conflict_digest + b"".join(pins))
+
+
+def v292_custody_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid custody receipt")
+    return hashlib.sha256(b"PALACO-PP:EXTERNAL-CONFLICT-RECEIPT:v292\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def verify_v292_custody_receipt(context, head, primary_digest, conflict_digest,
+                                pins, keys, signatures, expected_digest, *,
+                                forbidden_pins):
+    """Authenticate a positive conflict receipt against independent trust inputs."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        message = v292_custody_message(context, head, primary_digest, conflict_digest, pins)
+        if (type(expected_digest) is not bytes or len(expected_digest) != 32
+                or type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or v292_custody_digest(message, keys, signatures) != expected_digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def audit_v292_external_conflict(recovery, journal, ledger, **anchors):
+    """Revalidate externally anchored permanent conflict under three reservations.
+
+    Missing, altered or rolled-back local evidence is DENY, never clearance.
+    External pins and receipt digest must come from independent trusted custody.
+    """
+    verdict = _v289_run(recovery, journal, ledger, operation="external_conflict_verify",
+                        **anchors)
+    return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+
+
+def restore_v292_external_conflict(recovery, journal, ledger, **anchors):
+    """Reinstall only the exact externally anchored freeze on matching custody.
+
+    A valid receipt alone is insufficient: both original signed checkpoint
+    histories must be supplied and verified against the locked recovery journal.
+    Never changes a recovery decision or authorizes execution.
+    """
+    result = _v289_run(recovery, journal, ledger, operation="external_conflict_restore",
+                       **anchors)
+    return result if type(result) is bytes and len(result) == 32 else None
+
+
+
+# v293: an externally anchored, conflict-only decision boundary.
+# Legacy decision writers are disabled before any database is opened.
+def evaluate_v293_recovery_fence(recovery, journal, ledger, **anchors):
+    """The only positive forensic result is QUARANTINE, never write authority.
+
+    Missing or inconsistent external evidence remains DENY. Do not translate
+    a local historical audit's successful replay into a current authorization.
+    """
+    try:
+        verdict = audit_v292_external_conflict(recovery, journal, ledger, **anchors)
+        return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+    except Exception:
+        return "DENY"
+
+
+def append_v293_recovery_decision(recovery, journal, ledger, **anchors):
+    """GO-13 has no decision-writing authorization, even with valid custody."""
+    return False
+
+
+
+# v294: independent signed source attestation plus selected live-code reconciliation.
+# This is a cooperative Python process check, not hardware remote attestation.
+_V294_SOURCE_LIMIT = 4 * 1024 * 1024
+_V294_FENCE_FUNCTIONS = (
+    "_v293_legacy_recovery_writes_enabled", "initialize_v286_recovery_journal",
+    "_v286_run", "_v287_guarded", "_v289_run",
+    "append_v286_recovery_decision", "seal_v287_recovery_barrier",
+    "append_v287_recovery_decision", "seal_v289_tribunal_journal",
+    "append_v289_recovery_decision", "append_v293_recovery_decision",
+    "evaluate_v293_recovery_fence", "verify_v292_custody_receipt",
+    "audit_v292_external_conflict", "verify_v294_runtime_attestation",
+    "_v294_active_source_matches", "evaluate_v294_attested_recovery_fence",
+    "_v295_bytes", "_v295_step", "_v295_challenge_head",
+    "initialize_v295_challenge_journal", "_v295_consume_locked",
+    "consume_v295_attested_recovery_challenge",
+    "v296_anchor_message", "v296_issuance_message", "v296_authority_digest",
+    "_v296_verify_authority", "_v296_bound_consumption",
+    "consume_v296_issued_recovery_challenge", "audit_v296_published_challenge_head",
+    "_v297_policy", "_v297_pack_receipt", "_v297_unpack_receipt", "_v297_encode",
+    "_v297_decode", "_v297_replay", "_v297_conflict_valid", "_v297_catalog",
+    "_v297_audit_locked", "initialize_v297_evidence_journal", "_v297_store_locked",
+    "consume_v297_evidence_challenge", "audit_v297_evidence_journal",
+    "_v298_policy_digest", "_v298_snapshot_locked", "v298_custody_message",
+    "_v298_verify_seal", "snapshot_v298_evidence_journal",
+    "audit_v298_external_custody", "restore_v298_external_conflict",
+    "_v299_binding", "_v299_marker_locked", "_v299_gate_locked",
+    "migrate_v299_custody_gate", "snapshot_v299_custody_journal",
+    "audit_v299_custody_journal", "consume_v299_custody_challenge",
+    "v300_custody_message", "_v300_encode", "_v300_decode", "_v300_record_valid",
+    "_v300_progress", "_v300_prefixes_locked", "_v300_history_locked", "_v300_accept_locked",
+    "migrate_v300_custody_continuity", "snapshot_v300_custody_continuity",
+    "audit_v300_custody_continuity", "record_v300_custody_successor",
+    "consume_v300_continuity_challenge",
+    "v301_handoff_anchor", "v301_authority_root", "v301_transition_message",
+    "v301_transition_digest", "_v301_encode", "_v301_decode", "_v301_step",
+    "_v301_catalog", "_v301_audit_locked", "initialize_v301_authority_journal",
+    "audit_v301_authority_journal", "append_v301_authority_transition",
+    "v302_activation_message", "_v302_encode", "_v302_decode", "_v302_verify_activation",
+    "_v302_catalog", "_v302_audit_locked", "_v302_source_locked", "_v302_run",
+    "migrate_v302_activation_journal", "activate_v302_authority_transition",
+    "audit_v302_activation_journal",
+    "v303_checkpoint_message", "v303_runtime_message", "_v303_checkpoint_valid",
+    "_v303_verify_locked", "verify_v303_runtime_authority",
+)
+
+
+def v294_runtime_message(context, custody_digest, revision, protocol, source_digest,
+                         challenge, pins):
+    if (type(protocol) is not int or protocol != 294
+            or type(revision) is not str or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+            or type(pins) is not tuple or len(pins) != 2
+            or any(type(d) is not bytes or len(d) != 32 for d in
+                   (context, custody_digest, source_digest, challenge, *pins))
+            or challenge == bytes(32) or pins[0] >= pins[1]):
+        raise ValueError("invalid runtime attestation")
+    return (b"PALACO-PP:RUNTIME-FENCE-ATTESTATION:v294\x00" + context +
+            custody_digest + bytes.fromhex(revision) + protocol.to_bytes(4, "big") +
+            source_digest + challenge + b"".join(pins))
+
+
+def v294_runtime_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or any(type(k) is not bytes or len(k) != 32 for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid runtime receipt")
+    return hashlib.sha256(b"PALACO-PP:RUNTIME-FENCE-RECEIPT:v294\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v294_active_source_matches(expected_source_digest):
+    """Compare bounded source bytes and selected live functions without executing source."""
+    try:
+        path = Path(__file__).resolve(strict=True)
+        with path.open("rb") as stream:
+            source = stream.read(_V294_SOURCE_LIMIT + 1)
+        if not verify_external_integrity_evidence(
+                source, expected_source_digest, max_bytes=_V294_SOURCE_LIMIT):
+            return False
+        compiled = compile(source, str(path), "exec", dont_inherit=True,
+                           optimize=sys.flags.optimize)
+        syntax = ast.parse(source, filename=str(path))
+        names = _V294_FENCE_FUNCTIONS
+        if type(names) is not tuple or not names or len(set(names)) != len(names):
+            return False
+        for name in names:
+            codes = [c for c in compiled.co_consts
+                     if type(c) is types.CodeType and c.co_name == name]
+            nodes = [n for n in syntax.body if type(n) is ast.FunctionDef and n.name == name]
+            fn = globals().get(name)
+            if (len(codes) != 1 or len(nodes) != 1 or type(fn) is not types.FunctionType
+                    or fn.__globals__ is not globals() or fn.__closure__ is not None
+                    or Path(fn.__code__.co_filename).resolve() != path
+                    or fn.__code__ != codes[0]):
+                return False
+            args = nodes[0].args
+            positional = tuple(ast.literal_eval(d) for d in args.defaults) or None
+            keyword = {a.arg: ast.literal_eval(d) for a, d in
+                       zip(args.kwonlyargs, args.kw_defaults) if d is not None} or None
+            if fn.__defaults__ != positional or fn.__kwdefaults__ != keyword:
+                return False
+        return _v293_legacy_recovery_writes_enabled() is False
+    except Exception:
+        return False
+
+
+def verify_v294_runtime_attestation(context, custody_digest, *, revision, protocol,
+        source_digest, challenge, pins, keys, signatures, expected_digest, forbidden_pins):
+    """External pins, revision, digest and one-use challenge are trusted inputs.
+
+    No remote challenge service or replay store is implemented here.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        message = v294_runtime_message(context, custody_digest, revision, protocol,
+                                       source_digest, challenge, pins)
+        if (type(expected_digest) is not bytes or len(expected_digest) != 32
+                or type(forbidden_pins) is not tuple
+                or any(type(p) is not bytes or len(p) != 32 for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or v294_runtime_digest(message, keys, signatures) != expected_digest
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return _v294_active_source_matches(source_digest) is True
+    except Exception:
+        return False
+
+
+def evaluate_v294_attested_recovery_fence(recovery, journal, ledger, **anchors):
+    """Reconcile signed runtime evidence and permanent custody under local reservations."""
+    try:
+        verdict = _v289_run(recovery, journal, ledger, operation="runtime_conflict_verify",
+                            **anchors)
+        return "QUARANTINE" if verdict == "QUARANTINE" else "DENY"
+    except Exception:
+        return "DENY"
+
+
+
+# v295: durable one-use runtime challenge consumption, not authorization.
+_V295_SQL = (
+    "CREATE TABLE runtime_challenge_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE runtime_challenge (sequence INTEGER PRIMARY KEY, challenge BLOB NOT NULL UNIQUE, receipt BLOB NOT NULL, digest BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_root_no_update BEFORE UPDATE ON runtime_challenge_root BEGIN SELECT RAISE(ABORT, 'immutable root'); END",
+    "CREATE TRIGGER runtime_root_no_delete BEFORE DELETE ON runtime_challenge_root BEGIN SELECT RAISE(ABORT, 'immutable root'); END",
+    "CREATE TRIGGER runtime_root_no_replace BEFORE INSERT ON runtime_challenge_root WHEN EXISTS (SELECT 1 FROM runtime_challenge_root) BEGIN SELECT RAISE(ABORT, 'immutable root'); END",
+    "CREATE TRIGGER runtime_challenge_no_update BEFORE UPDATE ON runtime_challenge BEGIN SELECT RAISE(ABORT, 'immutable challenge'); END",
+    "CREATE TRIGGER runtime_challenge_no_delete BEFORE DELETE ON runtime_challenge BEGIN SELECT RAISE(ABORT, 'immutable challenge'); END",
+    "CREATE TRIGGER runtime_challenge_no_replace BEFORE INSERT ON runtime_challenge WHEN EXISTS (SELECT 1 FROM runtime_challenge WHERE sequence=NEW.sequence OR challenge=NEW.challenge) BEGIN SELECT RAISE(ABORT, 'immutable challenge'); END",
+)
+
+
+def _v295_bytes(value):
+    return type(value) is bytes and len(value) == 32 and value != bytes(32)
+
+
+def _v295_step(previous, sequence, challenge, receipt):
+    return hashlib.sha256(b"PALACO-PP:RUNTIME-CHALLENGE-CONSUMPTION:v295\x00" +
+        previous + sequence.to_bytes(4, "big") + challenge + receipt).digest()
+
+
+def _v295_challenge_head(db, root):
+    if not _v295_bytes(root):
+        return None
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V295_SQL]
+    expected.append(("index", "sqlite_autoindex_runtime_challenge_1", None))
+    actual = db.execute("SELECT type,name,sql FROM main.sqlite_schema LIMIT 10").fetchall()
+    if sorted(expected) != sorted(actual):
+        return None
+    if db.execute("SELECT singleton,digest FROM main.runtime_challenge_root LIMIT 2").fetchall() != [(1, root)]:
+        return None
+    previous, sequence, seen = root, 0, set()
+    for seq, challenge, receipt, digest in db.execute(
+            "SELECT sequence,challenge,receipt,digest FROM main.runtime_challenge ORDER BY sequence LIMIT 4097"):
+        sequence += 1
+        if (sequence > 4096 or type(seq) is not int or seq != sequence
+                or not _v295_bytes(challenge) or not _v295_bytes(receipt)
+                or challenge in seen or digest != _v295_step(previous, seq, challenge, receipt)):
+            return None
+        seen.add(challenge)
+        previous = digest
+    return (sequence, previous)
+
+
+def initialize_v295_challenge_journal(journal, root):
+    """Provision only an existing empty file; never recreate a missing journal."""
+    try:
+        if type(journal) is not str or not journal or not _v295_bytes(root):
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or path.stat().st_size != 0:
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return None
+            for sql in _V295_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_challenge_root VALUES (1,?)", (root,))
+            if _v295_challenge_head(db, root) != (0, root):
+                return None
+            db.commit()
+            return (0, root)
+    except Exception:
+        return None
+
+
+def _v295_consume_locked(journal, root, head, challenge, receipt, reserved_paths):
+    """Consume only after the v294 audit under the three source reservations.
+
+    The latest journal head and challenge must be independently provisioned.
+    Local storage cannot detect rollback of both the journal and external head.
+    """
+    try:
+        if (type(journal) is not str or not journal or not _v295_bytes(root)
+                or not _v286_anchor(head) or head[0] >= 4096
+                or not _v295_bytes(challenge) or not _v295_bytes(receipt)):
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or any(path.samefile(p) for p in reserved_paths):
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if _v295_challenge_head(db, root) != head:
+                return None
+            if db.execute("SELECT 1 FROM main.runtime_challenge WHERE challenge=?", (challenge,)).fetchone():
+                return None
+            next_head = (head[0] + 1, _v295_step(head[1], head[0] + 1, challenge, receipt))
+            db.execute("INSERT INTO main.runtime_challenge VALUES (?,?,?,?)",
+                       (next_head[0], challenge, receipt, next_head[1]))
+            if _v295_challenge_head(db, root) != next_head:
+                return None
+            db.commit()
+            return next_head
+    except Exception:
+        return None
+
+
+def consume_v295_attested_recovery_challenge(recovery, journal, ledger, **anchors):
+    """Return a quarantine-only consumption receipt or DENY, never authorization."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_challenge_consume",
+                           **anchors)
+        if _v286_anchor(result):
+            return ("QUARANTINE", result)
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+
+# v296: independent signed prior consumption head and challenge issuance.
+# All expected digests and pinned rosters are external trust inputs. A valid
+# signature does not establish that the external head is the latest published one.
+def v296_anchor_message(context, custody_digest, root, head, pins):
+    if (not all(_v295_bytes(v) for v in (context, custody_digest, root))
+            or not _v286_anchor(head) or not _v295_bytes(head[1])
+            or (head[0] == 0 and head[1] != root)
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid external challenge head")
+    return (b"PALACO-PP:CHALLENGE-ANCHOR:v296\x00" + context + custody_digest +
+            root + head[0].to_bytes(4, "big") + head[1] + b"".join(pins))
+
+
+def v296_issuance_message(context, custody_digest, root, head, anchor_digest,
+                          runtime_message, pins):
+    # Reuse the anchor field validator, then bind the exact intended runtime message.
+    v296_anchor_message(context, custody_digest, root, head, pins)
+    if (head[0] >= 4096 or not _v295_bytes(anchor_digest)
+            or type(runtime_message) is not bytes or not 1 <= len(runtime_message) <= 1024):
+        raise ValueError("invalid challenge issuance")
+    return (b"PALACO-PP:CHALLENGE-ISSUANCE:v296\x00" + context + custody_digest +
+            root + head[0].to_bytes(4, "big") + head[1] + anchor_digest +
+            hashlib.sha256(runtime_message).digest() + b"".join(pins))
+
+
+def v296_authority_digest(message, keys, signatures):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or type(keys) is not tuple or len(keys) != 2
+            or type(signatures) is not tuple or len(signatures) != 2
+            or not all(_v295_bytes(k) for k in keys)
+            or any(type(s) is not bytes or len(s) != 64 for s in signatures)):
+        raise ValueError("invalid challenge authority receipt")
+    return hashlib.sha256(b"PALACO-PP:CHALLENGE-AUTHORITY-RECEIPT:v296\x00" +
+        len(message).to_bytes(4, "big") + message + b"".join(keys + signatures)).digest()
+
+
+def _v296_verify_authority(message, evidence, forbidden_pins):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if (type(evidence) is not dict or set(evidence) !=
+                {"pins", "keys", "signatures", "expected_digest"}):
+            return False
+        pins, keys, signatures, expected = (evidence[k] for k in
+            ("pins", "keys", "signatures", "expected_digest"))
+        if (type(pins) is not tuple or len(pins) != 2
+                or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]
+                or type(forbidden_pins) is not tuple
+                or not all(_v295_bytes(p) for p in forbidden_pins)
+                or set(pins).intersection(forbidden_pins)
+                or not _v295_bytes(expected)
+                or v296_authority_digest(message, keys, signatures) != expected
+                or tuple(hashlib.sha256(k).digest() for k in keys) != pins):
+            return False
+        for key, signature in zip(keys, signatures):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return True
+    except Exception:
+        return False
+
+
+def _v296_bound_consumption(context, custody_digest, root, head,
+                            runtime_evidence, authority, forbidden_pins):
+    """Bind the issued challenge, prior signed head and runtime receipt to one digest."""
+    try:
+        if (type(authority) is not dict or set(authority) != {"anchor", "issuance"}
+                or type(runtime_evidence) is not dict):
+            return None
+        anchor, issuance = authority["anchor"], authority["issuance"]
+        if type(anchor) is not dict or type(issuance) is not dict:
+            return None
+        anchor, issuance = dict(anchor), dict(issuance)
+        runtime_pins = runtime_evidence["pins"]
+        prohibited = tuple(sorted(set(forbidden_pins).union(runtime_pins)))
+        anchor_message = v296_anchor_message(context, custody_digest, root, head, anchor["pins"])
+        if not _v296_verify_authority(anchor_message, anchor, prohibited):
+            return None
+        runtime_message = v294_runtime_message(context, custody_digest,
+            **{name: runtime_evidence[name] for name in
+               ("revision", "protocol", "source_digest", "challenge", "pins")})
+        issued_message = v296_issuance_message(context, custody_digest, root, head,
+            anchor["expected_digest"], runtime_message, issuance["pins"])
+        if not _v296_verify_authority(issued_message, issuance,
+                tuple(sorted(set(prohibited).union(anchor["pins"])))):
+            return None
+        receipt = runtime_evidence["expected_digest"]
+        if not _v295_bytes(receipt):
+            return None
+        return hashlib.sha256(b"PALACO-PP:ISSUED-CHALLENGE-CONSUMPTION:v296\x00" +
+            anchor["expected_digest"] + issuance["expected_digest"] + receipt).digest()
+    except Exception:
+        return None
+
+
+def consume_v296_issued_recovery_challenge(recovery, journal, ledger, **anchors):
+    """Require independent signed issuance and prior head; never authorize recovery."""
+    try:
+        result = _v289_run(recovery, journal, ledger,
+            operation="runtime_issued_challenge_consume", **anchors)
+        if _v286_anchor(result):
+            return ("QUARANTINE", result)
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+def audit_v296_published_challenge_head(journal, *, context, custody_digest,
+        root, head, anchor, forbidden_pins):
+    """Read-only reconciliation of an externally pinned, signed head.
+
+    This is not a network publication service or a freshness oracle.
+    """
+    try:
+        if type(journal) is not str or not journal or type(anchor) is not dict:
+            return False
+        anchor = dict(anchor)
+        message = v296_anchor_message(context, custody_digest, root, head, anchor["pins"])
+        if not _v296_verify_authority(message, anchor, forbidden_pins):
+            return False
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return _v295_challenge_head(db, root) == head
+    except Exception:
+        return False
+
+
+
+# v297: full authority evidence, fixed externally pinned roles, durable split-view.
+_V297_SQL = (
+    "CREATE TABLE runtime_authority_evidence (sequence INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TABLE runtime_anchor_conflict (singleton INTEGER PRIMARY KEY CHECK(singleton=1), evidence BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_evidence_no_update BEFORE UPDATE ON runtime_authority_evidence BEGIN SELECT RAISE(ABORT, 'immutable evidence'); END",
+    "CREATE TRIGGER runtime_evidence_no_delete BEFORE DELETE ON runtime_authority_evidence BEGIN SELECT RAISE(ABORT, 'immutable evidence'); END",
+    "CREATE TRIGGER runtime_evidence_no_replace BEFORE INSERT ON runtime_authority_evidence WHEN EXISTS (SELECT 1 FROM runtime_authority_evidence WHERE sequence=NEW.sequence) OR EXISTS (SELECT 1 FROM runtime_anchor_conflict) BEGIN SELECT RAISE(ABORT, 'immutable evidence'); END",
+    "CREATE TRIGGER runtime_conflict_no_update BEFORE UPDATE ON runtime_anchor_conflict BEGIN SELECT RAISE(ABORT, 'immutable conflict'); END",
+    "CREATE TRIGGER runtime_conflict_no_delete BEFORE DELETE ON runtime_anchor_conflict BEGIN SELECT RAISE(ABORT, 'immutable conflict'); END",
+    "CREATE TRIGGER runtime_conflict_no_replace BEFORE INSERT ON runtime_anchor_conflict WHEN EXISTS (SELECT 1 FROM runtime_anchor_conflict) BEGIN SELECT RAISE(ABORT, 'immutable conflict'); END",
+    "CREATE TRIGGER runtime_frozen_no_append BEFORE INSERT ON runtime_challenge WHEN EXISTS (SELECT 1 FROM runtime_anchor_conflict) BEGIN SELECT RAISE(ABORT, 'permanent conflict'); END",
+)
+
+
+def _v297_policy(policy, forbidden):
+    if (type(policy) is not tuple or len(policy) != 3
+            or any(type(p) is not tuple or len(p) != 2 or
+                   not all(_v295_bytes(x) for x in p) or p[0] >= p[1] for p in policy)):
+        return False
+    pins = policy[0] + policy[1] + policy[2]
+    return len(set(pins)) == 6 and not set(pins).intersection(forbidden)
+
+
+def _v297_pack_receipt(evidence):
+    if type(evidence) is not dict or set(evidence) != {"pins", "keys", "signatures", "expected_digest"}:
+        raise ValueError("receipt fields")
+    return [*[v.hex() for v in evidence["pins"] + evidence["keys"] + evidence["signatures"]],
+            evidence["expected_digest"].hex()]
+
+
+def _v297_unpack_receipt(fields):
+    if type(fields) is not list or len(fields) != 7:
+        raise ValueError("receipt length")
+    values = tuple(bytes.fromhex(v) for v in fields)
+    if any(v.hex() != raw for v, raw in zip(values, fields)):
+        raise ValueError("noncanonical receipt")
+    return dict(pins=values[:2], keys=values[2:4], signatures=values[4:6],
+                expected_digest=values[6])
+
+
+def _v297_encode(runtime, authority, observed=None):
+    base = {k: runtime[k] for k in ("pins", "keys", "signatures", "expected_digest")}
+    fields = [runtime["revision"], runtime["protocol"], runtime["source_digest"].hex(),
+              runtime["challenge"].hex(), _v297_pack_receipt(base),
+              _v297_pack_receipt(authority["anchor"]), _v297_pack_receipt(authority["issuance"])]
+    if observed is not None:
+        fields.append([observed["head"][0], observed["head"][1].hex(),
+                       _v297_pack_receipt(observed["receipt"])])
+    payload = json.dumps(fields, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(payload) > 8192:
+        raise ValueError("oversized evidence")
+    return payload
+
+
+def _v297_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 8192:
+        raise ValueError("evidence bounds")
+    f = json.loads(payload)
+    if type(f) is not list or len(f) not in (7, 8):
+        raise ValueError("evidence structure")
+    runtime = dict(_v297_unpack_receipt(f[4]), revision=f[0], protocol=f[1],
+                   source_digest=bytes.fromhex(f[2]), challenge=bytes.fromhex(f[3]))
+    authority = dict(anchor=_v297_unpack_receipt(f[5]), issuance=_v297_unpack_receipt(f[6]))
+    observed = None
+    if len(f) == 8:
+        if type(f[7]) is not list or len(f[7]) != 3:
+            raise ValueError("conflict structure")
+        observed = dict(head=(f[7][0], bytes.fromhex(f[7][1])),
+                        receipt=_v297_unpack_receipt(f[7][2]))
+    if _v297_encode(runtime, authority, observed) != payload:
+        raise ValueError("noncanonical evidence")
+    return runtime, authority, observed
+
+
+def _v297_replay(context, custody, root, head, runtime, authority, policy, forbidden):
+    # Historical signatures are checked without demanding historical source files
+    # equal the live runtime. Live source checks occur before new ingestion.
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        if not _v297_policy(policy, forbidden):
+            return None
+        if (runtime["pins"] != policy[0] or authority["anchor"]["pins"] != policy[1]
+                or authority["issuance"]["pins"] != policy[2]):
+            return None
+        message = v294_runtime_message(context, custody,
+            **{k: runtime[k] for k in ("revision", "protocol", "source_digest", "challenge", "pins")})
+        if (v294_runtime_digest(message, runtime["keys"], runtime["signatures"]) != runtime["expected_digest"]
+                or tuple(hashlib.sha256(k).digest() for k in runtime["keys"]) != policy[0]):
+            return None
+        for key, signature in zip(runtime["keys"], runtime["signatures"]):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, message)
+        return _v296_bound_consumption(context, custody, root, head, runtime, authority, forbidden)
+    except Exception:
+        return None
+
+
+def _v297_conflict_valid(context, custody, root, head, observed, policy, forbidden):
+    try:
+        other = observed["head"]
+        receipt = observed["receipt"]
+        if (type(observed) is not dict or set(observed) != {"head", "receipt"}
+                or not _v286_anchor(other) or other[0] != head[0] or other[1] == head[1]
+                or receipt["pins"] != policy[1]):
+            return False
+        message = v296_anchor_message(context, custody, root, other, policy[1])
+        return _v296_verify_authority(message, receipt,
+            tuple(sorted(set(forbidden).union(policy[0], policy[2]))))
+    except Exception:
+        return False
+
+
+def _v297_catalog(db, *, gated=False):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V295_SQL + _V297_SQL + (_V299_SQL if gated else ()) + (_V300_SQL if gated == "v300" else ())]
+    expected.append(("index", "sqlite_autoindex_runtime_challenge_1", None))
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 40").fetchall())
+
+
+def _v297_audit_locked(db, context, custody, root, policy, forbidden, *, gated=False):
+    if not _v297_catalog(db, gated=gated) or not _v297_policy(policy, forbidden):
+        return None
+    if not all(_v295_bytes(v) for v in (context, custody, root)):
+        return None
+    if db.execute("SELECT singleton,digest FROM main.runtime_challenge_root LIMIT 2").fetchall() != [(1, root)]:
+        return None
+    head, seen = (0, root), set()
+    rows = db.execute("SELECT c.sequence,c.challenge,c.receipt,c.digest,e.evidence "
+        "FROM main.runtime_challenge c LEFT JOIN main.runtime_authority_evidence e "
+        "ON c.sequence=e.sequence ORDER BY c.sequence LIMIT 4097")
+    for seq, challenge, receipt, digest, evidence in rows:
+        if seq != head[0]+1 or seq > 4096 or challenge in seen:
+            return None
+        runtime, authority, observed = _v297_decode(evidence)
+        if observed is not None or runtime["challenge"] != challenge:
+            return None
+        combined = _v297_replay(context, custody, root, head, runtime, authority, policy, forbidden)
+        if combined is None or combined != receipt or digest != _v295_step(head[1], seq, challenge, receipt):
+            return None
+        seen.add(challenge)
+        head = (seq, digest)
+    if db.execute("SELECT COUNT(*) FROM main.runtime_authority_evidence").fetchone() != (head[0],):
+        return None
+    conflicts = db.execute("SELECT singleton,evidence FROM main.runtime_anchor_conflict LIMIT 2").fetchall()
+    if not conflicts:
+        return (head, False)
+    if len(conflicts) != 1 or conflicts[0][0] != 1:
+        return None
+    runtime, authority, observed = _v297_decode(conflicts[0][1])
+    if (_v297_replay(context, custody, root, head, runtime, authority, policy, forbidden) is None
+            or not _v297_conflict_valid(context, custody, root, head, observed, policy, forbidden)):
+        return None
+    return (head, True)
+
+
+def initialize_v297_evidence_journal(journal, *, context, custody, root, policy, forbidden=()):
+    """New empty-file profile only; no unauthenticated legacy migration."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or path.stat().st_size != 0:
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return None
+            for sql in _V295_SQL + _V297_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_challenge_root VALUES (1,?)", (root,))
+            if _v297_audit_locked(db, context, custody, root, policy, forbidden) != ((0, root), False):
+                return None
+            db.commit()
+            return (0, root)
+    except Exception:
+        return None
+
+
+def _v297_store_locked(journal, root, head, context, custody, runtime, authority,
+                        policy, observed, forbidden, reserved_paths, *, custody_gate=None, continuity_gate=None):
+    try:
+        if type(journal) is not str or not journal or not _v286_anchor(head):
+            return None
+        # Freeze the exact bytes that are verified, then persist those same bytes.
+        evidence = _v297_encode(runtime, authority, observed)
+        runtime, authority, observed = _v297_decode(evidence)
+        combined = _v297_replay(context, custody, root, head, runtime, authority, policy, forbidden)
+        if combined is None:
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or any(path.samefile(p) for p in reserved_paths):
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            gated = "v300" if continuity_gate is not None else custody_gate is not None
+            if gated == "v300" and not _v300_accept_locked(db, context, custody, root, policy, forbidden, continuity_gate, writing=True):
+                return None
+            if gated is True and not _v299_gate_locked(db, context, custody, root, policy, forbidden, head, custody_gate):
+                return None
+            if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (head, False):
+                return None
+            if observed is not None:
+                if not _v297_conflict_valid(context, custody, root, head, observed, policy, forbidden):
+                    return None
+                db.execute("INSERT INTO main.runtime_anchor_conflict VALUES (1,?)", (evidence,))
+                if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (head, True):
+                    return None
+                db.commit()
+                return ("CONFLICT", head)
+            if head[0] >= 4096 or db.execute("SELECT 1 FROM main.runtime_challenge WHERE challenge=?",
+                    (runtime["challenge"],)).fetchone():
+                return None
+            next_head = (head[0]+1, _v295_step(head[1], head[0]+1, runtime["challenge"], combined))
+            db.execute("INSERT INTO main.runtime_challenge VALUES (?,?,?,?)",
+                (next_head[0], runtime["challenge"], combined, next_head[1]))
+            db.execute("INSERT INTO main.runtime_authority_evidence VALUES (?,?)",
+                (next_head[0], evidence))
+            if _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated) != (next_head, False):
+                return None
+            db.commit()
+            return ("QUARANTINE", next_head)
+    except Exception:
+        return None
+
+
+def consume_v297_evidence_challenge(recovery, journal, ledger, **anchors):
+    """CONFLICT means durable freeze, QUARANTINE means consumed; neither authorizes."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_evidence_consume", **anchors)
+        if (type(result) is tuple and len(result) == 2 and
+                result[0] in ("CONFLICT", "QUARANTINE") and _v286_anchor(result[1])):
+            return result
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+def audit_v297_evidence_journal(journal, *, context, custody, root, head, policy, forbidden=()):
+    """Externally pinned exact head and fixed rosters; no freshness oracle."""
+    try:
+        if type(journal) is not str or not journal or not _v286_anchor(head):
+            return "DENY"
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return "DENY"
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            result = _v297_audit_locked(db, context, custody, root, policy, forbidden)
+            if result == (head, True):
+                return "CONFLICT"
+            if result == (head, False):
+                return "QUARANTINE"
+    except Exception:
+        pass
+    return "DENY"
+
+
+
+# v298: independent custody seal of the complete v297 evidence snapshot.
+# External pins and the latest receipt digest must come from trusted custody.
+# This is not a network freshness oracle or an authorization decision.
+def _v298_policy_digest(policy, forbidden):
+    if (type(forbidden) is not tuple or not all(_v295_bytes(p) for p in forbidden)
+            or len(forbidden) > 4096 or tuple(sorted(set(forbidden))) != forbidden
+            or not _v297_policy(policy, forbidden)):
+        raise ValueError("invalid custody policy")
+    return hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-POLICY:v298\x00" +
+        b"".join(policy[0] + policy[1] + policy[2]) +
+        len(forbidden).to_bytes(4, "big") + b"".join(forbidden)).digest()
+
+
+def _v298_snapshot_locked(db, context, custody, root, policy, forbidden, *, gated=False):
+    """Return exact head, history commitment and conflict commitment after replay."""
+    result = _v297_audit_locked(db, context, custody, root, policy, forbidden, gated=gated)
+    if result is None:
+        return None
+    head, frozen = result
+    policy_digest = _v298_policy_digest(policy, forbidden)
+    history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-HISTORY:v298\x00" +
+        context + custody + root + policy_digest).digest()
+    for seq, challenge, receipt, digest, evidence in db.execute(
+            "SELECT c.sequence,c.challenge,c.receipt,c.digest,e.evidence "
+            "FROM main.runtime_challenge c JOIN main.runtime_authority_evidence e "
+            "ON c.sequence=e.sequence ORDER BY c.sequence LIMIT 4097"):
+        history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-ROW:v298\x00" +
+            history + seq.to_bytes(4, "big") + challenge + receipt + digest +
+            hashlib.sha256(evidence).digest()).digest()
+    conflict = bytes(32)
+    if frozen:
+        row = db.execute("SELECT evidence FROM main.runtime_anchor_conflict "
+                         "WHERE singleton=1").fetchone()
+        if row is None:
+            return None
+        conflict = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-CONFLICT:v298\x00" +
+                                  row[0]).digest()
+        if not _v295_bytes(conflict):
+            return None
+    return (head, history, conflict)
+
+
+def v298_custody_message(context, custody, root, policy, forbidden, snapshot, pins):
+    policy_digest = _v298_policy_digest(policy, forbidden)
+    if (not all(_v295_bytes(v) for v in (context, custody, root))
+            or type(snapshot) is not tuple or len(snapshot) != 3):
+        raise ValueError("invalid custody snapshot")
+    head, history, conflict = snapshot
+    if (not _v286_anchor(head) or not _v295_bytes(head[1])
+            or (head[0] == 0 and head[1] != root)
+            or not _v295_bytes(history) or type(conflict) is not bytes or len(conflict) != 32
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid custody statement")
+    return (b"PALACO-PP:CHALLENGE-CUSTODY-SEAL:v298\x00" + context + custody + root +
+            policy_digest + head[0].to_bytes(4, "big") + head[1] + history +
+            conflict + b"".join(pins))
+
+
+def _v298_verify_seal(context, custody, root, policy, forbidden, snapshot,
+                       seal, expected_pins, expected_digest):
+    try:
+        if (type(seal) is not dict or not _v295_bytes(expected_digest)
+                or seal.get("expected_digest") != expected_digest
+                or seal.get("pins") != expected_pins):
+            return False
+        message = v298_custody_message(context, custody, root, policy, forbidden,
+                                       snapshot, expected_pins)
+        prohibited = tuple(sorted(set(forbidden).union(*policy)))
+        return _v296_verify_authority(message, seal, prohibited)
+    except Exception:
+        return False
+
+
+def snapshot_v298_evidence_journal(journal, *, context, custody, root, policy, forbidden=()):
+    """Read-only candidate for external signing; does not establish freshness."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return _v298_snapshot_locked(db, context, custody, root, policy, forbidden)
+    except Exception:
+        return None
+
+
+def audit_v298_external_custody(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest):
+    """Compare local evidence with a separately provisioned latest signed seal."""
+    try:
+        if not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                snapshot, seal, expected_pins, expected_digest):
+            return "DENY"
+        local = snapshot_v298_evidence_journal(journal, context=context, custody=custody,
+                                               root=root, policy=policy, forbidden=forbidden)
+        if local != snapshot:
+            return "DENY"
+        return "CONFLICT" if snapshot[2] != bytes(32) else "QUARANTINE"
+    except Exception:
+        return "DENY"
+
+
+def restore_v298_external_conflict(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest, evidence):
+    """Restore only the exact independently sealed conflict onto identical history.
+
+    No history migration, replacement of an existing conflict, or recovery authority.
+    """
+    try:
+        if (not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                 snapshot, seal, expected_pins, expected_digest)
+                or not _v295_bytes(snapshot[2]) or type(evidence) is not bytes
+                or not 1 <= len(evidence) <= 8192
+                or hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-CONFLICT:v298\x00" +
+                                  evidence).digest() != snapshot[2]
+                or type(journal) is not str or not journal):
+            return "DENY"
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return "DENY"
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            local = _v298_snapshot_locked(db, context, custody, root, policy, forbidden)
+            if local == snapshot:
+                return "CONFLICT"
+            if local != (snapshot[0], snapshot[1], bytes(32)):
+                return "DENY"
+            runtime, authority, observed = _v297_decode(evidence)
+            if (_v297_replay(context, custody, root, snapshot[0], runtime,
+                            authority, policy, forbidden) is None
+                    or not _v297_conflict_valid(context, custody, root, snapshot[0],
+                                               observed, policy, forbidden)):
+                return "DENY"
+            db.execute("INSERT INTO main.runtime_anchor_conflict VALUES (1,?)", (evidence,))
+            if _v298_snapshot_locked(db, context, custody, root, policy, forbidden) != snapshot:
+                return "DENY"
+            db.commit()
+            return "CONFLICT"
+    except Exception:
+        return "DENY"
+
+
+
+# v299: versioned custody gate, with a signed, exact v297-to-v299 migration.
+_V299_SQL = (
+    "CREATE TABLE runtime_custody_gate (singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding BLOB NOT NULL, migration_seal BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_custody_gate_no_update BEFORE UPDATE ON runtime_custody_gate BEGIN SELECT RAISE(ABORT, 'immutable custody gate'); END",
+    "CREATE TRIGGER runtime_custody_gate_no_delete BEFORE DELETE ON runtime_custody_gate BEGIN SELECT RAISE(ABORT, 'immutable custody gate'); END",
+    "CREATE TRIGGER runtime_custody_gate_no_replace BEFORE INSERT ON runtime_custody_gate WHEN EXISTS (SELECT 1 FROM runtime_custody_gate) BEGIN SELECT RAISE(ABORT, 'immutable custody gate'); END",
+)
+
+
+def _v299_binding(context, custody, root, policy, forbidden, pins):
+    if (not all(_v295_bytes(x) for x in (context, custody, root))
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]
+            or set(pins).intersection(set(forbidden).union(*policy))):
+        raise ValueError("invalid gated custody profile")
+    return hashlib.sha256(b"PALACO-PP:MANDATORY-CUSTODY-GATE:v299\x00" +
+        context + custody + root + _v298_policy_digest(policy, forbidden) + b"".join(pins)).digest()
+
+
+def _v299_marker_locked(db, binding):
+    if not _v297_catalog(db, gated=True):
+        return False
+    rows = db.execute("SELECT singleton,binding,migration_seal FROM main.runtime_custody_gate LIMIT 2").fetchall()
+    return (len(rows) == 1 and rows[0][:2] == (1, binding)
+            and _v295_bytes(rows[0][2]))
+
+
+def _v299_gate_locked(db, context, custody, root, policy, forbidden, head, gate):
+    """Check exact latest external seal inside the same writer reservation."""
+    try:
+        if type(gate) is not dict or set(gate) != {"snapshot", "seal", "expected_pins", "expected_digest"}:
+            return False
+        gate = dict(gate)
+        snapshot = gate["snapshot"]
+        seal = gate["seal"]
+        if type(seal) is not dict:
+            return False
+        seal = dict(seal)
+        binding = _v299_binding(context, custody, root, policy, forbidden, gate["expected_pins"])
+        if (not _v299_marker_locked(db, binding)
+                or not _v298_verify_seal(context, custody, root, policy, forbidden,
+                    snapshot, seal, gate["expected_pins"], gate["expected_digest"])
+                or snapshot[0] != head or snapshot[2] != bytes(32)):
+            return False
+        return _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated=True) == snapshot
+    except Exception:
+        return False
+
+
+def migrate_v299_custody_gate(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest):
+    """Seal the existing exact v297 history without deleting or rewriting any evidence."""
+    try:
+        if (type(journal) is not str or not journal or type(seal) is not dict):
+            return False
+        seal = dict(seal)
+        if not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                snapshot, seal, expected_pins, expected_digest):
+            return False
+        binding = _v299_binding(context, custody, root, policy, forbidden, expected_pins)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if _v298_snapshot_locked(db, context, custody, root, policy, forbidden) != snapshot:
+                return False
+            for sql in _V299_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_custody_gate VALUES (1,?,?)",
+                       (binding, expected_digest))
+            if (not _v299_marker_locked(db, binding)
+                    or _v298_snapshot_locked(db, context, custody, root, policy, forbidden,
+                                             gated=True) != snapshot):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def snapshot_v299_custody_journal(journal, *, context, custody, root, policy, forbidden, expected_pins):
+    """Read-only candidate for external sealing, not evidence of publication."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        binding = _v299_binding(context, custody, root, policy, forbidden, expected_pins)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if not _v299_marker_locked(db, binding):
+                return None
+            return _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated=True)
+    except Exception:
+        return None
+
+
+def audit_v299_custody_journal(journal, *, context, custody, root, policy, forbidden,
+        snapshot, seal, expected_pins, expected_digest):
+    try:
+        if not _v298_verify_seal(context, custody, root, policy, forbidden,
+                                snapshot, seal, expected_pins, expected_digest):
+            return "DENY"
+        local = snapshot_v299_custody_journal(journal, context=context, custody=custody,
+            root=root, policy=policy, forbidden=forbidden, expected_pins=expected_pins)
+        if local != snapshot:
+            return "DENY"
+        return "CONFLICT" if snapshot[2] != bytes(32) else "QUARANTINE"
+    except Exception:
+        return "DENY"
+
+
+def consume_v299_custody_challenge(recovery, journal, ledger, **anchors):
+    """Mandatory prior custody seal; returns quarantine/conflict only, never authorization."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_custody_consume", **anchors)
+        if (type(result) is tuple and len(result) == 2 and
+                result[0] in ("CONFLICT", "QUARANTINE") and _v286_anchor(result[1])):
+            return result
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+
+# v300: independently signed, immutable custody succession over v299 history.
+# Fixed roster for this version; all latest digests remain external trust inputs.
+_V300_SQL = (
+    "CREATE TABLE runtime_custody_history (generation INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER runtime_custody_history_no_update BEFORE UPDATE ON runtime_custody_history BEGIN SELECT RAISE(ABORT, 'immutable custody history'); END",
+    "CREATE TRIGGER runtime_custody_history_no_delete BEFORE DELETE ON runtime_custody_history BEGIN SELECT RAISE(ABORT, 'immutable custody history'); END",
+    "CREATE TRIGGER runtime_custody_history_no_replace BEFORE INSERT ON runtime_custody_history WHEN EXISTS (SELECT 1 FROM runtime_custody_history WHERE generation=NEW.generation) BEGIN SELECT RAISE(ABORT, 'immutable custody history'); END",
+)
+
+
+def v300_custody_message(context, custody, root, policy, forbidden, snapshot, pins,
+                         migration, generation, previous):
+    if (not _v295_bytes(migration) or not _v295_bytes(previous)
+            or type(generation) is not int or not 1 <= generation <= 4098
+            or (generation == 1 and previous != migration)):
+        raise ValueError("invalid custody lineage")
+    base = v298_custody_message(context, custody, root, policy, forbidden, snapshot, pins)
+    return (b"PALACO-PP:CONSTITUTIONAL-CUSTODY-CONTINUITY:v300\x00" +
+            generation.to_bytes(4, "big") + migration + previous + hashlib.sha256(base).digest())
+
+
+def _v300_encode(record):
+    if type(record) is not dict or set(record) != {"generation", "previous", "snapshot", "seal"}:
+        raise ValueError("custody record fields")
+    head, history, conflict = record["snapshot"]
+    fields = [record["generation"], record["previous"].hex(), head[0], head[1].hex(),
+              history.hex(), conflict.hex(), _v297_pack_receipt(record["seal"])]
+    result = json.dumps(fields, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(result) > 4096:
+        raise ValueError("custody record size")
+    return result
+
+
+def _v300_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 4096:
+        raise ValueError("custody evidence size")
+    f = json.loads(payload)
+    if type(f) is not list or len(f) != 7:
+        raise ValueError("custody evidence fields")
+    record = dict(generation=f[0], previous=bytes.fromhex(f[1]),
+        snapshot=((f[2], bytes.fromhex(f[3])), bytes.fromhex(f[4]), bytes.fromhex(f[5])),
+        seal=_v297_unpack_receipt(f[6]))
+    if _v300_encode(record) != payload:
+        raise ValueError("noncanonical custody evidence")
+    return record
+
+
+def _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record):
+    try:
+        if record["seal"]["pins"] != pins:
+            return False
+        message = v300_custody_message(context, custody, root, policy, forbidden,
+            record["snapshot"], pins, migration, record["generation"], record["previous"])
+        return _v296_verify_authority(message, record["seal"],
+            tuple(sorted(set(forbidden).union(*policy))))
+    except Exception:
+        return False
+
+
+def _v300_progress(prior, current):
+    if prior[2] != bytes(32):
+        return False
+    if current[0][0] == prior[0][0]+1:
+        return current[2] == bytes(32)
+    return current[:2] == prior[:2] and _v295_bytes(current[2])
+
+
+def _v300_prefixes_locked(db, context, custody, root, policy, forbidden):
+    history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-HISTORY:v298\x00" +
+        context + custody + root + _v298_policy_digest(policy, forbidden)).digest()
+    prefixes = {0: ((0, root), history)}
+    for seq, challenge, receipt, digest, evidence in db.execute(
+            "SELECT c.sequence,c.challenge,c.receipt,c.digest,e.evidence "
+            "FROM main.runtime_challenge c JOIN main.runtime_authority_evidence e "
+            "ON c.sequence=e.sequence ORDER BY c.sequence LIMIT 4097"):
+        history = hashlib.sha256(b"PALACO-PP:CHALLENGE-CUSTODY-ROW:v298\x00" +
+            history + seq.to_bytes(4, "big") + challenge + receipt + digest +
+            hashlib.sha256(evidence).digest()).digest()
+        prefixes[seq] = ((seq, digest), history)
+    return prefixes
+
+
+def _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration):
+    """Verify every signed predecessor against the actual immutable evidence prefix."""
+    binding = _v299_binding(context, custody, root, policy, forbidden, pins)
+    if not _v297_catalog(db, gated="v300"):
+        return None
+    if db.execute("SELECT singleton,binding,migration_seal FROM main.runtime_custody_gate LIMIT 2").fetchall() != [(1, binding, migration)]:
+        return None
+    local = _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated="v300")
+    if local is None:
+        return None
+    prefixes = _v300_prefixes_locked(db, context, custody, root, policy, forbidden)
+    previous, prior, count = migration, None, 0
+    for generation, evidence in db.execute(
+            "SELECT generation,evidence FROM main.runtime_custody_history ORDER BY generation LIMIT 4099"):
+        count += 1
+        if generation != count or count > 4098:
+            return None
+        record = _v300_decode(evidence)
+        snap = record["snapshot"]
+        if (record["generation"] != count or record["previous"] != previous
+                or not _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record)
+                or prefixes.get(snap[0][0]) != snap[:2]
+                or (snap[2] != bytes(32) and snap != local)
+                or (prior is not None and not _v300_progress(prior, snap))):
+            return None
+        prior, previous = snap, record["seal"]["expected_digest"]
+    if prior is None or (prior != local and not _v300_progress(prior, local)):
+        return None
+    return (count, previous, prior, local)
+
+
+def _v300_accept_locked(db, context, custody, root, policy, forbidden, gate, *, writing):
+    """Require the externally pinned exact latest record, append before consumption."""
+    try:
+        if type(gate) is not dict or set(gate) != {"record", "expected_pins", "expected_digest", "migration"}:
+            return False
+        pins, migration = gate["expected_pins"], gate["migration"]
+        payload = _v300_encode(gate["record"])
+        record = _v300_decode(payload)
+        digest = record["seal"]["expected_digest"]
+        if (not _v295_bytes(gate["expected_digest"]) or digest != gate["expected_digest"]
+                or not _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record)):
+            return False
+        state = _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration)
+        if state is None:
+            return False
+        count, previous, prior, local = state
+        if record["snapshot"] != local or (writing and local[2] != bytes(32)):
+            return False
+        if record["generation"] == count:
+            return digest == previous and prior == local
+        if (record["generation"] != count+1 or record["previous"] != previous
+                or not _v300_progress(prior, local)):
+            return False
+        db.execute("INSERT INTO main.runtime_custody_history VALUES (?,?)", (count+1, payload))
+        return _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration) == (
+            count+1, digest, local, local)
+    except Exception:
+        return False
+
+
+def migrate_v300_custody_continuity(journal, *, context, custody, root, policy, forbidden, gate):
+    """Preserve v299 rows; independently sign its migration identity and current snapshot."""
+    try:
+        if type(journal) is not str or not journal or type(gate) is not dict or set(gate) != {
+                "record", "expected_pins", "expected_digest", "migration"}:
+            return False
+        pins, migration = gate["expected_pins"], gate["migration"]
+        payload = _v300_encode(gate["record"])
+        record = _v300_decode(payload)
+        if (record["generation"] != 1 or record["previous"] != migration
+                or record["seal"]["expected_digest"] != gate["expected_digest"]
+                or not _v300_record_valid(context, custody, root, policy, forbidden, pins, migration, record)):
+            return False
+        binding = _v299_binding(context, custody, root, policy, forbidden, pins)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if (not _v299_marker_locked(db, binding)
+                    or db.execute("SELECT migration_seal FROM main.runtime_custody_gate").fetchone() != (migration,)
+                    or _v298_snapshot_locked(db, context, custody, root, policy, forbidden, gated=True) != record["snapshot"]):
+                return False
+            for sql in _V300_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.runtime_custody_history VALUES (1,?)", (payload,))
+            state = _v300_history_locked(db, context, custody, root, policy, forbidden, pins, migration)
+            if state != (1, gate["expected_digest"], record["snapshot"], record["snapshot"]):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def snapshot_v300_custody_continuity(journal, *, context, custody, root, policy, forbidden,
+                                     expected_pins, migration):
+    """Return chain tip and local candidate, which can be one transition ahead."""
+    try:
+        if type(journal) is not str or not journal:
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return _v300_history_locked(db, context, custody, root, policy, forbidden,
+                                        expected_pins, migration)
+    except Exception:
+        return None
+
+
+def audit_v300_custody_continuity(journal, *, context, custody, root, policy, forbidden,
+                                  expected_pins, migration, expected_digest):
+    state = snapshot_v300_custody_continuity(journal, context=context, custody=custody,
+        root=root, policy=policy, forbidden=forbidden, expected_pins=expected_pins, migration=migration)
+    if (state is None or not _v295_bytes(expected_digest) or state[1] != expected_digest
+            or state[2] != state[3]):
+        return "DENY"
+    return "CONFLICT" if state[3][2] != bytes(32) else "QUARANTINE"
+
+
+def record_v300_custody_successor(journal, *, context, custody, root, policy, forbidden, gate):
+    """Persist the exact external seal, including a terminal conflict seal."""
+    try:
+        if type(journal) is not str or not journal:
+            return False
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if not _v300_accept_locked(db, context, custody, root, policy, forbidden, gate, writing=False):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def consume_v300_continuity_challenge(recovery, journal, ledger, **anchors):
+    """Require v300 custody continuity in the existing four-journal transaction boundary."""
+    try:
+        result = _v289_run(recovery, journal, ledger, operation="runtime_continuity_consume", **anchors)
+        if (type(result) is tuple and len(result) == 2 and
+                result[0] in ("CONFLICT", "QUARANTINE") and _v286_anchor(result[1])):
+            return result
+    except Exception:
+        pass
+    return ("DENY", None)
+
+
+
+# v301: independent custody authority handoff register. This prepares and audits
+# rotations; it does not activate the new roster in the v300 runtime writer.
+_V301_SQL = (
+    "CREATE TABLE custody_authority_root (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest BLOB NOT NULL)",
+    "CREATE TABLE custody_authority_history (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER custody_authority_root_no_update BEFORE UPDATE ON custody_authority_root BEGIN SELECT RAISE(ABORT, 'immutable authority root'); END",
+    "CREATE TRIGGER custody_authority_root_no_delete BEFORE DELETE ON custody_authority_root BEGIN SELECT RAISE(ABORT, 'immutable authority root'); END",
+    "CREATE TRIGGER custody_authority_root_no_replace BEFORE INSERT ON custody_authority_root WHEN EXISTS (SELECT 1 FROM custody_authority_root) BEGIN SELECT RAISE(ABORT, 'immutable authority root'); END",
+    "CREATE TRIGGER custody_authority_history_no_update BEFORE UPDATE ON custody_authority_history BEGIN SELECT RAISE(ABORT, 'immutable authority history'); END",
+    "CREATE TRIGGER custody_authority_history_no_delete BEFORE DELETE ON custody_authority_history BEGIN SELECT RAISE(ABORT, 'immutable authority history'); END",
+    "CREATE TRIGGER custody_authority_history_no_replace BEFORE INSERT ON custody_authority_history WHEN EXISTS (SELECT 1 FROM custody_authority_history WHERE epoch=NEW.epoch) BEGIN SELECT RAISE(ABORT, 'immutable authority history'); END",
+)
+
+
+def v301_handoff_anchor(journal, *, context, custody, root, policy, forbidden,
+                        expected_pins, migration, expected_digest):
+    """Bind a handoff candidate to the exact fully sealed v300 historical tip."""
+    try:
+        if not _v295_bytes(expected_digest):
+            return None
+        state = snapshot_v300_custody_continuity(journal, context=context, custody=custody,
+            root=root, policy=policy, forbidden=forbidden, expected_pins=expected_pins,
+            migration=migration)
+        if state is None or state[1] != expected_digest or state[2] != state[3]:
+            return None
+        binding = _v299_binding(context, custody, root, policy, forbidden, expected_pins)
+        return hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-HANDOFF:v301\x00" +
+            binding + migration + state[0].to_bytes(4, "big") + expected_digest).digest()
+    except Exception:
+        return None
+
+
+def v301_authority_root(anchor, initial_pins, forbidden):
+    if (not _v295_bytes(anchor) or type(initial_pins) is not tuple or len(initial_pins) != 2
+            or not all(_v295_bytes(p) for p in initial_pins) or initial_pins[0] >= initial_pins[1]
+            or type(forbidden) is not tuple or len(forbidden) > 4096
+            or not all(_v295_bytes(p) for p in forbidden)
+            or tuple(sorted(set(forbidden))) != forbidden or set(initial_pins).intersection(forbidden)):
+        raise ValueError("invalid succession root")
+    return hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-ROOT:v301\x00" + anchor +
+        b"".join(initial_pins) + len(forbidden).to_bytes(4, "big") + b"".join(forbidden)).digest()
+
+
+def v301_transition_message(anchor, authority_root, epoch, previous, outgoing, incoming):
+    if (not all(_v295_bytes(v) for v in (anchor, authority_root, previous))
+            or type(epoch) is not int or not 2 <= epoch <= 4096
+            or any(type(p) is not tuple or len(p) != 2 or not all(_v295_bytes(x) for x in p)
+                   or p[0] >= p[1] for p in (outgoing, incoming))
+            or set(outgoing).intersection(incoming)):
+        raise ValueError("invalid custody transition")
+    return (b"PALACO-PP:CUSTODY-AUTHORITY-TRANSITION:v301\x00" + anchor + authority_root +
+        epoch.to_bytes(4, "big") + previous + b"".join(outgoing + incoming))
+
+
+def v301_transition_digest(message, outgoing_digest, incoming_digest):
+    if (type(message) is not bytes or not 1 <= len(message) <= 1024
+            or not _v295_bytes(outgoing_digest) or not _v295_bytes(incoming_digest)):
+        raise ValueError("invalid transition receipt")
+    return hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-RECEIPT:v301\x00" +
+        hashlib.sha256(message).digest() + outgoing_digest + incoming_digest).digest()
+
+
+def _v301_encode(record):
+    if type(record) is not dict or set(record) != {"epoch", "previous", "outgoing", "incoming"}:
+        raise ValueError("invalid transition fields")
+    result = json.dumps([record["epoch"], record["previous"].hex(),
+        _v297_pack_receipt(record["outgoing"]), _v297_pack_receipt(record["incoming"])],
+        separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if len(result) > 4096:
+        raise ValueError("transition evidence bounds")
+    return result
+
+
+def _v301_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 4096:
+        raise ValueError("transition evidence bounds")
+    f = json.loads(payload)
+    if type(f) is not list or len(f) != 4:
+        raise ValueError("transition evidence fields")
+    record = dict(epoch=f[0], previous=bytes.fromhex(f[1]),
+        outgoing=_v297_unpack_receipt(f[2]), incoming=_v297_unpack_receipt(f[3]))
+    if _v301_encode(record) != payload:
+        raise ValueError("noncanonical transition")
+    return record
+
+
+def _v301_step(anchor, authority_root, forbidden, state, record):
+    try:
+        epoch, digest, active, retired = state
+        outgoing, incoming = record["outgoing"], record["incoming"]
+        if (record["epoch"] != epoch+1 or record["previous"] != digest
+                or outgoing["pins"] != active):
+            return None
+        message = v301_transition_message(anchor, authority_root, record["epoch"],
+                                           digest, active, incoming["pins"])
+        if (not _v296_verify_authority(message, outgoing, forbidden)
+                or not _v296_verify_authority(message, incoming,
+                    tuple(sorted(set(forbidden).union(active, retired))))):
+            return None
+        next_digest = v301_transition_digest(message, outgoing["expected_digest"],
+                                             incoming["expected_digest"])
+        return (epoch+1, next_digest, incoming["pins"], tuple(sorted(set(retired).union(active))))
+    except Exception:
+        return None
+
+
+def _v301_catalog(db):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V301_SQL]
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 9").fetchall())
+
+
+def _v301_audit_locked(db, anchor, initial_pins, forbidden):
+    authority_root = v301_authority_root(anchor, initial_pins, forbidden)
+    if (not _v301_catalog(db) or db.execute(
+            "SELECT singleton,digest FROM main.custody_authority_root LIMIT 2").fetchall() != [(1, authority_root)]):
+        return None
+    state = (1, authority_root, initial_pins, ())
+    for epoch, payload in db.execute(
+            "SELECT epoch,evidence FROM main.custody_authority_history ORDER BY epoch LIMIT 4096"):
+        record = _v301_decode(payload)
+        if epoch != record["epoch"]:
+            return None
+        state = _v301_step(anchor, authority_root, forbidden, state, record)
+        if state is None:
+            return None
+    return state
+
+
+def initialize_v301_authority_journal(journal, *, anchor, initial_pins, forbidden):
+    """Provision an empty dedicated journal from independently trusted handoff inputs."""
+    try:
+        authority_root = v301_authority_root(anchor, initial_pins, forbidden)
+        if type(journal) is not str or not journal:
+            return False
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file() or path.stat().st_size != 0:
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT name FROM main.sqlite_schema LIMIT 1").fetchone() is not None:
+                return False
+            for sql in _V301_SQL:
+                db.execute(sql)
+            db.execute("INSERT INTO main.custody_authority_root VALUES (1,?)", (authority_root,))
+            if _v301_audit_locked(db, anchor, initial_pins, forbidden) != (1, authority_root, initial_pins, ()):
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+def audit_v301_authority_journal(journal, *, anchor, initial_pins, forbidden, expected_head):
+    """Return exact historical roster and retired pins, never execution authority."""
+    try:
+        if (type(journal) is not str or not journal or not _v286_anchor(expected_head)
+                or expected_head[0] < 1):
+            return None
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return None
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            state = _v301_audit_locked(db, anchor, initial_pins, forbidden)
+            return state if state is not None and state[:2] == expected_head else None
+    except Exception:
+        return None
+
+
+def append_v301_authority_transition(journal, *, anchor, initial_pins, forbidden,
+                                     previous_head, expected_head, record):
+    """Store both signed rosters atomically; reject reuse of any retired pin."""
+    try:
+        if (type(journal) is not str or not journal or not _v286_anchor(previous_head)
+                or not _v286_anchor(expected_head) or previous_head[0] < 1
+                or expected_head[0] != previous_head[0]+1):
+            return False
+        payload = _v301_encode(record)
+        record = _v301_decode(payload)
+        authority_root = v301_authority_root(anchor, initial_pins, forbidden)
+        path = Path(journal).resolve(strict=True)
+        if not path.is_file():
+            return False
+        with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True,
+                timeout=5, isolation_level=None)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN IMMEDIATE")
+            state = _v301_audit_locked(db, anchor, initial_pins, forbidden)
+            if state is None or state[:2] != previous_head:
+                return False
+            new = _v301_step(anchor, authority_root, forbidden, state, record)
+            if new is None or new[:2] != expected_head:
+                return False
+            db.execute("INSERT INTO main.custody_authority_history VALUES (?,?)", (new[0], payload))
+            if _v301_audit_locked(db, anchor, initial_pins, forbidden) != new:
+                return False
+            db.commit()
+            return True
+    except Exception:
+        return False
+
+
+
+# v302: atomic custody roster activation and activation-seal reconciliation.
+# The historical v300 source is reserved while this dedicated journal changes.
+# This does not grant execution authority or switch the v300 runtime writer.
+_V302_SQL = (
+    "CREATE TABLE custody_activation_history (epoch INTEGER PRIMARY KEY, evidence BLOB NOT NULL)",
+    "CREATE TRIGGER custody_activation_no_update BEFORE UPDATE ON custody_activation_history BEGIN SELECT RAISE(ABORT, 'immutable activation'); END",
+    "CREATE TRIGGER custody_activation_no_delete BEFORE DELETE ON custody_activation_history BEGIN SELECT RAISE(ABORT, 'immutable activation'); END",
+    "CREATE TRIGGER custody_activation_no_replace BEFORE INSERT ON custody_activation_history WHEN EXISTS (SELECT 1 FROM custody_activation_history WHERE epoch=NEW.epoch) BEGIN SELECT RAISE(ABORT, 'immutable activation'); END",
+)
+
+
+def v302_activation_message(anchor, authority_root, authority_head, previous, pins):
+    if (not all(_v295_bytes(x) for x in (anchor, authority_root, previous))
+            or not _v286_anchor(authority_head) or authority_head[0] < 1
+            or not _v295_bytes(authority_head[1])
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid activation")
+    if authority_head[0] == 1 and (previous != anchor or authority_head[1] != authority_root):
+        raise ValueError("invalid initial activation")
+    return (b"PALACO-PP:CUSTODY-AUTHORITY-ACTIVATION:v302\x00" +
+            anchor + authority_root + authority_head[0].to_bytes(4, "big") +
+            authority_head[1] + previous + b"".join(pins))
+
+
+def _v302_encode(seal):
+    payload = json.dumps(_v297_pack_receipt(seal), separators=(",", ":"),
+                         ensure_ascii=True).encode("ascii")
+    if len(payload) > 2048:
+        raise ValueError("activation receipt size")
+    return payload
+
+
+def _v302_decode(payload):
+    if type(payload) is not bytes or not 1 <= len(payload) <= 2048:
+        raise ValueError("activation receipt size")
+    seal = _v297_unpack_receipt(json.loads(payload))
+    if _v302_encode(seal) != payload:
+        raise ValueError("noncanonical activation receipt")
+    return seal
+
+
+def _v302_verify_activation(anchor, root, state, previous, seal, forbidden):
+    try:
+        if seal["pins"] != state[2]:
+            return False
+        message = v302_activation_message(anchor, root, state[:2], previous, state[2])
+        return _v296_verify_authority(message, seal, tuple(sorted(set(forbidden).union(state[3]))))
+    except Exception:
+        return False
+
+
+def _v302_catalog(db):
+    expected = [("table" if sql.startswith("CREATE TABLE") else "trigger",
+                 sql.split()[2], sql) for sql in _V301_SQL + _V302_SQL]
+    return sorted(expected) == sorted(db.execute(
+        "SELECT type,name,sql FROM main.sqlite_schema LIMIT 13").fetchall())
+
+
+def _v302_audit_locked(db, anchor, initial_pins, forbidden):
+    root = v301_authority_root(anchor, initial_pins, forbidden)
+    if (not _v302_catalog(db) or db.execute(
+            "SELECT singleton,digest FROM main.custody_authority_root LIMIT 2").fetchall() != [(1, root)]):
+        return None
+    state = (1, root, initial_pins, ())
+    previous = anchor
+    first = db.execute("SELECT evidence FROM main.custody_activation_history WHERE epoch=1").fetchone()
+    if first is None:
+        return None
+    seal = _v302_decode(first[0])
+    if not _v302_verify_activation(anchor, root, state, previous, seal, forbidden):
+        return None
+    previous = seal["expected_digest"]
+    for epoch, transition, activation in db.execute(
+            "SELECT h.epoch,h.evidence,a.evidence FROM main.custody_authority_history h "
+            "LEFT JOIN main.custody_activation_history a ON h.epoch=a.epoch "
+            "ORDER BY h.epoch LIMIT 4096"):
+        record = _v301_decode(transition)
+        if epoch != record["epoch"]:
+            return None
+        state = _v301_step(anchor, root, forbidden, state, record)
+        if state is None:
+            return None
+        seal = _v302_decode(activation)
+        if not _v302_verify_activation(anchor, root, state, previous, seal, forbidden):
+            return None
+        previous = seal["expected_digest"]
+    if db.execute("SELECT COUNT(*) FROM main.custody_activation_history").fetchone() != (state[0],):
+        return None
+    return (state, previous)
+
+
+def _v302_source_locked(db, handoff, anchor, initial_pins, forbidden):
+    """Reconcile the independently pinned v300 source in a reserved transaction."""
+    try:
+        if type(handoff) is not dict or set(handoff) != {
+                "context", "custody", "root", "policy", "forbidden",
+                "expected_pins", "migration", "expected_digest"}:
+            return False
+        h = dict(handoff)
+        if (h["expected_pins"] != initial_pins
+                or tuple(sorted(set(h["forbidden"]).union(*h["policy"]))) != forbidden
+                or not _v295_bytes(h["expected_digest"])):
+            return False
+        state = _v300_history_locked(db, h["context"], h["custody"], h["root"],
+            h["policy"], h["forbidden"], initial_pins, h["migration"])
+        if state is None or state[1] != h["expected_digest"] or state[2] != state[3]:
+            return False
+        binding = _v299_binding(h["context"], h["custody"], h["root"],
+            h["policy"], h["forbidden"], initial_pins)
+        actual = hashlib.sha256(b"PALACO-PP:CUSTODY-AUTHORITY-HANDOFF:v301\x00" +
+            binding + h["migration"] + state[0].to_bytes(4, "big") + h["expected_digest"]).digest()
+        return actual == anchor
+    except Exception:
+        return False
+
+
+def _v302_run(journal, source, *, handoff, anchor, initial_pins, forbidden, operation,
+               previous_head=None, expected_head=None, record=None, activation=None):
+    """Reserve source then activation journal; commit only the target journal."""
+    try:
+        if (operation not in ("migrate", "append", "audit")
+                or any(type(p) is not str or not p for p in (journal, source))
+                or type(handoff) is not dict):
+            return None
+        handoff = dict(handoff)
+        target, origin = Path(journal).resolve(strict=True), Path(source).resolve(strict=True)
+        if not target.is_file() or not origin.is_file() or target.samefile(origin):
+            return None
+        root = v301_authority_root(anchor, initial_pins, forbidden)
+        if (type(expected_head) is not tuple or len(expected_head) != 3
+                or not _v286_anchor(expected_head[:2]) or expected_head[0] < 1
+                or not _v295_bytes(expected_head[2])):
+            return None
+        mode = "?mode=ro" if operation == "audit" else "?mode=rw"
+        with contextlib.ExitStack() as stack:
+            src = stack.enter_context(contextlib.closing(sqlite3.connect(
+                origin.as_uri()+mode, uri=True, timeout=5, isolation_level=None)))
+            src.execute("PRAGMA trusted_schema=OFF")
+            src.execute("BEGIN" if operation == "audit" else "BEGIN IMMEDIATE")
+            if not _v302_source_locked(src, handoff, anchor, initial_pins, forbidden):
+                return None
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(
+                target.as_uri()+mode, uri=True, timeout=5, isolation_level=None)))
+            db.execute("PRAGMA trusted_schema=OFF")
+            if operation != "audit":
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA recursive_triggers=ON")
+            db.execute("BEGIN" if operation == "audit" else "BEGIN IMMEDIATE")
+            if operation == "audit":
+                result = _v302_audit_locked(db, anchor, initial_pins, forbidden)
+                return result if result is not None and (*result[0][:2], result[1]) == expected_head else None
+            payload = _v302_encode(activation)
+            seal = _v302_decode(payload)
+            if operation == "migrate":
+                state = (1, root, initial_pins, ())
+                # Only a genesis v301 journal is eligible; do not invent older activation seals.
+                if _v301_audit_locked(db, anchor, initial_pins, forbidden) != state:
+                    return None
+                if not _v302_verify_activation(anchor, root, state, anchor, seal, forbidden):
+                    return None
+                for sql in _V302_SQL:
+                    db.execute(sql)
+            else:
+                prior = _v302_audit_locked(db, anchor, initial_pins, forbidden)
+                if (prior is None or type(previous_head) is not tuple or len(previous_head) != 3
+                        or (*prior[0][:2], prior[1]) != previous_head):
+                    return None
+                transition = _v301_encode(record)
+                state = _v301_step(anchor, root, forbidden, prior[0], _v301_decode(transition))
+                if state is None or not _v302_verify_activation(
+                        anchor, root, state, prior[1], seal, forbidden):
+                    return None
+                db.execute("INSERT INTO main.custody_authority_history VALUES (?,?)",
+                           (state[0], transition))
+            if (*state[:2], seal["expected_digest"]) != expected_head:
+                return None
+            db.execute("INSERT INTO main.custody_activation_history VALUES (?,?)", (state[0], payload))
+            result = (state, seal["expected_digest"])
+            if _v302_audit_locked(db, anchor, initial_pins, forbidden) != result:
+                return None
+            db.commit()
+            return result
+    except Exception:
+        return None
+
+
+def migrate_v302_activation_journal(journal, source, **anchors):
+    """Install initial signed activation; leave all existing evidence untouched."""
+    try:
+        return _v302_run(journal, source, operation="migrate", **anchors) is not None
+    except Exception:
+        return False
+
+
+def activate_v302_authority_transition(journal, source, **anchors):
+    """Commit rotation and new roster's activation seal together, or neither."""
+    try:
+        return _v302_run(journal, source, operation="append", **anchors) is not None
+    except Exception:
+        return False
+
+
+def audit_v302_activation_journal(journal, source, **anchors):
+    """Return historical active/retired roster only against exact external heads."""
+    try:
+        return _v302_run(journal, source, operation="audit", **anchors)
+    except Exception:
+        return None
+
+
+
+# v303: independently pinned activation checkpoints and active-roster proof.
+# This read-only verifier neither activates an execution capability nor replaces
+# the v300 writer. A trusted caller supplies the latest head and checkpoint.
+def v303_checkpoint_message(anchor, authority_root, head, pins):
+    if (not _v295_bytes(anchor) or not _v295_bytes(authority_root)
+            or type(head) is not tuple or len(head) != 3
+            or not _v286_anchor(head[:2]) or head[0] < 1
+            or not _v295_bytes(head[1]) or not _v295_bytes(head[2])
+            or (head[0] == 1 and head[1] != authority_root)
+            or type(pins) is not tuple or len(pins) != 2
+            or not all(_v295_bytes(p) for p in pins) or pins[0] >= pins[1]):
+        raise ValueError("invalid activation checkpoint")
+    return (b"PALACO-PP:INDEPENDENT-ACTIVATION-CHECKPOINT:v303\x00" +
+            anchor + authority_root + head[0].to_bytes(4, "big") +
+            head[1] + head[2] + b"".join(pins))
+
+
+def v303_runtime_message(anchor, authority_root, head, checkpoint_digest, challenge,
+                         payload_digest, pins):
+    if not all(_v295_bytes(v) for v in (checkpoint_digest, challenge, payload_digest)):
+        raise ValueError("invalid runtime evidence")
+    base = v303_checkpoint_message(anchor, authority_root, head, pins)
+    return (b"PALACO-PP:ACTIVE-CUSTODY-RUNTIME-PROOF:v303\x00" +
+            hashlib.sha256(base).digest() + checkpoint_digest + challenge + payload_digest)
+
+
+def _v303_checkpoint_valid(anchor, root, head, checkpoint, expected_pins,
+                            expected_digest, forbidden):
+    try:
+        if (type(checkpoint) is not dict or not _v295_bytes(expected_digest)
+                or checkpoint.get("pins") != expected_pins
+                or checkpoint.get("expected_digest") != expected_digest):
+            return False
+        return _v296_verify_authority(v303_checkpoint_message(anchor, root, head,
+            expected_pins), checkpoint, forbidden)
+    except Exception:
+        return False
+
+
+def _v303_verify_locked(db, anchor, initial_pins, forbidden, expected_head,
+                         checkpoint, checkpoint_pins, checkpoint_digest,
+                         challenge, payload_digest, runtime_proof, runtime_digest,
+                         observed):
+    result = _v302_audit_locked(db, anchor, initial_pins, forbidden)
+    if result is None:
+        return "DENY"
+    state, activation = result
+    head = (*state[:2], activation)
+    if head != expected_head:
+        return "DENY"
+    root = v301_authority_root(anchor, initial_pins, forbidden)
+    prohibited = tuple(sorted(set(forbidden).union(state[2], state[3])))
+    if not _v303_checkpoint_valid(anchor, root, head, checkpoint, checkpoint_pins,
+                                  checkpoint_digest, prohibited):
+        return "DENY"
+    # A second valid witness statement for the same epoch and a different
+    # authority or activation digest is evidence of equivocation, not recovery.
+    if observed is not None:
+        if type(observed) is not dict or set(observed) != {"head", "receipt"}:
+            return "DENY"
+        other, receipt = observed["head"], observed["receipt"]
+        if (type(other) is not tuple or len(other) != 3 or other[0] != head[0]
+                or other == head or type(receipt) is not dict
+                or not _v303_checkpoint_valid(anchor, root, other, receipt,
+                    checkpoint_pins, receipt.get("expected_digest"), prohibited)):
+            return "DENY"
+        return "CONFLICT"
+    if (type(runtime_proof) is not dict or not _v295_bytes(runtime_digest)
+            or runtime_proof.get("pins") != state[2]
+            or runtime_proof.get("expected_digest") != runtime_digest):
+        return "DENY"
+    message = v303_runtime_message(anchor, root, head, checkpoint_digest, challenge,
+                                   payload_digest, state[2])
+    if not _v296_verify_authority(message, runtime_proof,
+            tuple(sorted(set(forbidden).union(state[3], checkpoint_pins)))):
+        return "DENY"
+    return "QUARANTINE"
+
+
+def verify_v303_runtime_authority(journal, source, *, handoff, anchor, initial_pins,
+        forbidden, expected_head, checkpoint, checkpoint_pins, checkpoint_digest,
+        challenge, payload_digest, runtime_proof, runtime_digest, observed=None):
+    """Reconcile the exact source, activation history and fresh caller-pinned proof.
+
+    CONFLICT is a read-only finding, not a durable freeze. The caller must
+    independently obtain current anchors and challenges. No replay consumption.
+    """
+    try:
+        if (any(type(p) is not str or not p for p in (journal, source))
+                or type(handoff) is not dict
+                or type(expected_head) is not tuple or len(expected_head) != 3
+                or type(checkpoint) is not dict or type(runtime_proof) is not dict):
+            return "DENY"
+        handoff, checkpoint, runtime_proof = dict(handoff), dict(checkpoint), dict(runtime_proof)
+        if observed is not None:
+            if type(observed) is not dict or type(observed.get("receipt")) is not dict:
+                return "DENY"
+            observed = dict(observed, receipt=dict(observed["receipt"]))
+        target, origin = Path(journal).resolve(strict=True), Path(source).resolve(strict=True)
+        if not target.is_file() or not origin.is_file() or target.samefile(origin):
+            return "DENY"
+        # Reserve both databases in the v302 lock order. No rows are written.
+        with contextlib.ExitStack() as stack:
+            src = stack.enter_context(contextlib.closing(sqlite3.connect(
+                origin.as_uri()+"?mode=rw", uri=True, timeout=5, isolation_level=None)))
+            src.execute("PRAGMA trusted_schema=OFF")
+            src.execute("BEGIN IMMEDIATE")
+            if not _v302_source_locked(src, handoff, anchor, initial_pins, forbidden):
+                return "DENY"
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(
+                target.as_uri()+"?mode=rw", uri=True, timeout=5, isolation_level=None)))
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            return _v303_verify_locked(db, anchor, initial_pins, forbidden, expected_head,
+                checkpoint, checkpoint_pins, checkpoint_digest, challenge, payload_digest,
+                runtime_proof, runtime_digest, observed)
+    except Exception:
+        return "DENY"
+
+
+# v261: install signed replacement guards and preserve the original signed catalog.
+def _v261_storage_schema_manifest(connection):
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
+        "ORDER BY type,name,tbl_name LIMIT 53").fetchall()
+    if not 1 <= len(rows) <= 52:
+        raise ValueError("schema object count outside policy")
+    for kind, name, table, sql in rows:
+        if (kind not in ("table", "index", "trigger")
+                or type(name) is not str or type(table) is not str
+                or not 1 <= len(name) <= 128 or not 1 <= len(table) <= 128
+                or (sql is not None and (type(sql) is not str or len(sql) > 8192))):
+            raise ValueError("schema object outside policy")
+    manifest = json.dumps(
+        {"schema": "palaco-pp-storage-catalog-v1", "objects": rows},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")
+    if len(manifest) > 65536:
+        raise ValueError("schema manifest exceeds limit")
+    return manifest
+
+_V261_PROTECTION_SQL = (
+    "CREATE TABLE pp_protection_receipt_v261 (singleton INTEGER PRIMARY KEY CHECK(singleton=1), statement BLOB NOT NULL, key1 BLOB NOT NULL, key2 BLOB NOT NULL, signature1 BLOB NOT NULL, signature2 BLOB NOT NULL)",
+    "CREATE TRIGGER pp_protection_v261_no_update BEFORE UPDATE ON pp_protection_receipt_v261 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_protection_v261_no_delete BEFORE DELETE ON pp_protection_receipt_v261 BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+    "CREATE TRIGGER pp_protection_v261_no_replace BEFORE INSERT ON pp_protection_receipt_v261 WHEN EXISTS (SELECT 1 FROM pp_protection_receipt_v261) BEGIN SELECT RAISE(ABORT, 'immutable receipt'); END",
+)
+
+def _v261_receipt_rows_locked(connection):
+    from pp_v260_receipt_protection import RECEIPT_TABLES
+    result = []
+    for table in RECEIPT_TABLES:
+        rows = connection.execute("SELECT * FROM main." + table + " LIMIT 2").fetchall()
+        if len(rows) != 1:
+            raise ValueError("receipt cardinality")
+        result.append(rows[0])
+    return tuple(result)
+
+def _v261_receipt_row_digest(protocol, row):
+    # Typed canonical representation includes every field, including integer and text columns.
+    fields = []
+    for field in row:
+        if type(field) is bytes:
+            fields.append(["bytes", field.hex()])
+        elif type(field) is int:
+            fields.append(["int", field])
+        elif type(field) is str:
+            fields.append(["str", field])
+        elif field is None:
+            fields.append(["null", None])
+        else:
+            raise ValueError("receipt field type")
+    payload = json.dumps([protocol, fields], ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return hashlib.sha256(b"PALACO-PP:PROTECTION-ROW:v1\x00" + payload).digest()
+
+def install_v261_receipt_protection(
+    database: str, initial_registry: bytes, initial_digest: bytes, *,
+    initial_generation: int, final_generation: int, final_digest: bytes,
+    expected_registry_id: str, governance_pins: tuple,
+    expected_schema_digest: bytes, succession_schema_digest: bytes,
+    fence_schema_digest: bytes, epoch_schema_digest: bytes,
+    receipt_schema_digest: bytes, previous_schema_digest: bytes,
+    migration_generation: int, migration_digest: bytes,
+    epoch_generation: int, epoch_digest: bytes,
+    fence_generation: int, fence_digest: bytes,
+    succession_generation: int, succession_digest: bytes,
+    fifth_generation: int, fifth_digest: bytes, fifth_schema_digest: bytes,
+    sixth_generation: int, sixth_digest: bytes, fifth_receipt_digest: bytes,
+    sixth_schema_digest: bytes, sixth_receipt_digest: bytes,
+    seventh_generation: int, seventh_digest: bytes,
+    protected_schema_digest: bytes, protection_keys: tuple, protection_signatures: tuple
+) -> bool:
+    """Install signed guards atomically; no authorization."""
+    try:
+        from pp_v260_receipt_protection import (
+            REPLACEMENT_GUARD_SQL, succession_message, verify_signed_receipt_protection)
+        if type(database) is not str or not database or database == ":memory:":
+            return False
+        uri = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        try:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            connection.execute("BEGIN IMMEDIATE")
+
+            def verified_history():
+                if _v222_audit_locked(connection, expected_registry_id, initial_registry,
+                                      initial_digest, initial_generation, final_generation,
+                                      final_digest, governance_pins) is not True:
+                    return False
+                if _v228_receipt_locked(
+                        connection, previous_schema_digest, receipt_schema_digest,
+                        initial_digest=initial_digest, initial_generation=initial_generation,
+                        expected_generation=final_generation, expected_registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest) is not True:
+                    return False
+                if _v232_epoch_receipt_locked(
+                        connection, receipt_schema_digest, epoch_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins,
+                        migration_generation=migration_generation, migration_digest=migration_digest,
+                        epoch_generation=epoch_generation, epoch_digest=epoch_digest) is not True:
+                    return False
+                if _v236_fence_receipt_locked(
+                        connection, epoch_schema_digest, fence_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest) is not True:
+                    return False
+                if _v240_succession_receipt_locked(
+                        connection, fence_schema_digest, succession_schema_digest,
+                        initial_generation=initial_generation, initial_digest=initial_digest,
+                        final_generation=final_generation, registry_id=expected_registry_id,
+                        governance_pins=governance_pins, migration_generation=migration_generation,
+                        migration_digest=migration_digest, epoch_generation=epoch_generation,
+                        epoch_digest=epoch_digest, fence_generation=fence_generation,
+                        fence_digest=fence_digest, succession_generation=succession_generation,
+                        succession_digest=succession_digest) is not True:
+                    return False
+                if type(fifth_generation) is not int or not succession_generation <= fifth_generation <= final_generation:
+                    return False
+                if type(sixth_generation) is not int or not fifth_generation <= sixth_generation <= final_generation:
+                    return False
+                fifth_args = dict(registry_id=expected_registry_id, fifth_generation=fifth_generation,
+                    fifth_digest=fifth_digest, succession_schema_digest=succession_schema_digest,
+                    fifth_schema_digest=fifth_schema_digest,
+                    lineage=((migration_generation, migration_digest), (epoch_generation, epoch_digest),
+                             (fence_generation, fence_digest), (succession_generation, succession_digest)),
+                    governance_pins=governance_pins)
+                fifth_before = _v245_fifth_receipt_locked(connection, **fifth_args)
+                if fifth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, fifth_generation, fifth_digest) is not True:
+                    return False
+                sixth_args = (expected_registry_id, sixth_generation, sixth_digest,
+                              fifth_schema_digest, sixth_schema_digest,
+                              fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),),
+                              governance_pins)
+                sixth_before = _v251_sixth_receipt_locked(connection, sixth_args, fifth_before,
+                                                        fifth_receipt_digest)
+                if sixth_before is None:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, sixth_generation, sixth_digest) is not True:
+                    return False
+                if type(seventh_generation) is not int or not sixth_generation <= seventh_generation <= final_generation:
+                    return False
+                if _v256_sixth_row_digest(sixth_before) != sixth_receipt_digest:
+                    return False
+                if _v252_historical_anchor_locked(connection, expected_registry_id, initial_generation,
+                                                     initial_digest, seventh_generation, seventh_digest) is not True:
+                    return False
+                seventh_args = (expected_registry_id, seventh_generation, seventh_digest,
+                                sixth_schema_digest, expected_schema_digest,
+                                fifth_args["lineage"] + ((fifth_generation, fifth_receipt_digest),
+                                                       (sixth_generation, sixth_receipt_digest)),
+                                governance_pins)
+                if _v258_seventh_receipt_locked(connection, seventh_args) is None:
+                    return False
+                return _v261_receipt_rows_locked(connection)
+
+            if _v258_schema_locked(connection, expected_schema_digest, expected_registry_id) is not True:
+                return False
+            before = verified_history()
+            if before is False:
+                return False
+            protocols = (227, 232, 236, 240, 244, 250, 256)
+            generations = (migration_generation, epoch_generation, fence_generation,
+                           succession_generation, fifth_generation, sixth_generation, seventh_generation)
+            lineage = tuple((g, _v261_receipt_row_digest(p, row))
+                            for p, g, row in zip(protocols, generations, before))
+            args = (expected_registry_id, final_generation, final_digest,
+                    expected_schema_digest, protected_schema_digest, lineage, governance_pins)
+            if verify_signed_receipt_protection(*args, protection_keys, protection_signatures) is not True:
+                return False
+            message = succession_message(*args)
+            for sql in REPLACEMENT_GUARD_SQL + _V261_PROTECTION_SQL:
+                connection.execute(sql)
+            expected = (1, message, *protection_keys, *protection_signatures)
+            connection.execute("INSERT INTO pp_protection_receipt_v261 VALUES (?,?,?,?,?,?)", expected)
+            if verify_external_integrity_evidence(
+                    _v261_storage_schema_manifest(connection), protected_schema_digest,
+                    max_bytes=65536) is not True:
+                return False
+            if connection.execute("SELECT * FROM main.pp_protection_receipt_v261 LIMIT 2").fetchall() != [expected]:
+                return False
+            if verified_history() != before:
+                return False
+            connection.commit()
+            return True
+        finally:
+            connection.close()
+    except Exception:
+        return False
+
+
+
 
 
 
